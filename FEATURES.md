@@ -1526,3 +1526,20 @@
 ### R296 transit 扇出节流与软上限排队（G5a）
 - 状态：已实现（自动 transit 全局节流 + 承担方软上限排队 + 恢复回收；状态机/承担方单测 PASS，真机/现网 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r296-transit-扇出节流与软上限排队g5a)）
 - 自动 transit 每节点每分钟新建上限（默认 4，`NEXUS_TRANSIT_AUTO_NEW_PER_MIN`）、同一对端冷却（默认 120s）、服务端拒绝/排队退避跨目标共享（30s 起翻倍，成功清除）；承担方 `max_connections` 达上限改为软上限 + 有界排队（`transit.queued` 事件、`TransitReport.queued` 可观测，非 `denied` 风暴）；路径质量恢复/未选用回收时主动撤下 transit 候选并释放 UDP 端点会话。
+### R300 手机端一键上传脱敏诊断日志
+- 状态：待实现（设计基线已定稿，对应页面 `U005`，见 [Forest 移动端设计规范](docs/design/mobile-forest-design.md) 与 [需求与验收](docs/feature-points/mobile-forest-redesign.md)）
+- 在 R174 本地诊断日志导出（分享/保存/复制摘要）基础上，增加用户显式确认后上传脱敏诊断日志到受控接收端的入口；上传前预览摘要与隐私声明，禁止静默后台上传。
+- 功能未上线或接收端未配置时保持禁用并标示 `规划中`；上传失败保留本地日志并引导改用分享导出。
+
+### R301 手机端发布与撤销本机服务
+- 状态：待实现（设计基线已定稿，对应页面 `U002`，见 [Forest 移动端设计规范](docs/design/mobile-forest-design.md) 与 [需求与验收](docs/feature-points/mobile-forest-redesign.md)）
+- 在手机端「网络」页扩展区提供简化的本机服务发布与撤销流程，复用 R37 发布语义与授权边界，发布前明示协议、端口及可达范围。未实现前保持 `规划中` 标记。
+
+### R302 跨设备文件快传
+- 状态：待实现（设计基线已定稿，对应页面 `U002`，见 [Forest 移动端设计规范](docs/design/mobile-forest-design.md) 与 [需求与验收](docs/feature-points/mobile-forest-redesign.md)）
+- 与 R272/R282（Workspace 固定提交快照下载）区分，支持在线设备间的点对点加密文件发送；须经接收方显式确认并展示进度，取消或失败时不留半截文件。未实现前保持 `规划中` 标记。
+
+### R303 手机端 Forest 轻量卡片视觉重构与 4 栏统一导航
+- 状态：待实现（浅色 v2 九屏 `U001–U009` 已定稿，暗色 Token 已冻结，见 [Forest 移动端设计规范](docs/design/mobile-forest-design.md) 与 [需求与验收](docs/feature-points/mobile-forest-redesign.md)）
+- 收敛现有原生与 WebView 双套导航为统一 4 主栏（`首页 / 网络 / 分流 / 我的`），浅色与暗色（`#141916 / #1D2420 / #7AB893`）选中态统一为鼠尾草绿胶囊；二级页不渲染主底栏，状态与分流胶囊单行防折行，保留全部安全与诚实遥测红线。
+
