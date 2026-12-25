@@ -195,6 +195,23 @@ class Device:
     def wait_tap(self, description, predicate):
         wait_for(description, lambda: self.tap(self.ui(), predicate), timeout=75)
 
+    def wait_tap_scroll(self, description, predicate):
+        # 目标可能在长页面下方（发布面板变高后服务列表更靠下）：找不到就上滑一屏再找。
+        def attempt():
+            tree = self.ui()
+            if self.tap(tree, predicate):
+                return True
+            height = 0
+            if tree is not None:
+                for node in tree.iter("node"):
+                    bounds = re.findall(r"\d+", node.get("bounds", ""))
+                    if len(bounds) == 4:
+                        height = max(height, int(bounds[3]))
+            if height > 400:
+                self.shell("input", "swipe", 360, int(height * 0.8), 360, int(height * 0.3), 300)
+            return None
+        wait_for(description, attempt, timeout=75)
+
 
 def ui_values(tree):
     if tree is None:
@@ -584,7 +601,7 @@ def run(args, work):
             return sample if kind in labels and "链路详情" in labels else None
 
         status = wait_for("界面显示与 CLI 一致的 home 传输类型和链路详情", matching_path, timeout=60)
-        device.wait_tap("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
+        device.wait_tap_scroll("选择 home/web", lambda value: value == "web" or value.startswith("web HTTP"))
         assert "head-health" not in records, "页面读取缓存时不应发送探测请求"
 
         # R192 起设备页在详情前多了「发布本机服务」面板，服务控制更靠下：每次找不到就再往上滑一屏，
