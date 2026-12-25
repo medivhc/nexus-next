@@ -49,7 +49,7 @@ pub enum OwnerRequest {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum OwnerReply {
-    Receipt(Receipt),
+    Receipt(Box<Receipt>),
     Canceled,
 }
 
@@ -114,9 +114,9 @@ impl AuthorityService {
                 let mut id = [0u8; 32];
                 system.random(&mut id);
                 state.submit(&view, peer, target, capability, input, key,
-                    nexus_wire::hex_encode(&id), ttl_ms, now).map(OwnerReply::Receipt)
+                    nexus_wire::hex_encode(&id), ttl_ms, now).map(Box::new).map(OwnerReply::Receipt)
             }
-            OwnerRequest::Status { id } => state.status(&view, peer, &id, now).map(OwnerReply::Receipt),
+            OwnerRequest::Status { id } => state.status(&view, peer, &id, now).map(Box::new).map(OwnerReply::Receipt),
             OwnerRequest::Cancel { id } => state.cancel(&view, peer, &id, now).map(|()| OwnerReply::Canceled),
         })?;
         Ok(response)
