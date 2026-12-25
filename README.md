@@ -62,6 +62,7 @@ nexus ssh-config >> ~/.ssh/config        # 之后 ssh/scp/git 用 home.nexus
 | [docs/manual.md](docs/manual.md) | 用户手册：怎么工作、从零开始的三台设备、所有命令、维护和排查 |
 | [SECURITY.md](SECURITY.md) | 安全边界与威胁模型：资产、明确不防、强制点与漏洞报告现状 |
 | [docs/routines.md](docs/routines.md) | 定时维护 Routines 方案（死代码清理/模糊测试/依赖与 CI 巡检；当前仅文档，未接入 workflow） |
+| [docs/approval-rules.md](docs/approval-rules.md) | 审批规则（A 自动放行/B 模型裁判/C 用户拍板；2026-12-25 生效，D1-D4 启用状态见文内） |
 | [docs/drive-security.md](docs/drive-security.md) | Drive 信任边界、授权限制、静态明文与删除留存 |
 | [docs/install-for-agents.md](docs/install-for-agents.md) | 给 AI agent 的安装手册：各系统的下载→校验→安装→常驻→建网/加入→验证，含失败分支与需要本人的步骤 |
 | [FEATURES.md](FEATURES.md) | 需求（共 210 条：R00–R112、R114–R197、R209、R250–R254、R255、R256、R257、R258、R259、R260、R261）和权威实现状态 |
