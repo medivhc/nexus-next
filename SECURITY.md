@@ -159,9 +159,11 @@ Agent 模型默认只拥有管理设备签发时写明的 `能力@资源`，而�
 
 ## 6. 漏洞报告方式
 
-当前仓库**尚未声明正式安全报告渠道**（没有 `SECURITY` 联系邮箱，也未在文档中启用 GitHub Private Vulnerability Reporting 的承诺）：
-渠道待维护者确定并补充，当前**没有可直接使用的私有报告入口**。在此之前：
+**正式渠道：GitHub Private Vulnerability Reporting**（2026-12-25 维护者拍板）。请通过仓库
+Security 页的「Report a vulnerability」私下提交，不要用公开 Issue/PR 报告漏洞细节。
+截至 2026-12-25 仓库设置尚未开启（实查 enabled=false），待维护者开启后入口可见；开启状态以仓库 Settings → Code security → Private vulnerability reporting 为准；入口暂不可见期间，
+说明维护者尚未在仓库设置中开启该功能，此时先保留脱敏证据、暂缓公开技术细节，或只开一个
+不含漏洞细节的公开 issue 请维护者开启。提交内容包含最小复现、影响版本/提交、环境与脱敏证据。
 
 - 不要在公开 Issue、PR、Discussion 或聊天群贴出可利用细节、恢复码、设备私钥、agent 凭据、Vault 明文、加入码、原始日志或未脱敏抓包。
-- 维护者补充正式渠道前，不要假设已有“私有渠道”可达：若你与维护者已有私下联系方式，可用它协调；没有的话，先保留脱敏证据、暂缓公开技术细节，或只开一个不含漏洞细节的公开 issue 请维护者补充报告渠道。提交内容包含最小复现、影响版本/提交、环境与脱敏证据。
 - 若怀疑根密钥、恢复码、agent 凭据或 Vault 条目已泄露：先在管理设备轮换/撤销（`nexus rotate-root`、`nexus agent revoke`、`nexus device revoke`，Vault 用 `nexus vault rotate-needed` 检查并重新 `nexus vault put`），再处理报告与证据保留；不要在修复前公开披露。
