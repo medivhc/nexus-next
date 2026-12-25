@@ -46,6 +46,8 @@ pub mod node_management;
 mod flow_diagnostics;
 mod host_labels;
 mod jobs;
+#[cfg(test)]
+mod task_authority_store;
 pub use host_labels::RouteSource;
 mod managed_policy;
 pub use managed_policy::{
@@ -5667,6 +5669,7 @@ mod tests {
     mod proxy_udp;
     mod port_groups;
     mod power_save;
+    mod task_authority_store;
 
     #[derive(Default)]
     struct TestState {
@@ -5684,6 +5687,7 @@ mod tests {
         fail_route_write: Cell<bool>,
         // 1: fail before writing; 2: write then report an error (unknown commit outcome).
         fail_job_write: Cell<u8>,
+        fail_authority_write: Cell<u8>,
         /// 测试时钟（毫秒）；默认 0，需要推进时间的测试自己拨。
         now_ms: Cell<u64>,
     }
@@ -5799,7 +5803,13 @@ mod tests {
             if key == "jobs-v1" && self.0.fail_job_write.get() == 1 {
                 return Err(io::Error::other("job write failed before replacement"));
             }
+            if key == "authority-jobs-v1" && self.0.fail_authority_write.get() == 1 {
+                return Err(io::Error::other("authority write failed before replacement"));
+            }
             self.0.store.borrow_mut().insert(key.to_owned(), value.to_vec());
+            if key == "authority-jobs-v1" && self.0.fail_authority_write.get() == 2 {
+                return Err(io::Error::other("authority write failed after replacement"));
+            }
             if key == "jobs-v1" && self.0.fail_job_write.get() == 2 {
                 return Err(io::Error::other("job write failed after replacement"));
             }
