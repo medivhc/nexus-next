@@ -100,16 +100,7 @@ jobs:
           grep -Fxq 'INSTRUMENTATION_RESULT: scope_probe=PASS' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: pinned_delivery=PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: pinned_http=PASS: redirect, duplicate length, transfer encoding, excess and truncation denied' target/scope/instrument.log
-          test "$(grep -c '^HTTP_FIXTURE_P
-          grep -Fxq DNS_FIXTURE_A target/scope/fixture.log
-          test "$(grep -c '^TCP_FIXTURE_Q$' target/scope/fixture.log)" -eq 1
-      - name: Save non-secret fixture evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-scope-evidence
-          path: target/scope/*.log
- target/scope/fixture.log)" -eq 2
+          test "$(grep -c '^HTTP_FIXTURE_P$' target/scope/fixture.log)" -eq 2
           for op in C L R D T E S; do test "$(grep -c "^HTTP_FIXTURE_${op}$" target/scope/fixture.log)" -eq 1; done
           grep -Fxq DNS_FIXTURE_A target/scope/fixture.log
           test "$(grep -c '^TCP_FIXTURE_Q$' target/scope/fixture.log)" -eq 1
