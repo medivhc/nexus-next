@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.Proxy;
 import java.net.UnknownHostException;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -222,12 +223,18 @@ final class WorkspaceNetworkScope implements Closeable {
         if (host == null || host.isEmpty() || port < 1 || port > 65535 || timeoutMs <= 0) {
             throw new IOException("invalid scoped endpoint");
         }
-        Socket socket = new Socket();
+        // Explicitly avoid any process-wide SOCKS selector or implicit proxy.
+        Socket socket = new Socket(Proxy.NO_PROXY);
         boolean success = false;
         try {
             synchronized (this) {
                 verify(grant).sockets.add(socket);
             }
+            verify(grant);
+            // Android's Socket lazily allocates its FD. Reading a local socket option
+            // materializes it without binding, DNS, or connecting. VpnService.protect
+            // reads the raw FD, so a fresh Java Socket can otherwise fail protection.
+            socket.getTcpNoDelay();
             verify(grant);
             if (!vpn.protect(socket)) throw new IOException("VPN protection failed");
             verify(grant);

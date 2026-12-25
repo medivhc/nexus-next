@@ -52,6 +52,7 @@ jobs:
           cleanup() {
             if test -n "$emulator_pid"; then kill "$emulator_pid" 2>/dev/null || true; fi
             sudo kill "$fixture_pid" 2>/dev/null || true
+            cat target/scope/fixture.log || true
           }
           trap cleanup EXIT
           for i in $(seq 1 50); do test -s target/scope/ready && break; sleep .2; done
