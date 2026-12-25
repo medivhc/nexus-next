@@ -176,6 +176,34 @@ class Net:
             time.sleep(0.2)
         return self.direct_links()
 
+    def report_recovery_paths(self, restored_paths):
+        """Failure-only bounded diagnostics from this disposable netns fixture."""
+        print("R86 recovery path snapshot: " + json.dumps([
+            {k: p[k] for k in ("kind", "local", "remote", "rx_bytes", "tx_bytes", "rtt_ms", "selected")
+             if k in p}
+            for p in restored_paths[:16]
+        ], ensure_ascii=False))
+        for node in ("laptop", "home"):
+            events = []
+            for filename in ("diag.1.jsonl", "diag.jsonl"):
+                try:
+                    with open(os.path.join(self.tmp, node, filename), encoding="utf-8") as stream:
+                        for line in stream:
+                            try:
+                                ev = json.loads(line)
+                            except ValueError:
+                                continue
+                            if ev.get("kind") in ("path.opened", "path.closed", "path.selected"):
+                                # Generated fixture identities and synthetic network addresses only;
+                                # omit unrelated diagnostic fields, credentials and payloads.
+                                events.append({k: ev[k] for k in (
+                                    "t", "kind", "conn", "path", "from", "remote", "rtt_ms", "lost", "reason")
+                                    if k in ev})
+                                events = events[-48:]
+                except OSError:
+                    continue
+            print(f"R86 {node} final path events: " + json.dumps(events, ensure_ascii=False))
+
     def bytes(self, link):
         _, va, _ = self.links[link]
         st = sh("ip", "netns", "exec", self.ns["laptop"], "cat", f"/sys/class/net/{va}/statistics/rx_bytes",
@@ -458,12 +486,13 @@ def main():
             # 恢复直连。
             t_back = time.monotonic()
             n.block_udp(False)
-            links, _ = n.wait_links(2, 20)
+            links, restored_paths = n.wait_links(2, 20)
             back = time.monotonic() - t_back
             print(f"  恢复后 {back:.1f} 秒重新有直连路径：{links}")
             rel["direct_back_s"] = round(back, 1)
             if links != ["link1", "link2"]:
                 failures.append(f"UDP 恢复 20 秒后直连路径只经过 {links}")
+                n.report_recovery_paths(restored_paths)
             time.sleep(2)
             mbit2, via_relay2 = fetch_relay("after-relay.bin")
             share = via_relay2 / size
