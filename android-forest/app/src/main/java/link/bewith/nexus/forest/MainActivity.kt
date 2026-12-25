@@ -1,22 +1,38 @@
 package link.bewith.nexus.forest
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.core.content.FileProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import kotlinx.coroutines.launch
+import link.bewith.nexus.forest.data.ForestViewModel
+import link.bewith.nexus.forest.data.ThemePreference
 import link.bewith.nexus.forest.ui.components.ForestBottomBar
 import link.bewith.nexus.forest.ui.screens.DiagnosticsUploadScreen
 import link.bewith.nexus.forest.ui.screens.HomeScreen
@@ -40,10 +56,30 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
+            val vm: ForestViewModel = viewModel()
+            val state by vm.uiState.collectAsState()
             val systemDark = isSystemInDarkTheme()
-            var darkOverride by remember { mutableStateOf<Boolean?>(null) }
-            val useDark = darkOverride ?: systemDark
-            var showPolicyConfirm by remember { mutableStateOf(false) }
+            val useDark = when (state.themePreference) {
+                ThemePreference.SYSTEM -> systemDark
+                ThemePreference.LIGHT -> false
+                ThemePreference.DARK -> true
+            }
+            val snackbarHostState = remember { SnackbarHostState() }
+            val scope = rememberCoroutineScope()
+
+            val saveDiagLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/plain"),
+            ) { uri: Uri? ->
+                if (uri != null) vm.writeDiagToUri(uri)
+            }
+
+            LaunchedEffect(state.snackbarMessage) {
+                val msg = state.snackbarMessage
+                if (!msg.isNullOrBlank()) {
+                    snackbarHostState.showSnackbar(msg)
+                    vm.consumeMessage()
+                }
+            }
 
             NexusForestTheme(darkTheme = useDark) {
                 val navController = rememberNavController()
@@ -56,8 +92,34 @@ class MainActivity : ComponentActivity() {
                     "u004_me",
                 )
 
+                val openAppSettings = {
+                    runCatching {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", packageName, null)
+                            },
+                        )
+                    }.onFailure { vm.showMessage("无法打开系统应用设置") }
+                    Unit
+                }
+
+                val openBatterySettings = {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }.onFailure { openAppSettings() }
+                    Unit
+                }
+
+                val openVpnSettings = {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                    }.onFailure { vm.showMessage("无法打开系统 VPN 设置") }
+                    Unit
+                }
+
                 Scaffold(
                     containerColor = ForestTheme.colors.canvas,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
                         if (showBottomBar) {
                             ForestBottomBar(
@@ -80,10 +142,13 @@ class MainActivity : ComponentActivity() {
                         ) {
                             composable("u001_home") {
                                 HomeScreen(
+                                    state = state,
+                                    onRunSpeedTest = vm::runSpeedTest,
+                                    onSelectPowerMode = vm::setPowerMode,
                                     onOpenDiagnostics = { navController.navigate("u005_diag") },
                                     onOpenInbox = { navController.navigate("u007_inbox") },
                                     onOpenInvitePreview = { navController.navigate("u008_invite") },
-                                    onOpenPolicyConfirm = { showPolicyConfirm = true },
+                                    onOpenPolicyConfirm = vm::openPolicyConfirm,
                                     onGoRouting = {
                                         navController.navigate("u003_routing") {
                                             popUpTo("u001_home") { saveState = true }
@@ -91,42 +156,123 @@ class MainActivity : ComponentActivity() {
                                             restoreState = true
                                         }
                                     },
+                                    onShowMessage = vm::showMessage,
                                 )
                             }
                             composable("u002_network") {
-                                NetworkScreen(onOpenTerminal = { navController.navigate("u006_terminal") })
+                                NetworkScreen(
+                                    state = state,
+                                    onRefresh = vm::refreshAll,
+                                    onOpenTerminal = { navController.navigate("u006_terminal") },
+                                    onShowMessage = vm::showMessage,
+                                )
                             }
                             composable("u003_routing") {
-                                RoutingScreen(onOpenDiagnostics = { navController.navigate("u005_diag") })
+                                RoutingScreen(
+                                    state = state,
+                                    onSetAppMode = vm::setAppMode,
+                                    onRunRouteExplain = vm::runRouteExplain,
+                                    onRunDnsProbe = vm::runDnsProbe,
+                                    onOpenAppSettings = openAppSettings,
+                                    onOpenDiagnostics = { navController.navigate("u005_diag") },
+                                )
                             }
                             composable("u004_me") {
                                 MeScreen(
-                                    isDark = useDark,
-                                    onToggleDark = { darkOverride = !useDark },
+                                    state = state,
+                                    effectiveDark = useDark,
+                                    onCycleTheme = vm::cycleThemePreference,
+                                    onOpenBatterySettings = openBatterySettings,
                                     onOpenDiagnostics = { navController.navigate("u005_diag") },
                                     onOpenInbox = { navController.navigate("u007_inbox") },
                                     onOpenInvitePreview = { navController.navigate("u008_invite") },
-                                    onOpenPolicyConfirm = { showPolicyConfirm = true },
+                                    onOpenPolicyConfirm = vm::openPolicyConfirm,
+                                    onShowMessage = vm::showMessage,
                                 )
                             }
                             composable("u005_diag") {
-                                DiagnosticsUploadScreen(onBack = { navController.popBackStack() })
+                                DiagnosticsUploadScreen(
+                                    state = state,
+                                    reportPreviewText = vm.buildReportText(),
+                                    onRefresh = vm::refreshDiagnostics,
+                                    onShareFile = {
+                                        scope.launch {
+                                            runCatching {
+                                                val file = vm.writeShareDiagFile()
+                                                val uri = FileProvider.getUriForFile(
+                                                    this@MainActivity,
+                                                    "$packageName.diag",
+                                                    file,
+                                                )
+                                                val share = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    putExtra(Intent.EXTRA_SUBJECT, "Nexus Forest 诊断日志")
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                startActivity(Intent.createChooser(share, "分享诊断日志"))
+                                            }.onFailure {
+                                                vm.showMessage("分享失败：${it.message ?: "未知错误"}")
+                                            }
+                                        }
+                                    },
+                                    onSaveFile = {
+                                        saveDiagLauncher.launch("nexus-forest-diag.txt")
+                                    },
+                                    onCopySummary = {
+                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Nexus Forest 诊断摘要", vm.buildSummaryText()))
+                                        vm.showMessage("已复制脱敏诊断摘要")
+                                    },
+                                    onOpenBatterySettings = openBatterySettings,
+                                    onShowMessage = vm::showMessage,
+                                    onBack = { navController.popBackStack() },
+                                )
                             }
                             composable("u006_terminal") {
-                                TerminalScreen(onBack = { navController.popBackStack() })
+                                TerminalScreen(
+                                    onShowMessage = vm::showMessage,
+                                    onBack = { navController.popBackStack() },
+                                )
                             }
                             composable("u007_inbox") {
-                                InboxScreen(onBack = { navController.popBackStack() })
+                                InboxScreen(
+                                    state = state,
+                                    onDecide = vm::decideApproval,
+                                    onBack = { navController.popBackStack() },
+                                )
                             }
                             composable("u008_invite") {
-                                InvitePreviewScreen(onBack = { navController.popBackStack() })
+                                InvitePreviewScreen(
+                                    state = state,
+                                    onInviteChanged = vm::updateInviteText,
+                                    onVerifyInvite = vm::verifyInviteOffline,
+                                    onSaveDeviceName = vm::saveDeviceName,
+                                    onShowMessage = vm::showMessage,
+                                    onBack = { navController.popBackStack() },
+                                )
                             }
                         }
                     }
                 }
 
-                if (showPolicyConfirm) {
-                    PolicyConfirmSheet(onDismiss = { showPolicyConfirm = false })
+                if (state.policyConfirm.visible) {
+                    PolicyConfirmSheet(
+                        state = state,
+                        onOpenVpnSettings = openVpnSettings,
+                        onReject = {
+                            vm.dismissPolicyConfirm()
+                            vm.showMessage("已拒绝策略变更，继续保持当前版本")
+                        },
+                        onApprove = {
+                            vm.dismissPolicyConfirm()
+                            vm.showMessage(
+                                if (state.policyConfirm.isPreviewOnly) "当前为示例确认，接入核心后生成真实回执"
+                                else "已提交批准请求",
+                            )
+                        },
+                        onDismiss = vm::dismissPolicyConfirm,
+                    )
                 }
             }
         }
