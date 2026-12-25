@@ -34,9 +34,12 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "统一分流预览",
         "L1 命令行与运行时单元",
     ),
-    "l2-sim": (
-        "L2 仿真场景",
+    "l2-sim-a": (
+        "L2 仿真场景 A",
         "L2 运行时网络（出口 UDP、DNS）",
+    ),
+    "l2-sim-b": (
+        "L2 仿真场景 B",
     ),
     "l3-core-a": (
         "设备审批入网与发现服务",
@@ -60,9 +63,13 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "审批与询问的推送唤醒（R136）",
         "分享 SSH 服务：浏览器内终端（R164）",
     ),
-    "l3-real": (
-        "准备 l3-real 完整节点二进制",
-        "L3 真实场景",
+    "l3-real-a": (
+        "准备 l3-real-a 完整节点二进制",
+        "L3 真实场景 A",
+    ),
+    "l3-real-b": (
+        "准备 l3-real-b 完整节点二进制",
+        "L3 真实场景 B",
         "Workspace 目录增量交付",
         "L3 real worker 二进制校验",
         "R261 真实本机 worker 回执",

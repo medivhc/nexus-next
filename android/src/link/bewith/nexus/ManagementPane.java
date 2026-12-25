@@ -37,6 +37,10 @@ final class ManagementPane {
     private WebView view;
     private final String networkDataDir;
     private WebMessagePort bridge;
+    private boolean pageReady;
+    private boolean topologyRequested;
+    private String themeProbeCase;
+    private int themeProbeGeneration;
 
     private final Activity host;
     private final Runnable onNetworkChanged;
@@ -66,7 +70,12 @@ final class ManagementPane {
 
             @Override
             public void onPageFinished(WebView web, String url) {
-                if (url != null && (PAGE.equals(url) || url.startsWith(PAGE + "#")) && bridge == null) attachBridge(web);
+                if (url != null && (PAGE.equals(url) || url.startsWith(PAGE + "#"))) {
+                    if (bridge == null) attachBridge(web);
+                    pageReady = true;
+                    syncTheme();
+                    if (topologyRequested) showTopology();
+                }
             }
         });
     }
@@ -74,6 +83,9 @@ final class ManagementPane {
     WebView view() { return view; }
 
     void open(String section) {
+        pageReady = false;
+        topologyRequested = false;
+        themeProbeCase = "mobile-proxy".equals(section) ? "proxy" : ("mobile-diagnostics".equals(section) ? "diagnostics" : null);
         view.loadUrl(PAGE + "#" + section);
     }
 
@@ -83,11 +95,55 @@ final class ManagementPane {
     }
 
     void showTopology() {
-        if (view != null) view.evaluateJavascript(
-            "window.dispatchEvent(new Event('nexus-show-topology'))", null);
+        topologyRequested = !pageReady;
+        if (pageReady && view != null) view.evaluateJavascript(
+            "window.__nexusShowTopology=true;window.dispatchEvent(new Event('nexus-show-topology'))", null);
+    }
+
+    void syncTheme() {
+        if (view == null) return;
+        view.evaluateJavascript(NexusTheme.webThemeJavascript(host), null);
+        int generation = ++themeProbeGeneration;
+        if (pageReady && themeProbeCase != null && themeProbeEnabled()) {
+            probeRenderedTheme(view, generation, 12);
+        }
+    }
+
+    // Explicitly opted-in on the disposable AOSP test emulator only. The
+    // private marker is created and removed by adb root, not an app API.
+    private boolean themeProbeEnabled() {
+        return ("userdebug".equals(android.os.Build.TYPE) || "eng".equals(android.os.Build.TYPE))
+            && ("ranchu".equals(android.os.Build.HARDWARE) || "goldfish".equals(android.os.Build.HARDWARE))
+            && new java.io.File(host.getFilesDir(), ".nexus-test-theme-probe").isFile();
+    }
+
+    private void probeRenderedTheme(final WebView web, final int generation, final int remaining) {
+        web.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (view != web || generation != themeProbeGeneration || !themeProbeEnabled()) return;
+                web.evaluateJavascript(
+                    "document.documentElement.dataset.theme+'|'+getComputedStyle(document.documentElement).backgroundColor",
+                    new android.webkit.ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String result) {
+                            if (view != web || generation != themeProbeGeneration || !themeProbeEnabled()) return;
+                            String expected = JSONObject.quote(NexusTheme.resolvedNight(host)
+                                ? "dark|rgb(11, 15, 23)" : "light|rgb(244, 246, 250)");
+                            // Never log an arbitrary script result or page data.
+                            if (expected.equals(result)) {
+                                android.util.Log.d("NexusThemeProbe", themeProbeCase + " " + expected);
+                            } else if (remaining > 1) {
+                                probeRenderedTheme(web, generation, remaining - 1);
+                            }
+                        }
+                    });
+            }
+        }, 150);
     }
 
     void activate() {
+        syncTheme();
         if (view != null) view.evaluateJavascript(
             "window.dispatchEvent(new Event('nexus-pane-activate'))", null);
     }

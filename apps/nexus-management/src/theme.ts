@@ -20,7 +20,16 @@ function detectSystemTheme(): ResolvedTheme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+type NativeTheme = { mode: ThemePreference; resolved: ResolvedTheme };
+
+function readNativeTheme(): NativeTheme | null {
+  const value = (window as Window & { __nexusNativeTheme?: NativeTheme }).__nexusNativeTheme;
+  return value && ["system", "light", "dark"].includes(value.mode)
+    && ["light", "dark"].includes(value.resolved) ? value : null;
+}
+
 export function useTheme() {
+  const [nativeTheme, setNativeTheme] = useState<NativeTheme | null>(readNativeTheme);
   const [preference, setPreferenceState] = useState<ThemePreference>(readStoredPreference);
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(detectSystemTheme);
 
@@ -33,7 +42,7 @@ export function useTheme() {
     return () => media.removeEventListener("change", sync);
   }, []);
 
-  const resolved: ResolvedTheme = preference === "system" ? systemTheme : preference;
+  const resolved: ResolvedTheme = nativeTheme?.resolved ?? (preference === "system" ? systemTheme : preference);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -41,7 +50,17 @@ export function useTheme() {
     root.style.colorScheme = resolved;
   }, [resolved]);
 
+  // 原生 Activity 主题变化时经 ManagementPane 派发此事件，让 Android 内 WebView 跟随原生主题。
+  useEffect(() => {
+    const onNativeTheme = () => setNativeTheme(readNativeTheme());
+    window.addEventListener("nexus-native-theme", onNativeTheme);
+    // Page-finished may precede hook registration. Read after installing listener.
+    onNativeTheme();
+    return () => window.removeEventListener("nexus-native-theme", onNativeTheme);
+  }, []);
+
   function setPreference(next: ThemePreference) {
+    if (nativeTheme) return;
     setPreferenceState(next);
     try {
       window.localStorage.setItem(STORAGE_KEY, next);
@@ -50,5 +69,5 @@ export function useTheme() {
     }
   }
 
-  return { preference, resolved, setPreference };
+  return { preference: nativeTheme?.mode ?? preference, resolved, setPreference };
 }

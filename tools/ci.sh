@@ -2,7 +2,7 @@
 # 每次提交都要通过的全部检查（测试方案中的 L0 到 L3），并报告各自的耗时。
 #
 # NEXUS_CI_GROUP 为空/"all" 时保持原来的本地全量顺序执行；GitHub Actions 用
-# build/l0/l1-core/l2-sim/l3-core-a/b/c/l3-real/l3-infra 分组在不同 job 中执行。
+# build/l0/l1-core/l2-sim-a/b/l3-core-a/b/c/l3-real-a/b/l3-infra 分组在不同 job 中执行。
 # 分组映射在 tools/ci_shards.py 中集中维护，未登记的步骤会 fail closed。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -58,7 +58,11 @@ fi
 step "L1 纯逻辑"               cargo test --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core
 step "统一分流预览" cargo test --locked --quiet -p nexus-cli --test unified_route_preview
 step "L1 命令行与运行时单元"   cargo test --quiet -p nexus-cli -p nexus-runtime -p nexus-fabric-iroh --lib --bins
-step "L2 仿真场景"             cargo test --quiet --test scenarios --test terminal --test agent --test web --test anchor --test services --test proxy --test exit --test fullnode --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- sim
+L2_SIM_A=(--test scenarios --test agent --test anchor --test proxy --test fullnode --test drive_sync --test drive_prefetch --test recover --test mcp --test session_restart --test open --test vault --test web_service --test network_runtime --test n6_http_rewrite --test web_approval --test exit_policy)
+L2_SIM_B=(--test terminal --test web --test services --test exit --test drive --test drive_mount --test join_short --test root_rotate --test versions --test upgrade --test web_drive --test share --test web_hardware --test n3_dns_diag --test approval --test web_desktop --test adaptive_path)
+step "L2 仿真场景 A"           cargo test --quiet "${L2_SIM_A[@]}" -- sim
+step "L2 仿真场景 B"           cargo test --quiet "${L2_SIM_B[@]}" -- sim
+
 step "L2 运行时网络（出口 UDP、DNS）" cargo test --quiet -p nexus-testkit --test network_runtime --test n3_dns_runtime
 # 完整节点的场景要建虚拟网卡（CAP_NET_ADMIN）：不是 root 但能免密 sudo 时（例如 GitHub 的 runner），
 # 给测试用的二进制加上这项能力；都不行时跳过这些场景并说明。
@@ -66,7 +70,7 @@ FULLNODE="--test fullnode"
 REQUIRE_REAL=0
 REQUIRE_ARGS=()
 case "$CI_GROUP" in
-  l3-real|l3-infra)
+  l3-real-a|l3-real-b|l3-infra)
     REQUIRE_REAL=1
     REQUIRE_ARGS=(--require)
     if [ "$(uname -s)" != Linux ]; then
@@ -109,22 +113,29 @@ step "硬件签名审批与 Vault 签名释放（R137、R138）" cargo test --lo
 step "手机传感器（R141）" cargo test --locked --quiet -p nexus-cli --test phone_sensors
 step "审批与询问的推送唤醒（R136）" cargo test --locked --quiet -p nexus-cli --test push_wake
 step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh
-L3_REAL_TESTS=(--test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit)
+L3_REAL_A=(--test scenarios --test agent --test web --test services --test exit --test drive --test drive_mount --test join_short --test root_rotate --test versions --test upgrade --test web_drive --test share --test web_hardware --test n3_dns_diag --test approval --test web_desktop --test adaptive_path)
+L3_REAL_B=(--test terminal --test ssh --test anchor --test proxy)
 if [ -n "$FULLNODE" ]; then
-  L3_REAL_TESTS+=(--test fullnode)
+  L3_REAL_B+=(--test fullnode)
 fi
-L3_REAL_TESTS+=(--test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path)
-if [ -n "$SUDO" ] && { [ "$CI_GROUP" = "l3-real" ] || [ "$CI_GROUP" = "all" ]; }; then
+L3_REAL_B+=(--test drive_sync --test drive_prefetch --test recover --test mcp --test session_restart --test open --test vault --test web_service --test network_runtime --test n6_http_rewrite --test web_approval --test exit_policy)
+if [ -n "$SUDO" ] && { [ "$CI_GROUP" = "l3-real-a" ] || [ "$CI_GROUP" = "all" ]; }; then
   # Cargo test may rebuild the bin for the test feature set; prebuild the exact
   # targets and grant CAP_NET_ADMIN afterwards so fullnode restart keeps it.
-  step "准备 l3-real 完整节点二进制" cargo test --no-run --quiet "${L3_REAL_TESTS[@]}"
+  step "准备 l3-real-a 完整节点二进制" cargo test --no-run --quiet "${L3_REAL_A[@]}"
   test -x target/debug/nexus || { echo "Required fullnode helper missing" >&2; exit 1; }
   $SUDO setcap cap_net_admin+ep target/debug/nexus
 fi
-step "L3 真实场景"             cargo test --quiet "${L3_REAL_TESTS[@]}" -- real
+step "L3 真实场景 A"           cargo test --quiet "${L3_REAL_A[@]}" -- real
+if [ -n "$SUDO" ] && { [ "$CI_GROUP" = "l3-real-b" ] || [ "$CI_GROUP" = "all" ]; }; then
+  step "准备 l3-real-b 完整节点二进制" cargo test --no-run --quiet "${L3_REAL_B[@]}"
+  test -x target/debug/nexus || { echo "Required fullnode helper missing" >&2; exit 1; }
+  $SUDO setcap cap_net_admin+ep target/debug/nexus
+fi
+step "L3 真实场景 B"           cargo test --quiet "${L3_REAL_B[@]}" -- real
 if [ "$(uname -s)" = Linux ]; then
   step "Workspace 目录增量交付" cargo test --locked --quiet -p nexus-cli --test drive_delivery
-  if [ "$CI_GROUP" = "l3-real" ]; then
+  if [ "$CI_GROUP" = "l3-real-b" ]; then
     step "L3 real worker 二进制校验" cargo build --locked --quiet -p nexus-cli --bin nexus
     test -x target/debug/nexus || { echo "Required worker helper missing" >&2; exit 1; }
   fi
@@ -151,7 +162,7 @@ if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; } \
   cat "$CI_LOG"
   step "HTTP Rust 测试程序构建" cargo test --locked -p nexus-cli --lib --no-run --message-format=json
   NX_HTTP_TEST_BIN=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in sys.stdin if x.startswith("{")]; hits=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test")]; assert len(hits)==1,hits; print(hits[0])' <"$CI_LOG")
-  step "Rust HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py --rust-bin "$NX_HTTP_TEST_BIN"
+  step "Rust HTTP 显式网卡绑定实验" $SUDO python3 tools/drive_http_bound_paths.py --directory-bin "$NX_HTTP_TEST_BIN" target/debug/nexus
   cat "$CI_LOG"
 else
   echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"

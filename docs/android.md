@@ -92,6 +92,15 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 
 导出要求当前 profile 已有 `device_key.bin`（32 字节）且 VPN/核心完全停止、无待处理入网申请、无未恢复导入事务；这些前置检查在打开系统 SAF 文件选择器之前完成，页面顶部持续显示 VPN 状态与「导出/导入前需先停止 VPN」提示，并提供一键停止 VPN；否则报 `not_initialized`/`vpn_running`/`pending_enrollment` 等固定错误且不生成文件。任何导出失败路径都会 best-effort 删除/截断已创建的 SAF 目标，避免留下 0 字节 `.nxbak`。导出成功提示会明确“口令遗失无法恢复、保存到可信离线位置、建议实际导入验证一次恢复”；导入成功后提示手动重启 VPN，并核对旧设备已停用或清除数据，避免两台设备共用同一身份。导入先完整解密/校验并展示摘要：未入网目标确认一次，已入网目标显示覆盖警告（不会撤销管理员端记录，旧身份未备份无法恢复）并连续确认两次；导入采用 `staging/backup/journal` 事务与原子替换，失败或进程被杀后下次启动自动回滚，损坏 journal 或回滚失败会阻塞 VPN/备份入口并提示保留证据。失败恢复时旧的可选文件（如旧 `root_key.bin`/`connectivity-v1.bin`/代理订阅）必须被删除或恢复，不留下半状态。旧手机应停用或清除 Nexus 数据，避免两台设备共用同一已恢复身份。
 
+## 信息架构、日夜主题与 UI 美化（2026-12-25）
+
+界面按任务重组为 5 个底栏页 **连接 / 设备 / 路由 / 安全 / 诊断**，右上角 **⚙ 设置** 承载低频系统配置（外观、后台与权限、通知与唤醒、工具、帮助与关于）；旧的「总览 / 设备终端 / 分流规则 / 诊断 / 安全设置」及其重复入口已迁移（详见 `docs/design/android-primary-navigation.md`）。
+
+- 主题：`NexusTheme`（`android/src/link/bewith/nexus/NexusTheme.java`）提供 `SYSTEM / LIGHT / DARK` 偏好（`nexus_theme` SharedPreferences）与统一 light/dark token（对齐 `docs/design/DESIGN.md`）；所有 Activity 在 `onCreate` 前 `NexusTheme.apply(this)` 统一设置主题、状态栏/导航栏颜色与图标明暗。
+- WebView 同步：`MainActivity` 在 `onResume` 经 `nexus-native-theme` 事件通知内嵌管理页，`apps/nexus-management` 的 `theme.ts` 监听并同步 `data-theme`。
+- 卡片 16dp 圆角/16dp 内边距、按钮 RippleDrawable 与 48dp 最小触控高度、浮动圆角底栏（5 个标签等宽不换行）、输入框统一主题边框与字号；深色主色 `#3B9EFF`、画布 `#0B0F17`。
+- 回归：`python3 tools/android_ia_theme_e2e.py --serial <serial> --shots target/android-ia-shots` 覆盖新底栏、五页内容/旧入口迁移、设置页、浅/深主题与 WebView 同步、杀进程持久化、SYSTEM 跟随系统、旋转重建保留当前 tab、320dp 窄屏不溢出，并产出浅/深/320dp 截图（9:16 比例一致；320dp 用 `wm density 360` 逻辑宽测量）。在 Android 14 容器（InstaBox redroid，x86_64）上单轮 9 组用例全部 PASS（`PASS(android-container)`，不等同真机实测）；代理订阅分段加载独立 `#mobile-proxy`（只放代理订阅），与 `android_proxy_e2e.py` 的「统一分流预检」断言一致。
+
 ## 实测
 
 - `tools/android_join_e2e.py`：只通过原生界面加入网络（读短码或 `--no-rendezvous` 读二维码，管理员批准后确认已加入）。

@@ -72,7 +72,7 @@ def run(args, work):
             return next((row for row in rows if row.get("reason") == "m7 fixture approval"), None)
 
         pending = wait_for("Agent 请求处于待审批", waiting, timeout=25)
-        device.wait_tap("打开底栏安全设置", lambda v: v == "tab_4", timeout=30)
+        device.wait_tap("打开底栏安全", lambda v: v == "tab_3", timeout=30)
         device.wait_tap("打开只读安全概览", lambda v: v == "m7_agent_vault_open", timeout=30)
 
         def evidence():

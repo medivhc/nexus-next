@@ -61,11 +61,13 @@ test("320px Android diagnostics follow one observed flow to rule, outlet and sco
     await page.getByRole("button", { name: "暂停自动刷新" }).click();
     const list = page.getByRole("list", { name: "连接列表" });
     await list.getByRole("button", { name: /target-a/ }).click();
-    const details = page.getByLabel("所选连接归因", { exact: true });
+    const detailName = (id) => `所选连接归因 · 连接 #${id} · 经出口设备转发 · test.android.app`;
+    const detailsFor = (id) => page.getByRole("region", { name: detailName(id), exact: true });
+    const details = detailsFor(1);
     await details.getByText("rev-42", { exact: true }).waitFor();
     await details.getByText("42", { exact: true }).waitFor();
     await details.getByText("fixture-outlet", { exact: true }).waitFor();
-    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "所选连接归因");
+    await page.waitForFunction((name) => document.activeElement?.getAttribute("aria-label") === name, detailName(1));
     assert.deepEqual(await page.evaluate(() => window.calls), ["flows"]);
     await details.getByRole("button", { name: "读取出口事件" }).click();
     const related = details.getByRole("list", { name: "同一出口的路径变化" });
@@ -74,13 +76,18 @@ test("320px Android diagnostics follow one observed flow to rule, outlet and sco
     assert.equal(await details.getByText("internal-source-text-not-rendered").count(), 0);
 
     await list.getByRole("button", { name: /target-b/ }).click();
-    await details.getByText(/无可关联的 Nexus 出口/).waitFor();
-    assert.equal(await related.count(), 0);
-    assert.equal(await details.getByRole("button", { name: "读取出口事件" }).count(), 0);
+    const detailB = detailsFor(2);
+    await detailB.getByText(/无可关联的 Nexus 出口/).waitFor();
+    assert.equal(await details.count(), 0);
+    assert.equal(await detailB.getByRole("list", { name: "同一出口的路径变化" }).count(), 0);
+    assert.equal(await detailB.getByRole("button", { name: "读取出口事件" }).count(), 0);
     await list.getByRole("button", { name: /target-c/ }).click();
-    assert.equal(await related.count(), 0);
-    await details.getByRole("button", { name: "读取出口事件" }).click();
-    await details.getByRole("status").getByText(/没有可对照的路径变化/).waitFor();
+    const detailC = detailsFor(3);
+    await detailC.getByRole("heading", { name: "连接 #3", exact: true }).waitFor();
+    assert.equal(await detailB.count(), 0);
+    assert.equal(await detailC.getByRole("list", { name: "同一出口的路径变化" }).count(), 0);
+    await detailC.getByRole("button", { name: "读取出口事件" }).click();
+    await detailC.getByRole("status").getByText(/没有可对照的路径变化/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.calls), ["flows", "connectivity_doctor", "connectivity_doctor"]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
   } finally {
