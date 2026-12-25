@@ -264,7 +264,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default="127.0.0.1:5555")
     ap.add_argument("--container", default="", help="redroid 的容器名；容器和宿主共用网络时留空")
-    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus.apk"))
+    ap.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus-debug.apk"))
     ap.add_argument("--cli", default=os.path.join(ROOT, "target/android/x86_64/nexus"))
     ap.add_argument("--home-bin", default=os.path.join(ROOT, "target/debug/nexus"))
     ap.add_argument("--hold", type=float, default=5, help="断开后观察多少秒")

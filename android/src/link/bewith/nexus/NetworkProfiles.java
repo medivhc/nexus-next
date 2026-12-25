@@ -339,6 +339,44 @@ final class NetworkProfiles {
         }
     }
 
+    /** R299：导入事务写当前 active profile 的标签；保留其他 profile 与 active id。 */
+    void restoreActiveLabels(Path appFilesDir, String expectedProfileId, String networkName, String deviceName)
+            throws IOException {
+        synchronized (NetworkProfiles.class) {
+            if (!root.equals(appFilesDir.toAbsolutePath().normalize())) {
+                throw new IOException("Unexpected Nexus profile root");
+            }
+            Snapshot old = read();
+            if (!old.activeId.equals(expectedProfileId)) {
+                throw new IOException("Nexus active profile changed");
+            }
+            Profile active = old.profile(expectedProfileId);
+            String network = restoreLabel(networkName, LEGACY.equals(expectedProfileId), "network");
+            String device = restoreLabel(deviceName, LEGACY.equals(expectedProfileId), "device");
+            List<Profile> updated = new ArrayList<>();
+            for (Profile profile : old.profiles) {
+                if (profile.id.equals(active.id)) {
+                    updated.add(new Profile(profile.id, network, device));
+                } else {
+                    updated.add(profile);
+                }
+            }
+            write(new Snapshot(old.activeId, updated));
+        }
+    }
+
+    private static String restoreLabel(String input, boolean legacy, String kind) throws IOException {
+        if (input == null) throw new IOException("Missing Nexus profile " + kind);
+        if (!input.equals(input.trim()) || input.length() > 64) {
+            throw new IOException("Invalid Nexus profile " + kind);
+        }
+        for (int i = 0; i < input.length(); i++) {
+            if (Character.isISOControl(input.charAt(i))) throw new IOException("Invalid Nexus profile " + kind);
+        }
+        if (!legacy && input.isEmpty()) throw new IOException("Invalid Nexus profile " + kind);
+        return input;
+    }
+
     private static boolean deleteUnindexedDirectory(Path directory) {
         try {
             // Does not follow symbolic links, including links placed inside the identity directory.
@@ -415,8 +453,15 @@ final class NetworkProfiles {
             try (OutputStream out = Files.newOutputStream(tmp)) { props.store(out, null); }
             try (FileChannel channel = FileChannel.open(tmp, StandardOpenOption.WRITE)) { channel.force(true); }
             Files.move(tmp, root.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            fsyncDirectory(root);
         } finally {
             Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static void fsyncDirectory(Path dir) throws IOException {
+        try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
+            channel.force(true);
         }
     }
 }

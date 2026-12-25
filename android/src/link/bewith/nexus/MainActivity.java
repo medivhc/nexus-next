@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.DialogInterface;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -267,6 +268,13 @@ public class MainActivity extends Activity {
         int systemBars = !night && Build.VERSION.SDK_INT >= 23 ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : 0;
         if (!night && Build.VERSION.SDK_INT >= 26) systemBars |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         getWindow().getDecorView().setSystemUiVisibility(systemBars);
+        BackupTransaction.RecoveryResult recovery = BackupAndroid.recover(this);
+        if ("blocked".equals(recovery.state)) {
+            Toast.makeText(this, recovery.message == null || recovery.message.isEmpty()
+                ? BackupTransaction.ROLLBACK_FAILED_MESSAGE : recovery.message, Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         try {
             NetworkProfiles.Selection selection = new NetworkProfiles(getFilesDir().toPath()).activeSelection();
             networkDataDir = selection.dataDir.toFile();
@@ -277,6 +285,8 @@ public class MainActivity extends Activity {
             return;
         }
         loadSavedPowerMode();
+        // R298：首次启动/升级在这里完成一次性连接设置迁移或默认注入，再显示入口摘要。
+        currentConnectionSettings();
         buildRootUi();
         if (state != null) {
             setRuleSection(state.getBoolean("rule_section"));
@@ -537,9 +547,27 @@ public class MainActivity extends Activity {
         }
     }
 
+    private ConnectionSettings currentConnectionSettings() {
+        File dataDir = networkDataDir == null ? getFilesDir() : networkDataDir;
+        SharedPreferences connectionPrefs = getSharedPreferences(ConnectionSettings.PREFS, MODE_PRIVATE);
+        SharedPreferences legacyPrefs = getSharedPreferences(RelayPickerActivity.PREFS, MODE_PRIVATE);
+        try {
+            ConnectionStore.ensureInitialized(connectionPrefs, legacyPrefs, getFilesDir(), dataDir);
+        } catch (IOException e) {
+            Toast.makeText(this, "初始化连接设置失败，使用临时公共后备", Toast.LENGTH_SHORT).show();
+            return ConnectionSettings.publicFallbackOnly();
+        }
+        ConnectionStore.LoadResult loaded = ConnectionStore.load(connectionPrefs, getFilesDir(), dataDir);
+        if (loaded.corrupted) {
+            ShellDiag.event(this, "connection.load_failed", "reason", loaded.reason);
+            return ConnectionSettings.publicFallbackOnly();
+        }
+        return loaded.settings;
+    }
+
     private void updateRelayButton() {
         if (relayButton != null) {
-            relayButton.setText("中继：" + RelayChoice.displayName(RelayPickerActivity.selected(this)) + "（测速 / 更换）");
+            relayButton.setText("中继与碰头：" + currentConnectionSettings().summaryLabel() + "（更改）");
         }
     }
 
@@ -1734,6 +1762,14 @@ public class MainActivity extends Activity {
             }
         }).setContentDescription("r136_entry");
         security.addView(pushRow);
+        // R299：身份与配置备份入口只在安全设置原生卡片内，不放进 WebView。
+        LinearLayout backupRow = new LinearLayout(this);
+        makeActionBtn(backupRow, "身份与配置备份", COLOR_CARD, COLOR_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, BackupActivity.class));
+            }
+        }).setContentDescription("r286_backup_entry");
+        security.addView(backupRow);
         securityContent = new FrameLayout(this);
         security.addView(securityContent, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));

@@ -184,7 +184,7 @@ def run(args, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--sdk", type=Path, default=Path(os.environ.get("ANDROID_HOME", str(Path.home() / "android-sdk"))))
     parser.add_argument("--adb", type=Path, default=None)
     args = parser.parse_args()

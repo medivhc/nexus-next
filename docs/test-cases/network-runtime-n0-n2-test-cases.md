@@ -73,8 +73,8 @@
 ### 2.3 L3 Android redroid E2E 测试用例
 
 - **TC-N1-11 & TC-N2-02/03/04**：
-  1. 执行 `tools/build-android.sh x86_64` 编译 `target/android/nexus.apk`（验证 Rust JNI + Java `javac/d8/aapt2/apksigner` 无报错）。
-  2. `adb install -r target/android/nexus.apk` 安装到 InstaBox `redroid` (`Android 14`)。
+  1. 执行 `tools/build-android.sh x86_64` 编译 `target/android/nexus-debug.apk`（验证 Rust JNI + Java `javac/d8/aapt2/apksigner` 无报错）。
+  2. `adb install -r target/android/nexus-debug.apk` 安装到 InstaBox `redroid` (`Android 14`)。
   3. 默认启动 `am start -n link.bewith.nexus/.Automation --es name phone-n1 --es relay disabled --ez discovery false`，验证 `logcat` 输出 `电源模式：balanced（不主动保持蜂窝）`，且核心套接字 `ctl.sock` 正常就绪。
   4. 发送 `--es power_mode realtime` 切换电源模式，验证日志切换至 `realtime` 且应用无崩溃；再切回 `balanced` 验证回调释放。
   5. 发送 `--es action stop`，验证 5 秒内 VPN 停止、`daemon.log` 记录 `nexus: 已停止`。
@@ -84,7 +84,7 @@
 > 以下项目受限于云端沙箱无物理手机、真实蜂窝基带与硬件电量计，状态标为 **BLOCKED（待真机执行）**，供用户在真实手机上按步骤执行：
 
 1. **构建 arm64-v8a APK**：`rustup target add aarch64-linux-android && ANDROID_HOME=/opt/android-sdk tools/build-android.sh arm64-v8a`
-2. **安装与加入（无需 root）**：`adb install -r target/android/nexus.apk`，打开应用授权 VPN，在管理设备执行 `nexus device approve <短加入码>`。
+2. **安装与加入（无需 root）**：`adb install -r target/android/nexus-debug.apk`，打开应用授权 VPN，在管理设备执行 `nexus device approve <短加入码>`。
 3. **N1 日常替代验证**：导入脱敏 Clash 规则，验证国内 App 绕过 VPN 直连、目标服务经出口访问、`.internal` 私有服务访问及 UDP 公网出口。
 4. **N2 功耗对照（8 小时息屏 × 3 轮）**：固定亮度/后台/Wi-Fi，对比「无 VPN」「原有 Clash/EasyTier」「Nexus `balanced`」「Nexus `realtime`」，通过 `adb shell dumpsys batterystats` 记录电量与唤醒次数。
 5. **60 秒回退验证**：应用内点击「停止 VPN」，确认 60 秒内恢复既有网络或原 VPN 应用。

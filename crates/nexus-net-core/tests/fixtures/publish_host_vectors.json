@@ -1,0 +1,345 @@
+[
+  {
+    "input": "127.0.0.1",
+    "accepted": true,
+    "canonical": "127.0.0.1"
+  },
+  {
+    "input": "127.5.6.7",
+    "accepted": true,
+    "canonical": "127.5.6.7"
+  },
+  {
+    "input": "10.0.0.1",
+    "accepted": true,
+    "canonical": "10.0.0.1"
+  },
+  {
+    "input": "172.16.0.1",
+    "accepted": true,
+    "canonical": "172.16.0.1"
+  },
+  {
+    "input": "172.31.255.255",
+    "accepted": true,
+    "canonical": "172.31.255.255"
+  },
+  {
+    "input": "192.168.1.23",
+    "accepted": true,
+    "canonical": "192.168.1.23"
+  },
+  {
+    "input": " 192.168.1.23 ",
+    "accepted": true,
+    "canonical": "192.168.1.23"
+  },
+  {
+    "input": "::1",
+    "accepted": true,
+    "canonical": "::1"
+  },
+  {
+    "input": "0:0:0:0:0:0:0:1",
+    "accepted": true,
+    "canonical": "::1"
+  },
+  {
+    "input": "::0001",
+    "accepted": true,
+    "canonical": "::1"
+  },
+  {
+    "input": "2001:0DB8:0000:0000:0000:0000:0000:0001",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "0.0.0.0",
+    "accepted": false,
+    "error": "Unspecified",
+    "message": "不能发布未指定地址（0.0.0.0 或 ::）"
+  },
+  {
+    "input": "::",
+    "accepted": false,
+    "error": "Unspecified",
+    "message": "不能发布未指定地址（0.0.0.0 或 ::）"
+  },
+  {
+    "input": "255.255.255.255",
+    "accepted": false,
+    "error": "BroadcastOrMulticast",
+    "message": "不能发布广播或组播地址"
+  },
+  {
+    "input": "224.0.0.1",
+    "accepted": false,
+    "error": "BroadcastOrMulticast",
+    "message": "不能发布广播或组播地址"
+  },
+  {
+    "input": "239.255.255.250",
+    "accepted": false,
+    "error": "BroadcastOrMulticast",
+    "message": "不能发布广播或组播地址"
+  },
+  {
+    "input": "ff02::1",
+    "accepted": false,
+    "error": "BroadcastOrMulticast",
+    "message": "不能发布广播或组播地址"
+  },
+  {
+    "input": "169.254.169.254",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "169.254.170.2",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "169.254.0.1",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "100.100.100.200",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "168.63.129.16",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "fe80::1",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "fd00:ec2::254",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "fd20:ce::254",
+    "accepted": false,
+    "error": "LinkLocalOrMetadata",
+    "message": "不能发布链路本地或云元数据地址（如 169.254.169.254）"
+  },
+  {
+    "input": "172.15.255.255",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "172.32.0.0",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "192.167.1.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "11.0.0.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "8.8.8.8",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "1.1.1.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "192.0.2.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "198.51.100.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "203.0.113.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "0.1.2.3",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "240.0.0.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "100.64.0.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "fd00::1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "fc00::1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "2001:4860:4860::8888",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "2001:db8::1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "::FFFF:127.0.0.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "::ffff:127.0.0.1",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "::ffff:192.168.1.23",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "::ffff:169.254.169.254",
+    "accepted": false,
+    "error": "NotPrivate",
+    "message": "只能发布本机回环或局域网私有地址（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、::1）"
+  },
+  {
+    "input": "localhost",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "adb.local",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "example.com",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "phone.lan",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "http://192.168.1.23",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "192.168.1.23:5555",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "192.168.1.0/24",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "[::1]",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "fe80::1%wlan0",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "192.168.001.023",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "   ",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "192.168.1",
+    "accepted": false,
+    "error": "Syntax",
+    "message": "目标主机须为 IPv4 或 IPv6 字面地址（不支持主机名、协议、端口、方括号或网卡名）"
+  },
+  {
+    "input": "192.168.1.23 ",
+    "accepted": true,
+    "canonical": "192.168.1.23"
+  }
+]

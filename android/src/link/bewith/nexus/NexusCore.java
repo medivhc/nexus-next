@@ -149,4 +149,12 @@ final class NexusCore {
 
     /** R153：策略到达提示与生效版本横幅。memory 是上次返回的 plan.memory（第一次为空串）。 */
     static native String nativePolicyNotice(String dataDir, String memory, boolean enabled);
+
+    /** R299：把内存 payload 口令加密写单文件；口令/payload 用 byte[]，不在 JVM 堆外/磁盘留明文。 */
+    static native void nativeBackupSeal(String outputPath, byte[] passwordUtf8, byte[] payloadJson)
+        throws BackupException;
+
+    /** R299：读取、解密并校验备份，按新 byte[] 返回 payload JSON；失败抛 BackupException，不返回明文。 */
+    static native byte[] nativeBackupOpen(String inputPath, byte[] passwordUtf8)
+        throws BackupException;
 }

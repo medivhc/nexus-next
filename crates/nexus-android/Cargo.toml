@@ -21,9 +21,13 @@ tun-rs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde_json.workspace = true
 serde.workspace = true
+getrandom.workspace = true
 jni = { version = "0.21", default-features = false }
 libc = "0.2"
 log = "0.4"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"
+
+[dev-dependencies]
+base64 = "0.22"

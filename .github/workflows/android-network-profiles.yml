@@ -13,6 +13,27 @@ on:
       - 'android/tests/link/bewith/nexus/DiagReportTest.java'
       - 'android/src/link/bewith/nexus/RelayChoice.java'
       - 'android/tests/link/bewith/nexus/RelayChoiceTest.java'
+      - 'android/src/link/bewith/nexus/ConnectionSettings.java'
+      - 'android/src/link/bewith/nexus/ConnectionStore.java'
+      - 'android/src/link/bewith/nexus/RelayRebuildState.java'
+      - 'android/tests/link/bewith/nexus/ConnectionSettingsTest.java'
+      - 'android/tests/link/bewith/nexus/ConnectionStoreTest.java'
+      - 'android/tests/link/bewith/nexus/RelayRebuildStateTest.java'
+      - 'android/tests/stubs/android/content/SharedPreferences.java'
+      - 'android/src/link/bewith/nexus/MiniJson.java'
+      - 'android/src/link/bewith/nexus/BackupException.java'
+      - 'android/src/link/bewith/nexus/BackupInspection.java'
+      - 'android/src/link/bewith/nexus/BackupPrefs.java'
+      - 'android/src/link/bewith/nexus/BackupLabels.java'
+      - 'android/src/link/bewith/nexus/BackupHooks.java'
+      - 'android/src/link/bewith/nexus/BackupTransaction.java'
+      - 'android/src/link/bewith/nexus/BackupLock.java'
+      - 'android/src/link/bewith/nexus/BackupRules.java'
+      - 'android/src/link/bewith/nexus/BackupManager.java'
+      - 'android/src/link/bewith/nexus/BackupActivity.java'
+      - 'android/tests/link/bewith/nexus/BackupTransactionTest.java'
+      - 'android/tests/link/bewith/nexus/BackupLockTest.java'
+      - 'android/tests/link/bewith/nexus/BackupPayloadTest.java'
       - 'android/src/link/bewith/nexus/SpeedPanel.java'
       - 'android/tests/link/bewith/nexus/SpeedPanelTest.java'
       - 'android/src/link/bewith/nexus/WorkspaceDownloadJob.java'
@@ -65,6 +86,48 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           javac -d "$dir" android/src/link/bewith/nexus/RelayChoice.java android/tests/link/bewith/nexus/RelayChoiceTest.java
           java -cp "$dir" link.bewith.nexus.RelayChoiceTest
+      - name: Connection settings and store logic (R298)
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          javac -d "$dir" android/tests/stubs/android/content/SharedPreferences.java \
+            android/src/link/bewith/nexus/RelayChoice.java \
+            android/src/link/bewith/nexus/ConnectionSettings.java \
+            android/src/link/bewith/nexus/ConnectionStore.java \
+            android/src/link/bewith/nexus/RelayRebuildState.java \
+            android/tests/link/bewith/nexus/ConnectionSettingsTest.java \
+            android/tests/link/bewith/nexus/ConnectionStoreTest.java \
+            android/tests/link/bewith/nexus/RelayRebuildStateTest.java
+          java -cp "$dir" link.bewith.nexus.ConnectionSettingsTest
+          java -cp "$dir" link.bewith.nexus.ConnectionStoreTest
+          java -cp "$dir" link.bewith.nexus.RelayRebuildStateTest
+      - name: Backup transaction and payload rules (R299)
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          javac -d "$dir" \
+            android/tests/stubs/android/content/SharedPreferences.java \
+            android/src/link/bewith/nexus/RelayChoice.java \
+            android/src/link/bewith/nexus/ConnectionSettings.java \
+            android/src/link/bewith/nexus/ConnectionStore.java \
+            android/src/link/bewith/nexus/NetworkProfiles.java \
+            android/src/link/bewith/nexus/MiniJson.java \
+            android/src/link/bewith/nexus/BackupException.java \
+            android/src/link/bewith/nexus/BackupInspection.java \
+            android/src/link/bewith/nexus/BackupPrefs.java \
+            android/src/link/bewith/nexus/BackupLabels.java \
+            android/src/link/bewith/nexus/BackupHooks.java \
+            android/src/link/bewith/nexus/BackupTransaction.java \
+            android/src/link/bewith/nexus/BackupLock.java \
+            android/src/link/bewith/nexus/BackupRules.java \
+            android/tests/link/bewith/nexus/BackupTransactionTest.java \
+            android/tests/link/bewith/nexus/BackupPayloadTest.java \
+            android/tests/link/bewith/nexus/BackupLockTest.java
+          java -cp "$dir" link.bewith.nexus.BackupTransactionTest
+          java -cp "$dir" link.bewith.nexus.BackupPayloadTest
+          java -cp "$dir" link.bewith.nexus.BackupLockTest
       - name: Home measurement panel logic (R196)
         run: |
           set -euo pipefail

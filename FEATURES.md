@@ -1382,3 +1382,30 @@
 - 状态：已实现（候选源码，仿真/真实 CLI 与完整 CI 未运行；见 [需求与验收](docs/feature-points/drive-discovery.md)）
 - `nexus drive discover` / `--json` 显式查询名册里的其他存储设备，返回可发现的工作区名、提交号和逐节点状态，不同步或改变本机工作树。未能联系和查询失败明确表示未知。
 - 复用线上已有 DriveInfo；只追加本机控制请求/回应，不变更线上协议及默认 `drive ls`/MCP。由于查询使用设备身份，本命令只允许本机所有者，agent 凭据一律拒绝（未来如支持，需逐远端授权和适配工具）。
+
+### R297 Android 固定发布签名与版本号自动派生
+- 状态：已实现（本地单测/构建/验签见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；真实发布密钥、GitHub secrets/vars、tag 发布与真机 0.6.12 卸载升级链 `NOT_RUN`）
+- `tools/build-android.sh` 未设置 `NEXUS_ANDROID_SIGNING` 时走 debug，只产出 `target/android/nexus-debug.apk`；显式空串/非法值退出 2；`release` 必须从外部 keystore 读取全部签名材料，缺项/非法/路径/权限/alias/口令失败在编译前非零退出，绝不现场生成密钥或回退 debug，只产出 `target/android/nexus-release.apk`。
+- APK 的 `versionName` 来自 `Cargo.toml` workspace 版本、`versionCode` 按 `major*1_000_000+minor*1_000+patch` 派生并在 `aapt2 link` 注入；非法版本退出 2。
+- `tools/android_release.py verify-apk` 校验 v2/v3 签名、唯一签名者、证书 SHA-256 等于公开变量 `ANDROID_CERT_SHA256`、包名/版本/label/SDK/非 debuggable/ABI；发布 workflow 在 `build-android` 自身校验 tag 与 Cargo 版本、secrets/变量、临时 keystore 清理与只上传 release APK。
+- 交付文档明确列出 keystore 生成、离线备份、secrets/变量名、验证命令、丢失/泄露后果，以及 0.6.12 → 第一个固定签名版必须最后一次卸载且 0.6.12 无法先备份。
+
+### R298 Android 新装默认中继与碰头预置
+- 状态：已实现（本地 JDK/Rust/Android 逻辑验证见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；真实手机公网 signal/碰头可达性、模拟器 e2e `NOT_RUN`）
+- 新装首次启动且当前网络 profile 无既有连接/入网/身份文件、无旧 `nexus_relay` prefs 时，写入默认中继候选 `https://signal.bewith.link`（`relay_public_fallback=true`，R291 默认中继公共后备开启）与碰头候选 `https://signal.bewith.link/pkarr`、`http://124.221.50.187:3341/pkarr`（按序，`rendezvous_public_fallback=false`）；`seeded=true` 一次性写盘（`commit()` 同步）；用户可关闭中继公共后备，已保存 JSON 的显式 false 不被默认值覆盖。
+- 任一既有 `nexus_relay` 键、core 文件（`connectivity-v1.bin`/`roster.bin`/`enrollment-v1.bin`/`device_key.bin`）、`network-profiles.properties` 普通文件（含仅 legacy）或 `network-profiles/` 子目录存在时不注入默认：旧 prefs 迁移保留旧语义且保留原 prefs；既有 profile 保存空候选 + 公共后备 true；之后清空候选绝不重新注入。
+- 「中继与碰头」设置页同时编辑中继/碰头候选（添加/编辑/删除/清空、公共后备开关、HTTP 非阻断提示、空态文案），保存失败回滚原设置；损坏配置不覆写并显示固定横幅，Java 启动传 `publicFallbackOnly()` 合法 JSON 给核心，非法 JSON 直接拒绝。
+- 核心启动接收 `connectionJson` 与可选 `relayOverride`/`rendezvousOverride`（自动化 `.Automation` 覆盖对应侧），按候选顺序展开多候选与公共后备，空且无后备用 `disabled`；不改桌面/CLI 全局默认与根签名配置语义。
+
+### R299 Android 身份与配置口令加密导出/导入
+- 状态：已实现（本地 Rust/JDK 单测与静态门见 [需求与验收](docs/feature-points/android-upgrade-continuity.md)；模拟器 e2e、真机 SAF 导出/卸载重装导入/真机代理启动 `NOT_RUN`）
+- 安全设置新增「身份与配置备份」入口（`BackupActivity`，`exported=false`、`FLAG_SECURE`），顶部固定警告“备份文件……等同于身份私钥”；导出当前选中 profile 的 `device_key.bin`、根/名册/成员授权/网络连接配置/代理引擎原始配置与订阅/App 设置（白名单），排除 Vault、工作区、诊断日志、Android Keystore 签名审批、推送登记、`VPN_ENABLED` 与其他 profile。
+- 单文件 `NEXUSBKP` v1 容器：Argon2id（19456 KiB/2/1）派生 32 字节密钥 + AES-256-GCM（12B 随机 nonce、16B tag），header 固定参数严格校验并拒绝重复 key，header 后 32 字节 `SHA-256(ciphertext||tag)` checksum 不参与 AAD（C1）；口令按 UTF-8 字节 12..1024、不 trim/不规范化；导出与导入均不落明文临时文件，payload 只在内存并清零（C2/C14）；JNI 只接收 `byte[]` 口令/payload 并抛 `BackupException`。
+- 未入网目标确认一次、已入网目标显示覆盖警告并必须两次确认（S16）；inspect 绑定 active profile 与 canonical dataDir（C12），apply 重读并校验源文件 SHA-256（S12 `backup_changed`）。导入事务写入 staging/backup/journal，原子替换、失败回滚、启动/服务/备份入口幂等恢复（S18），损坏 journal 或回滚失败阻塞 VPN/备份入口并保留证据（S19）；备份缺失的可选根密钥/连接/代理文件会删除旧目标，代理运行态派生文件清理，`binary_path` 只保留 schema、导入丢弃（S21）。
+
+### R300 本机服务发布可指定局域网目标主机（含无线调试配对端口）
+- 状态：已实现（本地 Rust 纯逻辑/管理/运行时/真实 daemon 定向测试与静态门见 [需求与验收](docs/feature-points/local-service-lan-publish.md)；管理页浏览器 UI 与真机配对 `NOT_RUN` / `BLOCKED(real-device)`）
+- 管理页「发布本机服务」新增「目标主机」字段（默认 `127.0.0.1`，可填 `127/8`、RFC1918 私有 IPv4 或 `::1`；拒绝公网、未指定、广播/组播、链路本地/云元数据、主机名与非法格式）；默认 `127.0.0.1` 时省略 `host` 兼容旧管理层，旧请求（无 `host`/`host:null`）仍发布到 `127.0.0.1:port` 且响应 `{"path":...}` 不变；非回环确认区逐字显示实际 `host:port` 与风险文案。
+- 统一纯逻辑校验 `nexus-net-core::publish_host`（管理/运行时/CLI `publish --host` 共用、无 `std::net`、共享向量 `publish_host_vectors.json`），固定五类中文错误；运行时 `publish` 在保存前拒绝 `port=0` 与非法/危险地址并返回 `InvalidInput`，不写 `services`；历史已存非法记录不被加载期删除，仍可列出/撤销。
+- 本机控制通道末尾追加 `LocalServiceRegistrationsV2`/`LocalServiceRegistrationV2`（含 `host`）与回应，旧 `LocalServiceRegistrations` 编码/语义不变且只列回环，新旧共用 revision 缓存，agent 调用 V2 被拒；`WIRE_MINOR` 33→34，旧 compat fixtures 不变，`docs/protocol.md` 记录 19.34。
+- 「已登记的本机服务」列表/取消确认显示实际 `host:port`；ADB 引导改为配对（局域网 IP）与连接（可用回环）两步；`docs/requirements-matrix.md` 不随本 commit 修改，由 Lead 串行同步。

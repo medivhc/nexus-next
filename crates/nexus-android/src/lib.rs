@@ -6,6 +6,7 @@
 //!
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
+mod backup;
 mod dns_probe;
 mod local_forward;
 mod network_invite;
@@ -43,9 +44,10 @@ static STOP: Mutex<Option<DaemonStop>> = Mutex::new(None);
 static LAST_EXIT: Mutex<Option<String>> = Mutex::new(None);
 
 struct StartNetwork {
-    relay: String,
+    relay_override: Option<String>,
+    rendezvous_override: Option<String>,
+    connection_json: Option<String>,
     discovery: bool,
-    rendezvous: String,
     power_mode: nexus_net_core::power::PowerMode,
 }
 
@@ -66,7 +68,14 @@ fn start(
     network: StartNetwork,
     adapters: StartAdapters,
 ) -> Result<(), String> {
-    let StartNetwork { relay, discovery, rendezvous, power_mode } = network;
+    let StartNetwork { relay_override, rendezvous_override, connection_json, discovery, power_mode } = network;
+    // 在创建线程/改变状态前验证连接配置与候选，非法输入直接使本次启动失败。
+    let (config, extra_rendezvous) = start_transport(
+        relay_override.as_deref(),
+        rendezvous_override.as_deref(),
+        connection_json.as_deref(),
+        discovery,
+    )?;
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
         return Err("已经在运行".into());
@@ -99,11 +108,6 @@ fn start(
                         // SAFETY: VpnService.establish() 给出的描述符，所有权交给我们（Java 一侧 detachFd）。
                         let device = unsafe { tun_rs::AsyncDevice::from_fd(tun_fd.into_raw_fd()) }
                             .map_err(|e| format!("网卡：{e}"))?;
-                        let mut config = daemon::transport_config(false, std::slice::from_ref(&relay), !discovery)?;
-                        if let Some(r) = rendezvous_override(&rendezvous) {
-                            config.rendezvous = r;
-                        }
-                        config.scheduling = true;
                         let opts = daemon::Options {
                             #[cfg(target_os = "linux")]
                             managed_services: Vec::new(),
@@ -120,7 +124,7 @@ fn start(
                                 on_traffic: traffic,
                             }),
                             exit_to_own_addresses: false,
-                            mesh: Default::default(),
+                            mesh: daemon::MeshOptions { extra_rendezvous, ..Default::default() },
                             host: Default::default(),
                             power_mode: Some(power_mode),
                         };
@@ -166,6 +170,46 @@ fn start(
         return Err(format!("无法启动线程：{e}"));
     }
     Ok(())
+}
+
+/// 把 Android 连接配置（R298）与自动化 override 转成传输层启动参数。
+/// `connection_json` 为 null/空串按 publicFallbackOnly 处理；非空非法 JSON 直接拒绝。
+pub fn start_transport(
+    relay_override: Option<&str>,
+    rendezvous_override: Option<&str>,
+    connection_json: Option<&str>,
+    discovery: bool,
+) -> Result<(nexus_fabric_iroh::Config, Vec<String>), String> {
+    use nexus_core_proto::connection_settings::{
+        normalize_relay_candidate, normalize_rendezvous_candidate, ConnectionSettings,
+    };
+    let settings = match connection_json {
+        None | Some("") => ConnectionSettings::public_fallback_only(),
+        Some(text) => ConnectionSettings::from_json(text)
+            .map_err(|e| format!("连接设置不合法：{e}"))?,
+    };
+    let relays = match relay_override {
+        None => settings.effective_relays(),
+        Some("default") => vec!["default".to_string()],
+        Some("disabled") => vec!["disabled".to_string()],
+        Some(url) => vec![normalize_relay_candidate(url)
+            .map_err(|e| format!("中继覆盖地址不合法：{e}"))?],
+    };
+    let rendezvous = match rendezvous_override {
+        None => settings.effective_rendezvous(),
+        Some("default") => vec!["default".to_string()],
+        Some("disabled") => vec!["disabled".to_string()],
+        Some(url) => vec![normalize_rendezvous_candidate(url)
+            .map_err(|e| format!("碰头覆盖地址不合法：{e}"))?],
+    };
+    let mut config = daemon::transport_config(false, &relays, !discovery)?;
+    let mut extra_rendezvous = Vec::new();
+    if let Some((main, extra)) = daemon::parse_rendezvous(&rendezvous)? {
+        config.rendezvous = main;
+        extra_rendezvous = extra;
+    }
+    config.scheduling = true;
+    Ok((config, extra_rendezvous))
 }
 
 /// 应用启动参数里的碰头服务（M11.2）：`None` 表示沿用默认（跟随 discovery）。
@@ -238,6 +282,14 @@ pub fn screen_json(data_dir: &std::path::Path, held: &str, renew: bool, now_ms: 
 
 fn string(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(Into::into).unwrap_or_default()
+}
+
+fn optional_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    if s.as_raw().is_null() {
+        None
+    } else {
+        Some(string(env, s))
+    }
 }
 
 fn app_router(env: &mut JNIEnv, service: &JObject, strict: bool) -> jni::errors::Result<AppRouter> {
@@ -324,9 +376,10 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     data_dir: JString,
     name: JString,
     tun_fd: jint,
-    relay: JString,
+    relay_override: JString,
+    rendezvous_override: JString,
+    connection_json: JString,
     discovery: jboolean,
-    rendezvous: JString,
     power_mode: JString,
     full_capture: jboolean,
     strict_app_mode: jboolean,
@@ -352,8 +405,10 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
             }
         });
     }
-    let (data_dir, name, relay) = (string(&mut env, &data_dir), string(&mut env, &name), string(&mut env, &relay));
-    let rendezvous = string(&mut env, &rendezvous);
+    let (data_dir, name) = (string(&mut env, &data_dir), string(&mut env, &name));
+    let relay_override = optional_string(&mut env, &relay_override);
+    let rendezvous_override = optional_string(&mut env, &rendezvous_override);
+    let connection_json = optional_string(&mut env, &connection_json);
     let power_mode = nexus_net_core::power::PowerMode::parse(&string(&mut env, &power_mode));
     let native_lib_dir = string(&mut env, &native_lib_dir);
     if !native_lib_dir.trim().is_empty() {
@@ -389,7 +444,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
         data_dir.into(),
         name,
         tun_fd,
-        StartNetwork { relay, discovery: discovery != 0, rendezvous, power_mode },
+        StartNetwork { relay_override, rendezvous_override, connection_json, discovery: discovery != 0, power_mode },
         observers,
     ) {
         Ok(()) => 0,
@@ -1557,4 +1612,70 @@ fn drive_download_json(data_dir: &std::path::Path, job: &str, path: &str, commit
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn drive_download_json(_data_dir: &std::path::Path, _job: &str, _path: &str, _commit: &str) -> String {
     serde_json::json!({"ok": false, "error": "该平台不支持 Android 私有下载"}).to_string()
+}
+
+#[cfg(test)]
+mod connection_settings_tests {
+    use super::*;
+
+    // covers: R298 F298-3
+    #[test]
+    fn connection_settings_start_plan_and_overrides() {
+        use nexus_core_proto::connection_settings::ConnectionSettings;
+        let defaults = ConnectionSettings::default().to_json();
+        let (cfg, extra) = start_transport(None, None, Some(&defaults), true).unwrap();
+        let nexus_fabric_iroh::Relay::Pool(pool) = cfg.relay else { panic!("R291 默认中继含公共后备，应为池") };
+        assert_eq!(pool[0], "https://signal.bewith.link");
+        assert!(pool.len() > 1);
+        assert_eq!(cfg.rendezvous.as_deref(), Some("https://signal.bewith.link/pkarr"));
+        assert_eq!(extra, vec!["http://124.221.50.187:3341/pkarr".to_string()]);
+        // relay override 只影响中继侧，碰头仍来自连接配置
+        let (cfg, extra) = start_transport(Some("default"), None, Some(&defaults), true).unwrap();
+        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Default);
+        assert_eq!(cfg.rendezvous.as_deref(), Some("https://signal.bewith.link/pkarr"));
+        assert_eq!(extra.len(), 1);
+        // rendezvous override 只影响碰头侧：disabled 为空，不偷偷切回默认
+        let (cfg, extra) = start_transport(None, Some("disabled"), Some(&defaults), true).unwrap();
+        let nexus_fabric_iroh::Relay::Pool(pool) = cfg.relay else { panic!("默认中继池") };
+        assert_eq!(pool[0], "https://signal.bewith.link");
+        assert_eq!(cfg.rendezvous, None);
+        assert!(extra.is_empty());
+        // 已保存显式 relay false 不被新默认 true 覆盖：只走预置中继。
+        let explicit_off = defaults.replace("\"relay_public_fallback\":true", "\"relay_public_fallback\":false");
+        let (cfg, _) = start_transport(None, None, Some(&explicit_off), true).unwrap();
+        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Custom("https://signal.bewith.link".into()));
+        let (cfg, extra) = start_transport(Some("disabled"), Some("default"), Some(&defaults), true).unwrap();
+        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Disabled);
+        assert_eq!(cfg.rendezvous.as_deref(), Some(nexus_fabric_iroh::rendezvous::DEFAULT_URL));
+        assert!(extra.is_empty());
+        // 空候选 + fallback 关闭 → disabled
+        let cleared = ConnectionSettings { relay_candidates: vec![], relay_public_fallback: false, rendezvous_candidates: vec![], rendezvous_public_fallback: false, ..ConnectionSettings::default() };
+        let (cfg, extra) = start_transport(None, None, Some(&cleared.to_json()), true).unwrap();
+        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Disabled);
+        assert_eq!(cfg.rendezvous, None);
+        assert!(extra.is_empty());
+        // Java 在损坏配置时传 publicFallbackOnly；普通公共后备语义
+        let (cfg, extra) = start_transport(None, None, Some(&ConnectionSettings::public_fallback_only().to_json()), true).unwrap();
+        assert_eq!(cfg.relay, nexus_fabric_iroh::Relay::Default);
+        assert_eq!(cfg.rendezvous.as_deref(), Some(nexus_fabric_iroh::rendezvous::DEFAULT_URL));
+        assert!(extra.is_empty());
+        // 非法/损坏 JSON 与覆盖地址直接拒绝，不静默回退
+        assert!(start_transport(None, None, Some("{"), true).is_err());
+        assert!(start_transport(None, None, Some(&defaults.replace("\"seeded\":true", "\"seeded\":false")), true).is_err());
+        assert!(start_transport(None, None, Some(&defaults.replace("\"version\":1", "\"version\":2")), true).is_err());
+        assert!(start_transport(None, None, Some(&defaults.replace("https://signal.bewith.link", "https://u:p@signal.bewith.link")), true).is_err());
+        assert!(start_transport(None, None, Some(&defaults.replace("https://signal.bewith.link/pkarr", "https://signal.bewith.link/other")), true).is_err());
+        let dup = ConnectionSettings::default().to_json().replace("[\"https://signal.bewith.link\"]", "[\"https://signal.bewith.link\",\"https://signal.bewith.link\"]");
+        assert!(start_transport(None, None, Some(&dup), true).is_err());
+        assert!(start_transport(Some("http://u:p@relay.example"), None, Some(&defaults), true).is_err());
+        assert!(start_transport(None, Some("http://relay.example/notpkarr"), None, true).is_err());
+        // 多候选按序；fallback 追加到末尾
+        let multi = ConnectionSettings { relay_candidates: vec!["https://a.example".into(), "https://b.example".into()], relay_public_fallback: true, rendezvous_candidates: vec!["https://pk.example/pkarr".into()], rendezvous_public_fallback: false, ..ConnectionSettings::default() };
+        let (cfg, _) = start_transport(None, None, Some(&multi.to_json()), true).unwrap();
+        let nexus_fabric_iroh::Relay::Pool(pool) = cfg.relay else { panic!("expected pool") };
+        assert_eq!(pool[0], "https://a.example");
+        assert_eq!(pool[1], "https://b.example");
+        assert!(pool.len() > 2);
+        assert_eq!(cfg.rendezvous.as_deref(), Some("https://pk.example/pkarr"));
+    }
 }
