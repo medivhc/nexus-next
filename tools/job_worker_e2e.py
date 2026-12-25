@@ -239,6 +239,69 @@ def remote_owner_replacement(binary, root):
     print("PASS: real remote owner replacement, same-key isolation, revoked queued job quarantined, new owner result")
 
 
+def quota_saturation(binary, root):
+    # Ordinary direct mode must retain the existing count-only contract.
+    default_node = Node(binary, root / "default", "quota-default")
+    with default_node.daemon("loopback"):
+        default_node.cli("init", "--name", default_node.name, "--skip-recovery-check")
+        require("experimental job admission budget enabled" not in (default_node.root / "daemon.log").read_text(errors="replace"),
+                "default daemon unexpectedly enabled experimental budget")
+        payload = default_node.root / "max-input"
+        payload.write_bytes(b"x" * (256 * 1024))
+        default_ids = []
+        for i in range(32):
+            row = default_node.cli("job", "submit", CAP, "--input-file", str(payload),
+                                   "--idempotency-key", f"default-{i}", "--ttl", "5m")
+            default_ids.append(row["id"])
+        require(len(set(default_ids)) == 32, "default admission changed with experimental quota")
+    print("PASS: default direct queue accepts 32 max-size inputs without opt-in")
+
+    # Only the explicit startup flag enables the experimental policy.
+    node = Node(binary, root / "opt-in", "quota-fixture")
+    flags = ["--job-admission-budget"]
+    def expect_rejected():
+        p = subprocess.run([*node.prefix, "job", "submit", CAP, "--input-file", str(payload),
+                            "--idempotency-key", "quota-31", "--ttl", "5m", "--json"],
+                           cwd=node.root, env=node.env, capture_output=True, timeout=35, check=False)
+        diagnostic = p.stderr.decode("utf-8", errors="replace")[:512]
+        print(f"quota synthetic rejection exit={p.returncode} stderr={diagnostic!r}", flush=True)
+        require(p.returncode == 106, "quota must return the structured InvalidState exit")
+        error = json.loads(p.stderr)
+        require(error["error"] == "invalid_state" and "所有者字节" in error["message"],
+                "quota admission did not return structured owner-limit error")
+
+    with node.daemon("loopback", daemon_args=flags):
+        node.cli("init", "--name", node.name, "--skip-recovery-check")
+        require("experimental job admission budget enabled" in (node.root / "daemon.log").read_text(errors="replace"),
+                "opt-in daemon did not announce budget enablement")
+        payload = node.root / "max-input"
+        payload.write_bytes(b"x" * (256 * 1024))
+        accepted = []
+        for i in range(31):
+            row = node.cli("job", "submit", CAP, "--input-file", str(payload),
+                           "--idempotency-key", f"quota-{i}", "--ttl", "5m")
+            accepted.append(row["id"])
+        expect_rejected()
+    with node.daemon("loopback", daemon_args=flags):
+        require("experimental job admission budget enabled" in (node.root / "daemon.log").read_text(errors="replace"),
+                "restart lost experimental budget opt-in")
+        expect_rejected()
+        retry = node.cli("job", "submit", CAP, "--input-file", str(payload),
+                         "--idempotency-key", "quota-0", "--ttl", "5m")
+        require(retry["id"] == accepted[0], "saturated retry changed accepted receipt")
+        marker = node.root / "quota-worker-marker"
+        p = worker(node, mark_command(marker))
+        require(p.returncode == 0 and marker.read_text() == "x", "saturation prevented accepted job settling")
+        page = node.cli("job", "ls-page", "--limit", "128", "--capability", CAP)
+        require({j["id"] for j in page["jobs"]} == set(accepted) and page["next_cursor"] is None,
+                "quota admission silently evicted or added records")
+        end = [j for j in page["jobs"] if j["status"] == "succeeded"]
+        require(len(end) == 1, "expected a settled accepted task")
+        result = node.cli("job", "result", end[0]["id"])
+        require(result["result_text"] == payload.read_text(), "max-size result lost under quota")
+    print("PASS: explicit CLI quota threshold after restart, retained same-key retry, accepted max-size settlement, no eviction")
+
+
 def old_compat(new, old, root):
     # Both directions use different fresh data dirs, no unsafe downgrade of a live store.
     for daemon_bin, worker_bin, label in ((new, old, "old-worker"), (old, new, "old-daemon")):
@@ -270,6 +333,7 @@ def main():
         root = Path(tmp)
         one_version(binary, root / "current")
         remote_owner_replacement(binary, root / "remote-owner")
+        quota_saturation(binary, root / "quota")
         if args.legacy_old_bin:
             old_compat(binary, args.legacy_old_bin.resolve(strict=True), root / "compat")
 

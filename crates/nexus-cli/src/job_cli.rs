@@ -157,33 +157,6 @@ fn job_line(job: &Job) -> String {
     line
 }
 
-fn code_text(code: nexus_wire::ErrorCode) -> &'static str {
-    match code {
-        nexus_wire::ErrorCode::UnsupportedVersion => "unsupported_version",
-        nexus_wire::ErrorCode::UnknownNode => "unknown_node",
-        nexus_wire::ErrorCode::Unreachable => "unreachable",
-        nexus_wire::ErrorCode::Internal => "internal",
-        nexus_wire::ErrorCode::Denied => "denied",
-        nexus_wire::ErrorCode::StaleRoster => "stale_roster",
-        nexus_wire::ErrorCode::InvalidState => "invalid_state",
-        nexus_wire::ErrorCode::InvalidInput => "invalid_input",
-        nexus_wire::ErrorCode::SpawnFailed => "spawn_failed",
-        nexus_wire::ErrorCode::NotFound => "not_found",
-        nexus_wire::ErrorCode::ApprovalDenied => "approval_denied",
-        nexus_wire::ErrorCode::ApprovalTimeout => "approval_timeout",
-        nexus_wire::ErrorCode::ConnectTimeout => "connect_timeout",
-        nexus_wire::ErrorCode::Unknown => "unknown",
-    }
-}
-
-fn job_from(resp: CtlResponse) -> Result<Job, String> {
-    match resp {
-        CtlResponse::Job(job) => Ok(job),
-        CtlResponse::Error(e) => Err(format!("{}: {}", code_text(e.code), e.message)),
-        other => Err(format!("常驻程序的回应无法理解：{other:?}")),
-    }
-}
-
 fn write_result<K: Sink>(sink: &mut K, job: &Job, out: Option<&PathBuf>, json_out: bool) -> i32 {
     if job.status != JobStatus::Succeeded {
         let why = match &job.error {
@@ -343,9 +316,12 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                     return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）"))
                 }
             };
-            let job = match job_from(resp) {
-                Ok(j) => j,
-                Err(why) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &why),
+            let job = match resp {
+                CtlResponse::Job(job) => job,
+                // Preserve the server's classification (e.g. quota/queue
+                // saturation is InvalidState, not malformed caller input).
+                CtlResponse::Error(e) => return fail_wire(sink, &e),
+                _ => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的任务提交回应无法理解"),
             };
             if !*wait {
                 if *json {
@@ -664,6 +640,30 @@ mod fenced_worker_tests {
         let code = run(&cmd, &ctl, &mut tokio::io::empty(), &mut sink).await;
         assert!(ctl.replies.borrow().is_empty());
         (code, sink, ctl.requests.into_inner())
+    }
+
+    #[tokio::test]
+    async fn submit_preserves_daemon_wire_error_classification() {
+        use nexus_wire::ErrorCode;
+        for error in [ErrorCode::InvalidState, ErrorCode::InvalidInput, ErrorCode::Denied,
+            ErrorCode::Internal, ErrorCode::UnsupportedVersion] {
+            let ctl = Replies {
+                replies: RefCell::new(vec![Some(CtlResponse::Error(WireError::new(error, "synthetic rejection")))].into()),
+                requests: RefCell::new(Vec::new()),
+            };
+            let cmd = JobCmd::Submit { target: "build".into(), input: Some("fixture".into()),
+                input_file: None, idempotency_key: Some("key".into()), ttl: "5m".into(),
+                wait: false, poll_interval: 1.0, json: true };
+            let mut sink = Captured::default();
+            let code = run(&cmd, &ctl, &mut tokio::io::empty(), &mut sink).await;
+            let (expected_exit, expected_kind) = crate::exit_for(error);
+            assert_eq!(code, expected_exit);
+            let json: Value = serde_json::from_slice(&sink.stderr).unwrap();
+            assert_eq!(json["error"], expected_kind);
+            assert_eq!(json["message"], "synthetic rejection");
+            assert!(sink.stdout.is_empty());
+            assert!(matches!(&ctl.requests.borrow()[..], [CtlRequest::JobSubmit { .. }]));
+        }
     }
 
     #[tokio::test]

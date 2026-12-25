@@ -67,7 +67,7 @@ fn main() {
         match &cli.cmd {
             Cmd::Daemon {
                 action: _,
-                name, local_only, preflight, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
+                name, local_only, preflight, job_admission_budget, relay, relay_only, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
@@ -256,7 +256,7 @@ fn main() {
                     // 桌面/服务器默认（R281）：不注入移动端电源模式档位，传输层保持 1s/5s。
                     power_mode: None,
                 };
-                match daemon::run(opts, daemon::signalled()).await {
+                match daemon::run_with_job_admission_budget(opts, daemon::signalled(), *job_admission_budget).await {
                     Ok(()) => 0,
                     Err(e) => {
                         Terminal.err(format!("nexus daemon: {e}\n").as_bytes());
