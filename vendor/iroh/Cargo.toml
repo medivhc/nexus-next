@@ -537,3 +537,12 @@ check-cfg = [
     "cfg(iroh_loom)",
     "cfg(skip_patchbay)",
 ]
+
+# NEXUS: R292 S3 — standalone vendor/iroh 单测门禁使用本仓 vendored 依赖（noq/noq-proto/noq-udp/
+# ipstack/iroh-relay），使被 workspace exclude 的 vendor/iroh 测试可直接编译执行（如 R291/R292
+# 路径惩罚回归）。
+[patch.crates-io]
+noq = { path = "../noq" }
+noq-proto = { path = "../noq-proto" }
+noq-udp = { path = "../noq-udp" }
+iroh-relay = { path = "../iroh-relay" }

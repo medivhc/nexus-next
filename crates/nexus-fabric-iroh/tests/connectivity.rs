@@ -18,7 +18,7 @@ async fn local_relay() -> (iroh_relay::server::Server, String) {
 
 /// 只经中继的节点（没有 UDP 直连），中继池是 `relays`。
 async fn relay_only(seed: u8, relays: Vec<String>) -> IrohTransport {
-    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+    IrohTransport::bind([seed; 32], Config { relay: Relay::Pool(relays), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: true,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
         .await
         .unwrap()
 }
@@ -382,7 +382,7 @@ async fn relay_stream_continuity(mode: StandbyMode, fault: RelayFault) {
     r2.shutdown().await.unwrap();
 }
 
-// covers: R127
+// covers: R127 R293 F293-1, F293-2, F293-3
 #[tokio::test(flavor = "current_thread")]
 async fn relay_stream_continuity_on_demand_exit() {
     tokio::task::LocalSet::new()
@@ -622,3 +622,463 @@ async fn evicting_cached_connection_forces_a_fresh_dial() {
         })
         .await;
 }
+
+// covers: R288 F288-1, F288-3
+#[tokio::test(flavor = "current_thread")]
+async fn relay_pool_shared_keeps_all_relays_connected_and_survives_one_exit() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (r1, u1) = local_relay().await;
+            let (_r2, u2) = local_relay().await;
+            let (_r3, u3) = local_relay().await;
+            let pool = vec![u1.clone(), u2.clone(), u3.clone()];
+            let mut nodes = Vec::new();
+            for (seed, order) in [(1u8, 0usize), (2, 1), (3, 2), (4, 0)] {
+                let t = std::rc::Rc::new(relay_only(seed, pool.clone()).await);
+                // 每个节点的优先级偏好不同，但池内全部中继仍须保持连接。
+                let urls = [u1.clone(), u2.clone(), u3.clone()];
+                let choices: Vec<RelayChoice> = (0..3)
+                    .map(|i| {
+                        let idx = (i + order) % 3;
+                        RelayChoice::new(urls[idx].clone(), idx as u8)
+                    })
+                    .collect();
+                t.set_relays(&choices).await.unwrap();
+                spawn_echo(t.clone());
+                nodes.push(t);
+            }
+            let ids: Vec<NodeId> = nodes.iter().map(|t| t.node_id()).collect();
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        nodes[i].add_hint(ids[j], &nodes[j].local_hint());
+                    }
+                }
+            }
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    loop {
+                        let runtime = t.relay_runtime();
+                        if [&u1, &u2, &u3].iter().all(|u| {
+                            runtime
+                                .iter()
+                                .find(|r| r.url.trim_end_matches('/') == u.trim_end_matches('/'))
+                                .is_some_and(|r| r.connected)
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("R288：池内三个中继应全部保持已连接");
+            }
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
+                    if i != j {
+                        echo_within(node, *id, Duration::from_secs(8)).await;
+                    }
+                }
+            }
+            // 杀掉 R1：其余池内中继立即承载，10 秒内所有两两通信仍通且无节点报告零已连接中继。
+            r1.shutdown().await.unwrap();
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let runtime = t.relay_runtime();
+                        let r2_ok = runtime
+                            .iter()
+                            .find(|r| r.url.trim_end_matches('/') == u2.trim_end_matches('/'))
+                            .is_some_and(|r| r.connected);
+                        let any_connected = runtime.iter().any(|r| r.connected);
+                        if r2_ok && any_connected {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("R288：单中继失效后其余已连接中继应可用，不出现零已连接中继");
+            }
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
+                    if i != j {
+                        echo_within(node, *id, Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        })
+        .await;
+}
+
+// covers: R291 F291-1
+#[tokio::test(flavor = "current_thread")]
+async fn public_relay_fallback_takes_over_when_own_relay_exits() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (own, own_url) = local_relay().await;
+            let (_fb1, fb1_url) = local_relay().await;
+            let (_fb2, fb2_url) = local_relay().await;
+            let make = |seed: u8| {
+                let own_url = own_url.clone();
+                let fallback = vec![fb1_url.clone(), fb2_url.clone()];
+                async move {
+                    IrohTransport::bind(
+                        [seed; 32],
+                        Config {
+                            relay: Relay::Pool(vec![own_url]),
+                            discovery: false,
+                            bind: None,
+                            direct: false,
+                            scheduling: true,
+                            rendezvous: None,
+                            allow_virtual_direct: false,
+                            keepalive: None,
+                            public_relay_fallback: true,
+                            public_relay_urls: Some(fallback),
+                            allow_loopback_relays: true,
+                            egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            let nodes = [
+                std::rc::Rc::new(make(31).await),
+                std::rc::Rc::new(make(32).await),
+                std::rc::Rc::new(make(33).await),
+            ];
+            let ids: Vec<NodeId> = nodes.iter().map(|t| t.node_id()).collect();
+            for i in 0..nodes.len() {
+                for j in 0..nodes.len() {
+                    if i != j {
+                        nodes[i].add_hint(ids[j], &nodes[j].local_hint());
+                    }
+                }
+            }
+            for t in &nodes {
+                spawn_echo(t.clone());
+            }
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    loop {
+                        let rt = t.relay_runtime();
+                        let own_ok = rt.iter().any(|r| r.url.trim_end_matches('/') == own_url.trim_end_matches('/') && r.connected);
+                        let fb_ok = [&fb1_url, &fb2_url].iter().all(|u| {
+                            rt.iter().any(|r| r.url.trim_end_matches('/') == u.trim_end_matches('/') && r.connected)
+                        });
+                        if own_ok && fb_ok {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("公共后备与自有中继均应保持连接");
+            }
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
+                    if i != j {
+                        echo_within(node, *id, Duration::from_secs(8)).await;
+                    }
+                }
+            }
+            // 自有中继退出：公共后备立即接管，不出现零已连接中继，10 秒内两两仍通。
+            own.shutdown().await.unwrap();
+            for t in &nodes {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let rt = t.relay_runtime();
+                        let fb_connected = [&fb1_url, &fb2_url].iter().filter(|u| {
+                            rt.iter().any(|r| r.url.trim_end_matches('/') == u.trim_end_matches('/') && r.connected)
+                        }).count();
+                        if fb_connected == 2 && rt.iter().any(|r| r.connected) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("自有中继全部失效后公共后备应在 10 秒内接管且无零中继窗口");
+            }
+            for (i, node) in nodes.iter().enumerate() {
+                for (j, id) in ids.iter().enumerate() {
+                    if i != j {
+                        echo_within(node, *id, Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        })
+        .await;
+}
+
+// covers: R289 F289-3
+#[tokio::test(flavor = "current_thread")]
+async fn relay_quarantine_then_recovery_rebuilds_peer_path() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // CR-2：真实回环中继 + 黑洞夹具。R1 对 A/B 均不可用（黑洞），R2 仅 A 可用，
+            // 所以 B 只能经 R1 与 A 通信：A 必须把 R1 隔离 → 解除黑洞 → 连续恢复成功 →
+            // 重建到 B 的 peer 路径并恢复 echo，不能出现“recovered 事件但 peer 永久离线”。
+            let (r1_server, _) = local_relay().await;
+            let (r1_url, hole) = blackholable(r1_server.http_addr().unwrap()).await;
+            hole.store(true, std::sync::atomic::Ordering::SeqCst);
+            // A、B 各有自己的备选中继（互不相同，确保二者只有共同中继 R1）。
+            let (a2_server, a2_url) = local_relay().await;
+            let (b2_server, b2_url) = local_relay().await;
+            let a = relay_only(31, vec![r1_url.clone(), a2_url.clone()]).await;
+            let b = std::rc::Rc::new(relay_only(32, vec![r1_url.clone(), b2_url.clone()]).await);
+            let same = |x: &str, y: &str| x.trim_end_matches('/') == y.trim_end_matches('/');
+            spawn_echo(b.clone());
+            // A 只拿到 B 的 R1 提示（不告知 B 的私有备选 B2），保证二者唯一共同中继是 R1。
+            let b_id = b.node_id();
+            let mut addrs = std::collections::BTreeSet::new();
+            addrs.insert(iroh::TransportAddr::Relay(r1_url.parse::<iroh::RelayUrl>().unwrap()));
+            let mut hint_bytes = vec![0xa2u8];
+            hint_bytes.extend(postcard::to_allocvec(&addrs).unwrap());
+            let b_hint = nexus_wire::hex_encode(&hint_bytes);
+            a.add_hint(b_id, &b_hint);
+            // 两端各自的备选中继保持连接（隔离需要 alternatives>0）。
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let a_ok = a.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &a2_url) && r.connected);
+                    let b_ok = b.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &b2_url) && r.connected);
+                    if a_ok && b_ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("夹具：A/B 各自备选中继应已连接");
+            // 等待 A 隔离 R1 并产生唯一 unhealthy 事件。
+            let mut events = Vec::new();
+            tokio::time::timeout(Duration::from_secs(45), async {
+                loop {
+                    events.extend(a.take_events());
+                    if events.iter().any(|e|
+                        e.kind == "relay.candidate.unhealthy"
+                            && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("A 应在黑洞下隔离 R1 并记录 relay.candidate.unhealthy");
+            assert!(
+                a.relay_runtime()
+                    .iter()
+                    .find(|r| same(&r.url, &r1_url))
+                    .and_then(|r| r.last_error.as_deref())
+                    .is_some_and(|e| e.contains("已暂时移出候选")),
+                "隔离中的 R1 应显示隔离退避原因：{:?}",
+                a.relay_runtime()
+            );
+            assert!(a.active_peers().is_empty(), "隔离且共同中继 R1 不可用时 A–B 不应已有活跃路径");
+            // 解除黑洞：R1 恢复连续两次成功检查，A 记录 recovered 并重新 insert_relay。
+            hole.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut b_events = Vec::new();
+            tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    events.extend(a.take_events());
+                    b_events.extend(b.take_events());
+                    let a_recovered = events.iter().any(|e|
+                        e.kind == "relay.candidate.recovered"
+                            && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                    );
+                    let b_recovered = b_events.iter().any(|e|
+                        e.kind == "relay.candidate.recovered"
+                            && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                    );
+                    if a_recovered && b_recovered {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("解除黑洞后 A/B 应在连续两次恢复成功后记录 relay.candidate.recovered");
+            let recovered_at = std::time::Instant::now();
+            // 等两端池内 R1 连接实际重建为 connected，再要求 recovered 后 10 秒内真实 echo 恢复。
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let a_ok = a.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &r1_url) && r.connected);
+                    let b_ok = b.relay_runtime()
+                        .iter()
+                        .any(|r| same(&r.url, &r1_url) && r.connected);
+                    if a_ok && b_ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("恢复后 A/B 池内 R1 应重新 connected");
+            // 让监控下一 tick 完成 recovered 后的池引脚刷新/actor 重启再拨号，避免连接刚建就被重建打断。
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            // peer 路径重建：recovered 后 10 秒内 A–B 真实 echo 必须恢复（不走 transit）。
+            let remaining = Duration::from_secs(10).saturating_sub(recovered_at.elapsed());
+            assert!(remaining > Duration::from_millis(200), "恢复后 10 秒预算已耗尽");
+            let took = echo_within(&a, b.node_id(), remaining).await;
+            assert!(
+                a.active_peers()
+                    .iter()
+                    .any(|(n, kind, _)| *n == b.node_id() && *kind != "transit"),
+                "恢复后的 A–B 路径应为普通池内中继路径而非 transit：{:?}",
+                a.active_peers()
+            );
+            assert!(
+                events.iter().filter(|e|
+                    e.kind == "relay.candidate.recovered"
+                        && e.candidate.as_deref().is_some_and(|u| same(u, &r1_url))
+                ).count() == 1,
+                "一次隔离恢复迁移只应产生一条 recovered 事件"
+            );
+            eprintln!("CR-2 quarantine recovered and peer echo rebuilt in {took:?}");
+            a2_server.shutdown().await.unwrap();
+            b2_server.shutdown().await.unwrap();
+            r1_server.shutdown().await.unwrap();
+        })
+        .await;
+}
+
+// covers: R292 F292-3, F292-4
+#[tokio::test(flavor = "current_thread")]
+async fn relay_probe_reports_segment_detail_and_loopback_budget() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_r, url) = local_relay().await;
+            let a = relay_only(51, vec![url.clone()]).await;
+            let mut handshakes = Vec::new();
+            let mut echoes = Vec::new();
+            let mut overheads = Vec::new();
+            for i in 0..20u8 {
+                let probe = a.probe_relay(&url, [[i.wrapping_add(1); 32], [i.wrapping_add(90); 32]]).await;
+                assert!(probe.ok, "第 {i} 次回环探测失败：{probe:?}");
+                let names: Vec<&str> = probe.steps.iter().map(|s| s.name.as_str()).collect();
+                assert_eq!(names, ["tcp", "relay_handshake", "relay_forward"], "既有 wire 步骤名与顺序不得改变");
+                let tcp = &probe.steps[0].detail;
+                assert!(tcp.contains("dns_ms=") && tcp.contains("resolver_source=ip-literal") && tcp.contains("tcp_ms="), "{tcp}");
+                assert!(tcp.contains("relay_scheme=http"), "{tcp}");
+                let handshake = &probe.steps[1].detail;
+                assert!(handshake.contains("tls_ms=") && handshake.contains("upgrade_ms=") && handshake.contains("register_ms="), "{handshake}");
+                let forward = &probe.steps[2].detail;
+                assert!(
+                    forward.contains("forward_connect_ms=")
+                        && forward.contains("path_rtt_ms=")
+                        && forward.contains("overhead_ms="),
+                    "{forward}"
+                );
+                handshakes.push(probe.steps[1].elapsed_ms.unwrap_or(u32::MAX) as u64);
+                echoes.push(probe.rtt_ms.unwrap_or(u32::MAX) as u64);
+                if let Some(v) = forward
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("overhead_ms="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    overheads.push(v);
+                }
+            }
+            let p95 = |mut v: Vec<u64>| {
+                v.sort_unstable();
+                let idx = ((v.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(v.len() - 1);
+                v[idx]
+            };
+            assert!(p95(handshakes.clone()) <= 1_000, "loopback 握手 p95 应 ≤1s: {handshakes:?}");
+            assert!(p95(echoes.clone()) <= 100, "loopback echo p95 应 ≤100ms: {echoes:?}");
+            assert_eq!(overheads.len(), 20, "20 个有效样本都应有 overhead_ms 数值");
+            assert!(p95(overheads.clone()) <= 50, "loopback overhead p95 应 ≤50ms: {overheads:?}");
+        })
+        .await;
+}
+
+// covers: R292 F292-4
+#[tokio::test(flavor = "current_thread")]
+async fn relay_connection_is_reused_under_steady_pool() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_r, url) = local_relay().await;
+            let a = relay_only(61, vec![url.clone()]).await;
+            let b = std::rc::Rc::new(relay_only(62, vec![url]).await);
+            spawn_echo(b.clone());
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            a.add_hint(b.node_id(), &b.local_hint());
+            let first = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+            let stable = first.stable_id();
+            drop(first);
+            for i in 0..10u32 {
+                let conn = a.connect(b.node_id(), Proto::Rpc).await.unwrap();
+                assert_eq!(conn.stable_id(), stable, "稳态复用同一条 QUIC 连接，不重复握手（第 {i} 次）");
+                let mut s = conn.open_bi().await.unwrap();
+                let frame = i.to_be_bytes();
+                s.write_all(&frame).await.unwrap();
+                s.write_all(&[0xC2]).await.unwrap();
+                let mut back = [0u8; 5];
+                s.read_exact(&mut back).await.unwrap();
+                assert_eq!(back[4], 0xC2);
+            }
+        })
+        .await;
+}
+
+// covers: R295 F295-1, F295-2
+#[tokio::test(flavor = "current_thread")]
+async fn r295_poison_hint_never_opens_loopback_or_virtual_path() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (_relay, loopback_relay) = local_relay().await;
+        let config = || Config {
+            relay: Relay::Disabled,
+            discovery: false,
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            direct: true,
+            scheduling: true,
+            rendezvous: None,
+            allow_virtual_direct: false,
+            keepalive: None,
+            public_relay_fallback: false,
+            public_relay_urls: None,
+            allow_loopback_relays: false,
+            egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
+        };
+        let a = IrohTransport::bind([41; 32], config()).await.unwrap();
+        let b = std::rc::Rc::new(IrohTransport::bind([42; 32], config()).await.unwrap());
+        spawn_echo(b.clone());
+        let b_hint = b.local_hint();
+        let raw = nexus_wire::hex_decode(&b_hint).expect("b hint hex");
+        assert_eq!(raw.first(), Some(&0xa2));
+        let mut addrs: std::collections::BTreeSet<iroh::TransportAddr> =
+            postcard::from_bytes(&raw[1..]).expect("b hint addrs");
+        addrs.insert(iroh::TransportAddr::Relay(loopback_relay.parse().unwrap()));
+        addrs.insert(iroh::TransportAddr::Ip("10.144.144.11:4433".parse().unwrap()));
+        let mut bytes = vec![0xa2];
+        bytes.extend(postcard::to_allocvec(&addrs).unwrap());
+        let poison = nexus_wire::hex_encode(&bytes);
+        a.add_hint(b.node_id(), &poison);
+        let before = nexus_fabric::diag::recent_in_memory().len();
+        echo_once(&a, b.node_id()).await.expect("毒 hint 不应阻止经合法直连地址连上");
+        // 等路径事件落盘（连接建立后 path.opened 已同步/异步发出）。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let events = nexus_fabric::diag::recent_in_memory();
+        let peer = b.node_id().short();
+        let opened: Vec<_> = events[before.min(events.len())..]
+            .iter()
+            .filter(|e| e.kind == "path.opened" && e.str("peer") == Some(peer.as_str()))
+            .collect();
+        assert!(!opened.iter().any(|e| e.str("path") == Some("relay") && e.str("remote").is_some_and(|r| r.contains("127.0.0.1"))),
+            "毒 hint 的 loopback relay 不得产生 path.opened：{opened:?}");
+        assert!(!opened.iter().any(|e| e.str("remote").is_some_and(|r| r.contains("10.144.144"))),
+            "虚拟网段 IP 不得产生 path.opened：{opened:?}");
+        assert!(a.managed_paths(b.node_id()).iter().all(|p| p.path.kind == nexus_core_proto::PathKind::Direct),
+            "毒 hint 后只应保留合法直连路径");
+    }).await;
+}
+

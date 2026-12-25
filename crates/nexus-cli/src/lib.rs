@@ -152,6 +152,10 @@ pub enum Cmd {
         /// 只经中继通信，不打开 UDP 直连套接字（适用于禁用 UDP 的沙箱或受限网络）
         #[arg(long)]
         relay_only: bool,
+        /// 公共中继默认作为共享池后备（R291）：on（默认）自动注入 4 个公共地区地址；
+        /// off 仅关闭自动注入，不改变显式 default/公共 URL/disabled 语义。非法值报 invalid_input。
+        #[arg(long = "public-relay-fallback", value_name = "on|off")]
+        public_relay_fallback: Option<String>,
         /// 出站代理（R197）：节点全部出站连接（中继、碰头、发现服务、推送）共用一个 HTTP CONNECT 代理。
         /// env 读 http_proxy/https_proxy 环境变量；off 显式直连；也可直接给 http://[user:pass@]host:port。
         /// 不给时直连（旧开关 NEXUS_RELAY_PROXY_FROM_ENV=1 仍等价于 env）。给了就必须经代理，
@@ -6209,6 +6213,7 @@ fn report_fields(r: &StatusReport) -> serde_json::Map<String, Value> {
         "name": r.name,
         "node_id": r.node_id.to_string(),
         "online": r.online,
+        "degraded": r.degraded,
         "role": role_str(r.role),
         "roster_version": r.info.as_ref().and_then(|i| i.roster_version),
         "version": r.info.as_ref().map(|i| i.version.clone()),
@@ -6633,7 +6638,7 @@ fn status_text_at(r: &StatusReport, now_ms: u64) -> String {
         out.push_str(&format!("  {}\n", offline_text(r, now_ms)));
         return out;
     }
-    out.push_str("  在线");
+    out.push_str(if r.degraded { "  在线但慢" } else { "  在线" });
     match path_str(r.path) {
         Some("direct") => out.push_str("，直连"),
         Some(_) => out.push_str("，中继"),
@@ -6678,9 +6683,10 @@ fn list_text_at(entries: &[ListEntry], now_ms: u64) -> String {
             "本机".to_string()
         } else {
             let path = if path_str(r.path) == Some("relay") { "中继" } else { "直连" };
+            let state_word = if r.degraded { "在线但慢" } else { "在线" };
             match r.rtt_ms {
-                Some(ms) => format!("在线，{path}，{ms} 毫秒"),
-                None => format!("在线，{path}"),
+                Some(ms) => format!("{state_word}，{path}，{ms} 毫秒"),
+                None => format!("{state_word}，{path}"),
             }
         };
         let role = match r.role {
@@ -7356,6 +7362,7 @@ mod tests {
                 role: Some(DeviceRole::Member),
                 profile: None,
                 last_seen: None,
+                degraded: false,
             },
             is_self,
         };
@@ -7382,6 +7389,7 @@ mod tests {
                 role: Some(DeviceRole::Member),
                 profile: None,
                 last_seen: None,
+                degraded: false,
             },
             is_self,
         };
@@ -7420,6 +7428,7 @@ mod tests {
                 role: Some(role),
                 profile,
                 last_seen: None,
+                degraded: false,
             },
             is_self: id == 1,
         };
@@ -7463,6 +7472,7 @@ mod tests {
                 role: Some(DeviceRole::Member),
                 profile: None,
                 last_seen: last_seen.map(Timestamp),
+                degraded: false,
             },
             is_self: false,
         };
@@ -7613,4 +7623,30 @@ mod exec_timeout_distinction {
         let err = String::from_utf8_lossy(&sink.stderr);
         assert!(err.contains("连接超时") && err.contains("nexus ssh"), "{err}");
     }
+
+    // covers: R294 F294-2
+    #[test]
+    fn r294_degraded_peer_shows_slow_online_not_offline() {
+        let report = StatusReport {
+            name: "slow".into(),
+            node_id: nexus_core_proto::NodeId([7; 32]),
+            info: None,
+            online: true,
+            rtt_ms: Some(6_000),
+            path: Some(PathKind::Relay),
+            role: Some(DeviceRole::Member),
+            profile: None,
+            last_seen: Some(nexus_core_proto::Timestamp(1_000)),
+            degraded: true,
+        };
+        let entries = vec![ListEntry { report: report.clone(), is_self: false }];
+        let text = list_text_at(&entries, 2_000);
+        assert!(text.contains("在线但慢，中继，6000 毫秒"), "{text}");
+        assert!(!text.contains("离线"), "{text}");
+        assert!(status_text_at(&report, 2_000).contains("在线但慢"));
+        let json = list_json(&entries);
+        assert!(json.contains("\"degraded\":true"), "{json}");
+        assert!(json.contains("\"online\":true"), "{json}");
+    }
+
 }

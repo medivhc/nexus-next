@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["sync"] }
 
 [patch.crates-io]
 iroh = { path = "../../../vendor/iroh" }
+iroh-relay = { path = "../../../vendor/iroh-relay" }
 noq = { path = "../../../vendor/noq" }
 noq-proto = { path = "../../../vendor/noq-proto" }
 noq-udp = { path = "../../../vendor/noq-udp" }

@@ -1,6 +1,6 @@
 use crate::{call, doc, fail_wire, Ctl, Sink, JSON_SCHEMA};
 use nexus_core_proto::PathKind;
-use nexus_wire::connectivity::{ConnectivityCtl, ConnectivityCtlResponse, RelayStatusInfo};
+use nexus_wire::connectivity::{ConnectivityCtl, ConnectivityCtlResponse, PublicRelayFallbackStatus, RelayStatusInfo};
 use nexus_wire::enrollment_diagnosis::EnrollmentDiagnosis;
 use nexus_wire::{
     CtlRequest, CtlResponse, DevicePaths, ErrorCode, ListEntry, LocalNetworkReport, PathInfo, RouteExplanation, StatusReport, TunReport,
@@ -93,6 +93,8 @@ pub struct DoctorSnapshot {
     pub local_network: Option<Result<LocalNetworkReport, String>>,
     /// 本机中继候选列表（R269）：用于检查是否只有 loopback 或 loopback 实际作 home；取不到时为空。
     pub relays: Option<Result<Vec<RelayStatusInfo>, String>>,
+    /// R291：公共中继后备开关/公共 URL 数/接管原因诊断。
+    pub public_relay_fallback: Option<Result<PublicRelayFallbackStatus, String>>,
     /// R277：本机入网申请快照；取不到时为 `None`（未向 daemon 查询）。
     pub enrollment: Option<EnrollmentSnapshot>,
     /// 本机连接诊断日志（R174）：日志路径、最近的事件与现在的时间（毫秒）；读不到本人日志时为空。
@@ -157,10 +159,60 @@ fn check_recent_drops(d: &DiagSnapshot) -> CheckItem {
 fn check_relay_home(relays: &[RelayStatusInfo]) -> Option<CheckItem> {
     let notice = crate::connectivity_cli::loopback_home_notice(relays)?;
     Some(CheckItem::warn(
+        // 检查 ID 保留兼容旧脚本；人类可读文本不使用 home/主中继措辞。
         "relay_home",
         notice,
         "配置可被其他设备访问的非回环中继（例如 nexus daemon --relay https://… 或 nexus relay add）；--anchor-dev / 回环中继只用于本机开发",
     ))
+}
+
+/// R292：最近一次中继探测的分段摘要（dns/tcp/TLS/转发/overhead；缺项保留 `-`）。
+fn check_relay_egress_probe(relays: &[RelayStatusInfo]) -> Option<CheckItem> {
+    let latest = relays
+        .iter()
+        .filter_map(|r| r.last_probe.as_ref().map(|p| (r, p)))
+        .max_by_key(|(_, p)| p.at.0)?;
+    let (r, p) = latest;
+    let mut parts = Vec::new();
+    for s in &p.steps {
+        let ms = s.elapsed_ms.map(|m| format!("{m}ms")).unwrap_or_else(|| "-".into());
+        parts.push(format!("{}={} {}", s.name, ms, s.detail));
+    }
+    Some(CheckItem::ok(
+        "relay_egress",
+        format!(
+            "最近中继探测 {}（{}，{}）：{}",
+            r.url,
+            if p.ok { "通过" } else { "失败" },
+            p.rtt_ms.map(|ms| format!("真实转发往返 {ms}ms")).unwrap_or_else(|| "往返 -".into()),
+            parts.join("；")
+        ),
+    ))
+}
+
+/// R291：公共后备状态诊断（开关、公共 URL 数、是否接管/全部不可用/关闭）。
+fn check_relay_public_fallback(status: &PublicRelayFallbackStatus) -> CheckItem {
+    let mut detail = format!(
+        "{}；开关={}，公共后备 URL {} 个，已连接 {} 个，自有候选 {} 个",
+        status.notice,
+        if status.enabled { "on" } else { "off" },
+        status.public_urls,
+        status.active_public_urls.len(),
+        status.own_candidates
+    );
+    if status.own_all_failed && status.public_took_over {
+        detail.push_str("；原因：自建中继全部不可用，公共后备接管");
+    } else if status.all_unavailable {
+        detail.push_str("；原因：全部中继不可用");
+    } else if !status.enabled {
+        detail.push_str("；原因：公共后备已关闭，不自动使用公共中继");
+    }
+    let suggestion = "完全关闭可在启动时用 nexus daemon --public-relay-fallback off（或环境变量 NEXUS_PUBLIC_RELAY_FALLBACK=off；Android 在连接设置里关闭「公共中继后备」）".to_string();
+    if status.all_unavailable || (status.own_all_failed && status.public_took_over) {
+        CheckItem::warn("relay_public_fallback", detail, suggestion)
+    } else {
+        CheckItem::ok("relay_public_fallback", detail)
+    }
 }
 
 /// 订阅命中摘要（R190）：引擎状态、记录开关、总决策、Top 规则/域名与直连占比（采样）。
@@ -265,10 +317,22 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
     checks.extend(snap.subscription_hits.as_ref().map(check_subscription_hits));
     checks.extend(snap.last_exit.as_ref().map(|e| check_last_exit(e, crate::last_exit::now_ms())));
     match &snap.relays {
-        Some(Ok(relays)) => checks.extend(check_relay_home(relays)),
+        Some(Ok(relays)) => {
+            checks.extend(check_relay_home(relays));
+            checks.extend(check_relay_egress_probe(relays));
+        }
         Some(Err(err)) => checks.push(CheckItem::warn(
             "relay_home",
-            format!("无法读取中继候选列表（{err}），不能确认 home 是否落在回环中继"),
+            format!("无法读取中继候选列表（{err}），不能确认中继是否只有回环候选或全部失败"),
+            "确认本机常驻程序可响应 nexus relay ls 后重试 nexus doctor",
+        )),
+        None => {}
+    }
+    match &snap.public_relay_fallback {
+        Some(Ok(status)) => checks.push(check_relay_public_fallback(status)),
+        Some(Err(err)) => checks.push(CheckItem::warn(
+            "relay_public_fallback",
+            format!("无法读取公共中继后备状态（{err}）"),
             "确认本机常驻程序可响应 nexus relay ls 后重试 nexus doctor",
         )),
         None => {}
@@ -298,11 +362,23 @@ pub fn evaluate(snap: &DoctorSnapshot) -> DoctorReport {
             } else {
                 for peer in &peers {
                     if peer.report.online {
-                        let detail = match peer.report.rtt_ms {
-                            Some(ms) => format!("设备 {} 在线（往返 {ms} ms）", peer.report.name),
-                            None => format!("设备 {} 在线", peer.report.name),
-                        };
-                        checks.push(CheckItem::ok(format!("device:{}", peer.report.name), detail));
+                        if peer.report.degraded {
+                            let detail = match peer.report.rtt_ms {
+                                Some(ms) => format!("设备 {} 在线但慢（往返 {ms} ms，探针超时但选中路径仍有流量增长）", peer.report.name),
+                                None => format!("设备 {} 在线但慢（探针超时但选中路径仍有流量增长）", peer.report.name),
+                            };
+                            checks.push(CheckItem::warn(
+                                format!("device:{}", peer.report.name),
+                                detail,
+                                format!("网络较慢但连接仍在传输；持续观察或检查 {} 的链路质量", peer.report.name),
+                            ));
+                        } else {
+                            let detail = match peer.report.rtt_ms {
+                                Some(ms) => format!("设备 {} 在线（往返 {ms} ms）", peer.report.name),
+                                None => format!("设备 {} 在线", peer.report.name),
+                            };
+                            checks.push(CheckItem::ok(format!("device:{}", peer.report.name), detail));
+                        }
                         online_peers.push(peer);
                     } else {
                         checks.push(CheckItem::fail(
@@ -749,7 +825,9 @@ pub fn format_text(report: &DoctorReport) -> String {
             CheckStatus::Warn => warn += 1,
             CheckStatus::Fail => fail += 1,
         }
-        out.push_str(&format!("[{:<4}] {:<18} {}\n", item.status.badge(), item.name, item.detail));
+        // JSON/脚本兼容保留检查 ID `relay_home`，但人类可读文本不使用 home 措辞。
+        let display_name = if item.name == "relay_home" { "relay_loopback" } else { item.name.as_str() };
+        out.push_str(&format!("[{:<4}] {:<18} {}\n", item.status.badge(), display_name, item.detail));
         if let Some(suggestion) = &item.suggestion {
             out.push_str(&format!("       建议：{suggestion}\n"));
         }
@@ -835,6 +913,7 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
             push: None,
             local_network: None,
             relays: None,
+            public_relay_fallback: None,
             enrollment: None,
             diag,
             subscription_hits: subscription_hits.clone(),
@@ -903,6 +982,12 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
                 Ok(_) => Some(Err("常驻程序的回应无法理解".to_string())),
                 Err(e) => Some(Err(e.to_string())),
             };
+            let public_relay_fallback = match call(ctl, CtlRequest::Connectivity(ConnectivityCtl::PublicRelayFallbackStatus)).await {
+                Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::PublicRelayFallback(st))) => Some(Ok(st)),
+                Ok(CtlResponse::Error(e)) => Some(Err(e.message)),
+                Ok(_) => Some(Err("常驻程序的回应无法理解".to_string())),
+                Err(e) => Some(Err(e.to_string())),
+            };
             // R277：只查询本机入网申请记录；无法取得记录时标明未知。
             let enrollment = match call(ctl, CtlRequest::EnrollmentStatus { request_id: None }).await {
                 Ok(CtlResponse::EnrollmentRequest(rep)) => Some(EnrollmentSnapshot::Record(Box::new(rep))),
@@ -917,6 +1002,7 @@ pub async fn run_with<C: Ctl, K: Sink>(ctl: &C, json_out: bool, bundle: Option<&
                 push,
                 local_network: Some(local_network),
                 relays,
+                public_relay_fallback,
                 enrollment,
                 diag,
                 subscription_hits,
@@ -977,6 +1063,7 @@ mod tests {
             role: joined.then_some(DeviceRole::Member),
             profile: None,
             last_seen: None,
+            degraded: false,
         }
     }
 
@@ -999,6 +1086,7 @@ mod tests {
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             relays: None,
+            public_relay_fallback: None,
             enrollment: None,
             diag: None,
             subscription_hits: None,
@@ -1084,6 +1172,7 @@ mod tests {
             push: None,
             local_network: None,
             relays: None,
+            public_relay_fallback: None,
             enrollment: None,
             diag: None,
             subscription_hits: None,
@@ -1329,6 +1418,7 @@ mod tests {
             push: None,
             local_network: Some(Ok(LocalNetworkReport { tun: None, listeners: vec![], notes: vec![], conflicts: vec![] })),
             relays: None,
+            public_relay_fallback: None,
             enrollment: None,
             diag: None,
             subscription_hits: None,
@@ -1495,6 +1585,33 @@ mod tests {
         let item = report.checks.iter().find(|c| c.name == "relay_home").expect("读取失败不应静默");
         assert_eq!(item.status, CheckStatus::Warn);
         assert!(item.detail.contains("无法读取中继候选列表") && item.detail.contains("不能确认"), "{item:?}");
+        // R288：中继检查的人类可读文本不含 home/主中继（JSON 检查 ID 保留兼容），全部外部候选失败也告警。
+        let relay_text = format!("{:?} {:?}", item.detail, item.suggestion).to_lowercase();
+        assert!(!relay_text.contains("home") && !relay_text.contains("主中继"), "{relay_text}");
+        let rendered = format_text(&report);
+        let relay_line = rendered.lines().find(|l| l.contains("relay_loopback")).expect("显示为 relay_loopback");
+        assert!(!relay_line.to_lowercase().contains("home") && !relay_line.contains("主中继"), "{relay_line}");
+        snap.relays = Some(Ok(vec![
+            {
+                let mut s = status("https://relay-a.example", false);
+                s.connected = false;
+                s.last_error = Some("DNS 解析失败".into());
+                s
+            },
+            {
+                let mut s = status("https://relay-b.example", false);
+                s.connected = false;
+                s.last_error = Some("连接失败".into());
+                s
+            },
+        ]));
+        let report = evaluate(&snap);
+        let item = report.checks.iter().find(|c| c.name == "relay_home").expect("外部候选全部失败应给提示");
+        assert!(item.detail.contains("全部中继不可用"), "{item:?}");
+        let json = format_json(&report);
+        assert!(json.contains("\"relay_home\""), "JSON 保留检查 ID 兼容：{json}");
+        let relay_text = format!("{:?} {:?}", item.detail, item.suggestion).to_lowercase();
+        assert!(!relay_text.contains("home") && !relay_text.contains("主中继"), "{relay_text}");
     }
 
     fn enrollment_report(
@@ -1587,4 +1704,68 @@ mod tests {
             assert_eq!(exit_code(&report), 0);
         }
     }
+
+    // covers: R291 F291-1, F291-2, F291-3
+    #[test]
+    fn relay_public_fallback_check_reports_switch_takeover_and_disabled_without_home() {
+        let status = |enabled: bool, own_all_failed: bool, took_over: bool, all_unavailable: bool| {
+            let notice = nexus_core_proto::connectivity::relay_fallback_notice(
+                enabled,
+                true,
+                4,
+                "cli",
+                own_all_failed,
+                took_over,
+                all_unavailable,
+            );
+            PublicRelayFallbackStatus {
+                enabled,
+                public_urls: 4,
+                configured_public_urls: vec!["http://127.0.0.1:4001".into()],
+                active_public_urls: if enabled && took_over { vec!["http://127.0.0.1:4001".into()] } else { vec![] },
+                own_candidates: 1,
+                own_all_failed,
+                public_took_over: took_over,
+                all_unavailable,
+                notice,
+            }
+        };
+        let on = check_relay_public_fallback(&status(true, true, true, false));
+        assert_eq!(on.name, "relay_public_fallback");
+        assert_eq!(on.status, CheckStatus::Warn);
+        assert!(on.detail.contains("公共中继") && on.detail.contains("自建中继全部不可用，公共后备接管"), "{}", on.detail);
+        let all_down = check_relay_public_fallback(&status(true, true, false, true));
+        assert!(all_down.detail.contains("全部中继不可用"), "{}", all_down.detail);
+        let off = check_relay_public_fallback(&status(false, false, false, false));
+        assert!(off.detail.contains("公共后备中继已关闭") && off.detail.contains("开关=off"), "{}", off.detail);
+        for c in [on, all_down, off] {
+            let text = format!("{:?} {:?}", c.detail, c.suggestion).to_lowercase();
+            assert!(!text.contains("home") && !text.contains("主中继"), "{text}");
+        }
+        // 统一文案四种状态与 Android/CLI 关闭方式。
+        let only_public = nexus_core_proto::connectivity::relay_fallback_notice(true, false, 4, "cli", false, false, false);
+        assert!(only_public.contains("当前只使用公共中继") && only_public.contains("--public-relay-fallback off"));
+        let off_no_own = nexus_core_proto::connectivity::relay_fallback_notice(false, false, 4, "cli", false, false, false);
+        assert!(off_no_own.contains("公共后备中继已关闭，且没有自建中继：中继已禁用"));
+        let android = nexus_core_proto::connectivity::relay_fallback_notice(true, true, 4, "android", false, false, false);
+        assert!(android.contains("公共中继后备") && !android.contains("--public-relay-fallback"));
+    }
+
+
+    // covers: R294 F294-2
+    #[test]
+    fn r294_doctor_reports_degraded_peer_as_slow_online() {
+        let mut snap = healthy_snapshot();
+        if let Some(Ok(entries)) = snap.list.as_mut() {
+            let peer = entries.iter_mut().find(|e| !e.is_self).unwrap();
+            peer.report.degraded = true;
+            peer.report.rtt_ms = Some(6_000);
+        }
+        let report = evaluate(&snap);
+        let device = report.checks.iter().find(|c| c.name == "device:home").expect("device:home check");
+        assert_eq!(device.status, CheckStatus::Warn, "{device:?}");
+        assert!(device.detail.contains("在线但慢"), "{device:?}");
+        assert!(!device.detail.contains("离线"), "{device:?}");
+    }
+
 }

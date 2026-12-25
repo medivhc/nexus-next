@@ -48,6 +48,7 @@ else
   step "L0 检查脚本自检"       python3 tools/check.py --self-test
 fi
 step "L0 clippy"               cargo clippy --all-targets --quiet -- -D warnings
+step "vendor iroh 路径选择单测" env CARGO_TARGET_DIR=target/vendor-iroh cargo test --locked --quiet --manifest-path vendor/iroh/Cargo.toml --lib socket::biased_rtt_path_selector::
 # Build the helper binary first, then compile-only targets last so a saved
 # target cache ends with the test-unified binary. PR shards compile only the
 # targets they execute; main/nightly/manual retain compile-only coverage.

@@ -263,6 +263,15 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
     } else {
         None
     };
+    // R291：relay ls 同时读公共后备开关/告知文案；老常驻程序不支持时从候选列表近似推导。
+    let fallback_status = if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
+        match call(ctl, CtlRequest::Connectivity(ConnectivityCtl::PublicRelayFallbackStatus)).await {
+            Ok(CtlResponse::Connectivity(ConnectivityCtlResponse::PublicRelayFallback(st))) => Some(st),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let failed_probe = matches!(&r, ConnectivityCtlResponse::Probe(p) if !p.ok);
     let loopback_notice = match &r {
         ConnectivityCtlResponse::Relays(list) => loopback_home_notice(list),
@@ -280,12 +289,37 @@ pub(crate) async fn run<C: Ctl, K: Sink>(op: Op<'_>, json_out: bool, ctl: &C, si
         }
         if matches!(&r, ConnectivityCtlResponse::Relays(_)) {
             attach_loopback_notice(&mut v, &loopback_notice);
+            let enabled = fallback_status
+                .as_ref()
+                .map(|st| st.enabled)
+                .unwrap_or(true);
+            if let Value::Object(map) = &mut v {
+                map.insert("public_relay_fallback".into(), json!(if enabled { "on" } else { "off" }));
+                if let Some(st) = &fallback_status {
+                    map.insert("public_relay_fallback_notice".into(), json!(st.notice));
+                    map.insert("public_relay_fallback_urls".into(), json!(st.public_urls));
+                }
+            }
         }
         sink.out(format!("{v}\n").as_bytes());
     } else {
         let mut text = human(&r);
         if let Some(line) = member_relay.as_ref().and_then(relay_admission_line) {
             text.push_str(&line);
+        }
+        if let ConnectivityCtlResponse::Relays(list) = &r {
+            if let Some(st) = &fallback_status {
+                text.push_str(&format!(
+                    "公共中继后备：{}（{} 个公共 URL，已连接 {} 个）\n{}\n",
+                    if st.enabled { "on" } else { "off" },
+                    st.public_urls,
+                    st.active_public_urls.len(),
+                    st.notice
+                ));
+            } else {
+                let (enabled, notice) = fallback_notice_from_relays(list);
+                text.push_str(&format!("公共中继后备：{}\n{}\n", if enabled { "on" } else { "off" }, notice));
+            }
         }
         sink.out(text.as_bytes());
     }
@@ -335,19 +369,33 @@ fn events_text(events: &[ConnectivityEvent]) -> String {
 fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
     let mut out = format!("连通性诊断：{}（连接配置版本 {}）\n", d.node, opt(&d.config_revision));
     out.push_str(&format!("网络接口：{}\n", if d.interfaces.is_empty() { "-".into() } else { d.interfaces.join(", ") }));
-    out.push_str("中继候选：\n");
+    let connected = d.relays.iter().filter(|r| r.connected).count();
+    out.push_str(&format!("中继池：共 {} 个候选，已连接 {} 个\n", d.relays.len(), connected));
     for r in &d.relays {
-        out.push_str(&format!(
-            "  {} {} 来源={} 可拨号={} 活跃={} 已连接={}{}\n",
-            r.id,
-            r.url,
-            r.source,
-            r.dialable,
-            r.home,
-            r.connected,
-            r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()
-        ));
+        let state = if !r.dialable {
+            format!("未连接（{}）", r.excluded.clone().unwrap_or_else(|| "不可拨号".into()))
+        } else if r.connected {
+            "已连接".to_string()
+        } else if let Some(e) = &r.last_error {
+            format!("暂不可用（{e}）")
+        } else {
+            "连接中".to_string()
+        };
+        out.push_str(&format!("  {} {} 来源={} 优先级={} 状态={}{}\n", r.id, r.url, r.source, r.priority, state, r.last_error.as_ref().map(|e| format!(" 最近错误：{e}")).unwrap_or_default()));
+        if let Some(p) = &r.last_probe {
+            for s in &p.steps {
+                out.push_str(&format!(
+                    "    探测[{}] {} {}ms {}\n",
+                    if s.ok { "OK" } else { "FAIL" },
+                    s.name,
+                    s.elapsed_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into()),
+                    s.detail
+                ));
+            }
+        }
     }
+    let (fallback_on, notice) = fallback_notice_from_relays(&d.relays);
+    out.push_str(&format!("公共中继后备：{}\n{}\n", if fallback_on { "on" } else { "off" }, notice));
     out.push_str("碰头服务：\n");
     for r in &d.rendezvous {
         out.push_str(&format!("  {} {}{}\n", r.id, r.url, r.last_error.as_ref().map(|e| format!(" 最近失败：{e}")).unwrap_or_default()));
@@ -378,19 +426,56 @@ fn diagnostics_text(d: &ConnectivityDiagnostics) -> String {
     out
 }
 
-/// loopback home 状态提示（R269）：只有 loopback 中继候选，或 home 实际落在 loopback 上时，
-/// 明示外部设备无法经此 home 到达本机。判定统一复用 `nexus_fabric::relay_url_is_loopback`。
+/// R291：当常驻程序不支持状态查询或远端诊断时，从候选列表推导公共后备文案。
+pub(crate) fn fallback_notice_from_relays(relays: &[RelayStatusInfo]) -> (bool, String) {
+    let public: Vec<&RelayStatusInfo> = relays.iter().filter(|r| r.source == "public").collect();
+    let own: Vec<&RelayStatusInfo> = relays.iter().filter(|r| r.source != "public" && r.dialable).collect();
+    let enabled = !public.is_empty();
+    let own_all_failed = !own.is_empty() && own.iter().all(|r| !r.connected && r.last_error.is_some());
+    let public_active = public.iter().any(|r| r.connected);
+    let all_unavailable = !relays.is_empty()
+        && relays
+            .iter()
+            .filter(|r| r.dialable)
+            .all(|r| !r.connected && r.last_error.is_some());
+    let notice = nexus_core_proto::connectivity::relay_fallback_notice(
+        enabled,
+        !own.is_empty(),
+        public.len(),
+        "cli",
+        own_all_failed,
+        own_all_failed && public_active,
+        all_unavailable,
+    );
+    (enabled, notice)
+}
+
+/// 中继回环/全部失败提示（R269/R288）：只有 loopback 中继候选、内部首选标记落在
+/// loopback 上，或全部外部可达候选都有失败记录时，明示外部设备无法经回环地址到达本机，
+/// 或所有中继不可用。人类可读文案不使用 home/主中继措辞；JSON 键 `loopback_home_notice`
+/// 仅作旧脚本兼容保留。判定统一复用 `nexus_fabric::relay_url_is_loopback`。
 pub(crate) fn loopback_home_notice(relays: &[RelayStatusInfo]) -> Option<String> {
     if relays.is_empty() {
         return None;
     }
-    const REASON: &str = "外部设备无法经此回环 home 到达本机，仅本机开发/测试可用";
+    const REASON: &str = "外部设备无法经此回环地址到达本机，仅本机开发/测试可用";
     if relays.iter().all(|r| nexus_fabric::relay_url_is_loopback(&r.url)) {
         let urls = relays.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join(", ");
-        return Some(format!("中继候选只有本机回环地址（loopback）：{urls}；{REASON}；请配置可被其他设备访问的非回环中继"));
+        return Some(format!("中继池仅含本机回环地址（loopback）：{urls}；{REASON}；请配置可被其他设备访问的非回环中继"));
     }
     if let Some(r) = relays.iter().find(|r| r.home && nexus_fabric::relay_url_is_loopback(&r.url)) {
-        return Some(format!("当前 home 使用本机回环中继（loopback）：{}；{REASON}；请配置或恢复可被其他设备访问的非回环中继", r.url));
+        return Some(format!("当前选中的中继是本机回环地址（loopback）：{}；{REASON}；请配置或恢复可被其他设备访问的非回环中继", r.url));
+    }
+    let dialable: Vec<&RelayStatusInfo> = relays.iter().filter(|r| r.dialable).collect();
+    if !dialable.is_empty()
+        && dialable.iter().all(|r| !r.connected && r.last_error.as_deref().is_some_and(|e| !e.contains("超出每端点")))
+    {
+        let failed = dialable
+            .iter()
+            .map(|r| format!("{}（{}）", r.url, r.last_error.as_deref().unwrap_or("失败")))
+            .collect::<Vec<_>>()
+            .join("；");
+        return Some(format!("全部中继不可用：{failed}；请检查网络、代理或中继配置"));
     }
     None
 }
@@ -427,26 +512,48 @@ fn human(r: &ConnectivityCtlResponse) -> String {
     match r {
         ConnectivityCtlResponse::Relays(list) => {
             let mut out = String::new();
+            let connected = list.iter().filter(|r| r.connected).count();
+            out.push_str(&format!("中继池：共 {} 个候选，已连接 {} 个\n", list.len(), connected));
             for r in list {
-                let state = if r.home && r.connected {
-                    "当前活跃"
-                } else if r.last_error.is_some() {
-                    "最近失败"
-                } else if r.dialable {
-                    "可拨号"
+                let state = if !r.dialable {
+                    format!("未连接（{}）", r.excluded.clone().unwrap_or_else(|| "不可拨号".into()))
+                } else if r.connected {
+                    "已连接".to_string()
+                } else if let Some(e) = &r.last_error {
+                    if e.contains("超出每端点") {
+                        format!("未连接（{e}）")
+                    } else {
+                        format!("暂不可用（{e}）")
+                    }
                 } else {
-                    "已配置"
+                    "连接中".to_string()
                 };
+                let latency = r
+                    .last_probe
+                    .as_ref()
+                    .and_then(|p| p.rtt_ms)
+                    .map(|ms| format!(" 最近延迟：{ms}ms"))
+                    .unwrap_or_default();
+                let mut error = r
+                    .last_error
+                    .as_ref()
+                    .map(|e| format!(" 最近错误：{e}"))
+                    .unwrap_or_default();
+                if error.is_empty() {
+                    if let Some(p) = &r.last_probe {
+                        if !p.ok {
+                            error = format!(" 最近探测失败：{}", p.steps.iter().find(|s| !s.ok).map(|s| s.detail.as_str()).unwrap_or("失败"));
+                        }
+                    }
+                }
+                let probe = r
+                    .last_probe
+                    .as_ref()
+                    .map(|p| format!(" 上次探测：{}", if p.ok { "通过" } else { "失败" }))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "{} {} {:?} 优先级={} 来源={} 状态={}{}{}\n",
-                    r.id,
-                    r.url,
-                    r.scope,
-                    r.priority,
-                    r.source,
-                    state,
-                    r.excluded.as_ref().map(|e| format!("（{e}）")).unwrap_or_default(),
-                    r.last_probe.as_ref().map(|p| format!(" 上次探测：{}", if p.ok { "通过" } else { "失败" })).unwrap_or_default(),
+                    "  {} {} {:?} 优先级={} 来源={} 状态={}{}{}{}\n",
+                    r.id, r.url, r.scope, r.priority, r.source, state, latency, error, probe,
                 ));
             }
             if list.is_empty() {
@@ -498,7 +605,7 @@ fn human(r: &ConnectivityCtlResponse) -> String {
             for s in &t.active {
                 out.push_str(&format!("  {} → {} 已转发 {} 字节\n", s.requester, s.target, s.bytes));
             }
-            out.push_str(&format!("已拒绝 {} 次{}\n", t.denied, t.last_denial.as_ref().map(|d| format!("，最近：{d}")).unwrap_or_default()));
+            out.push_str(&format!("已拒绝 {} 次{}；排队 {}\n", t.denied, t.last_denial.as_ref().map(|d| format!("，最近：{d}")).unwrap_or_default(), t.queued));
             out
         }
         ConnectivityCtlResponse::TransitConnected { target, via, path } => format!("已经经 {via} 转接到 {target}（路径 {path}）\n"),
@@ -524,6 +631,14 @@ fn human(r: &ConnectivityCtlResponse) -> String {
         ConnectivityCtlResponse::MemberRelay(a) => {
             relay_admission_line(a).unwrap_or_else(|| "本机没有提供成员中继\n".into())
         }
+        ConnectivityCtlResponse::PublicRelayFallback(st) => format!(
+            "公共中继后备：{}（{} 个公共 URL，已连接 {} 个，自有候选 {} 个）\n{}\n",
+            if st.enabled { "on" } else { "off" },
+            st.public_urls,
+            st.active_public_urls.len(),
+            st.own_candidates,
+            st.notice
+        ),
         ConnectivityCtlResponse::GatewayTicket { ticket, enabled, name } => {
             if *enabled {
                 format!("{name} 是 LAN Gateway。新设备在局域网里运行：\n\n    nexus join --via lan\n\n或者直接给出网关票据：\n\n    nexus join --via {ticket}\n")
@@ -624,4 +739,59 @@ mod loopback_home_tests {
         attach_loopback_notice(&mut healthy, &None);
         assert!(healthy.get("loopback_home_notice").is_none());
     }
+
+    // covers: R288 F288-2
+    #[test]
+    fn relay_ls_human_text_has_no_home_wording_and_lists_pool_states() {
+        let mut connected = relay("https://relay-a.example", true);
+        connected.last_probe = Some(ProbeReport {
+            kind: "relay".into(),
+            target: "a".into(),
+            url: "https://relay-a.example".into(),
+            ok: true,
+            steps: vec![],
+            rtt_ms: Some(42),
+            at: nexus_core_proto::Timestamp(1),
+        });
+        let mut failed = relay("https://relay-b.example", false);
+        failed.connected = false;
+        failed.last_error = Some("DNS 解析失败".into());
+        let mut over = relay("https://relay-c.example", false);
+        over.connected = false;
+        over.last_error = Some("超出每端点 16 条上限未连接".into());
+        let human_text = human(&ConnectivityCtlResponse::Relays(vec![connected.clone(), failed.clone(), over.clone()]));
+        let lower = human_text.to_lowercase();
+        assert!(!lower.contains("home") && !human_text.contains("主中继"), "人类可读文案不应出现 home/主中继：{human_text}");
+        assert!(human_text.contains("中继池：共 3 个候选，已连接 1 个"), "{human_text}");
+        assert!(human_text.contains("已连接") && human_text.contains("DNS 解析失败") && human_text.contains("超出每端点 16 条上限未连接"), "{human_text}");
+        assert!(human_text.contains("最近延迟：42ms"), "{human_text}");
+        // JSON 兼容字段保留（home 标记弃用语义，不改结构）。
+        let value = serde_json::to_value(&connected).unwrap();
+        assert_eq!(value["home"], true);
+    }
+
+    // covers: R291 F291-3
+    #[test]
+    fn fallback_notice_derived_from_relays_matches_switch_and_takeover_states() {
+        let mut own = relay("https://own.example", false);
+        own.source = "cli".into();
+        own.connected = false;
+        own.last_error = Some("连接失败".into());
+        let mut fb = relay("http://127.0.0.1:4001", false);
+        fb.source = "public".into();
+        fb.connected = true;
+        let (enabled, notice) = fallback_notice_from_relays(&[own.clone(), fb.clone()]);
+        assert!(enabled);
+        assert!(notice.contains("公共后备中继已开启") && notice.contains("已由公共后备接管"), "{notice}");
+        // 关闭开关且没有公共候选项 -> on/off 推断为关闭文案。
+        let mut own_ok = own.clone();
+        own_ok.connected = true;
+        own_ok.last_error = None;
+        own_ok.source = "config".into();
+        let (enabled, notice) = fallback_notice_from_relays(&[own_ok]);
+        assert!(!enabled);
+        assert!(notice.contains("公共后备中继已关闭"), "{notice}");
+        assert!(!notice.to_lowercase().contains("home"), "{notice}");
+    }
+
 }

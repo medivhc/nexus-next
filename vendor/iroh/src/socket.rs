@@ -78,7 +78,7 @@ use crate::{
     socket::{
         concurrent_read_map::ReadOnlyMap,
         remote_map::{MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
-        transports::{HomeRelayWatch, HomeRelayWatcher},
+        transports::{HomeRelayWatch, HomeRelayWatcher, PoolRelayWatcher},
     },
     tls::{
         self,
@@ -163,6 +163,9 @@ pub(crate) struct Options {
     /// The configuration for the different transports.
     pub(crate) transports: Vec<TransportConfig>,
 
+    /// NEXUS: R292 中继拨号 socket 保护/绑定钩子。
+    pub(crate) relay_dial_socket_hook: Option<crate::endpoint::RelayDialSocketHook>,
+
     /// Secret key for this endpoint.
     pub(crate) secret_key: SecretKey,
 
@@ -188,6 +191,9 @@ pub(crate) struct Options {
     pub(crate) metrics: EndpointMetrics,
     pub(crate) hooks: EndpointHooksList,
     pub(crate) path_selector: Arc<dyn PathSelector>,
+    pub(crate) nexus_own_relays: Arc<
+        std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>,
+    >,
     pub(crate) portmapper_config: portmapper::PortmapperConfig,
     pub(crate) net_report_config: crate::net_report::NetReportConfig,
 
@@ -359,6 +365,7 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    pool_relay_watch: PoolRelayWatcher,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -377,6 +384,10 @@ pub(crate) struct Socket {
     pub(crate) tls_config: rustls::ClientConfig,
     /// The proxy for HTTP(S) traffic, if any.
     pub(crate) proxy_url: Option<Url>,
+    /// NEXUS (R291): own relay URLs shared with the default path selector.
+    pub(crate) nexus_own_relays: Arc<
+        std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>,
+    >,
 
     /// Metrics
     pub(crate) metrics: EndpointMetrics,
@@ -504,6 +515,13 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    /// NEXUS (R288): connection status of every relay pinned in the shared pool.
+    pub(crate) fn nexus_relay_pool_status(
+        &self,
+    ) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
+        self.pool_relay_watch.clone()
     }
 
     /// Stores a new set of direct addresses.
@@ -880,12 +898,14 @@ impl EndpointInner {
             address_lookup_user_data,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            relay_dial_socket_hook,
             proxy_url,
             server_config,
             tls_config,
             metrics,
             hooks,
             path_selector,
+            nexus_own_relays,
             portmapper_config,
             net_report_config,
             static_config,
@@ -922,9 +942,11 @@ impl EndpointInner {
 
         let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
+            pool_relay: Default::default(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
+            relay_dial_socket_hook,
             proxy_url: proxy_url.clone(),
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
@@ -984,6 +1006,7 @@ impl EndpointInner {
         };
 
         let home_relay_watch = transports.home_relay_watch();
+        let pool_relay_watch = transports.pool_relay_watch();
 
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
@@ -1001,11 +1024,13 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            pool_relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
+            nexus_own_relays,
             span: span.clone(),
         });
 
@@ -1259,6 +1284,27 @@ impl EndpointInner {
         self.actor_sender.send(ActorMessage::NexusRelayContinuity { standby, hot_home, failed }).await.ok();
     }
 
+    /// NEXUS (R288/R291): pin relays in the shared pool so all stay
+    /// connected; only `path_relays` get paths opened per connection.
+    pub(crate) async fn nexus_set_pool_relays(
+        &self,
+        pinned: Vec<RelayUrl>,
+        path_relays: Vec<RelayUrl>,
+    ) {
+        self.actor_sender
+            .send(ActorMessage::NexusPoolRelays { pinned, path_relays })
+            .await
+            .ok();
+    }
+
+    /// NEXUS (R289): home relay connection alive but app-level probes degraded;
+    /// switch only the internal home marker without isolating or dropping paths.
+    pub(crate) fn nexus_set_home_degraded(&self, degraded: Option<RelayUrl>) {
+        let _ = self
+            .actor_sender
+            .try_send(ActorMessage::NexusHomeDegraded(degraded));
+    }
+
     /// Adds an external address to advertise to peers.
     pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
         self.sock
@@ -1383,6 +1429,8 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     NexusRelayContinuity { standby: Option<RelayUrl>, hot_home: Option<RelayUrl>, failed: Vec<RelayUrl> },
+    NexusPoolRelays { pinned: Vec<RelayUrl>, path_relays: Vec<RelayUrl> },
+    NexusHomeDegraded(Option<RelayUrl>),
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1799,7 +1847,23 @@ impl Actor {
             }
             ActorMessage::NexusRelayContinuity { standby, hot_home, failed } => {
                 self.transports_network_change.set_nexus_standby(standby.clone()).await;
+                self.transports_network_change
+                    .set_nexus_failed_relays(failed.clone())
+                    .await;
                 self.remote_map.set_nexus_relay_continuity(standby, hot_home, failed);
+            }
+            ActorMessage::NexusPoolRelays { pinned, path_relays } => {
+                // Pinned relays (public fallback included) only keep their
+                // relay connection; path relays additionally open QUIC paths.
+                self.transports_network_change
+                    .set_nexus_pool_relays(pinned)
+                    .await;
+                self.remote_map.set_nexus_pool_path_relays(path_relays);
+            }
+            ActorMessage::NexusHomeDegraded(degraded) => {
+                self.transports_network_change
+                    .set_nexus_home_degraded(degraded)
+                    .await;
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();
@@ -2193,6 +2257,7 @@ mod tests {
             ],
             secret_key,
             proxy_url: None,
+            relay_dial_socket_hook: None,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2203,6 +2268,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            nexus_own_relays: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2611,6 +2677,7 @@ mod tests {
             secret_key: secret_key.clone(),
             address_lookup_user_data: None,
             dns_resolver,
+            relay_dial_socket_hook: None,
             proxy_url: None,
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2619,6 +2686,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            nexus_own_relays: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,

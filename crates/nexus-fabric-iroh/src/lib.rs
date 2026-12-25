@@ -11,8 +11,12 @@ use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::{Connection, Proto, Transport};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use tokio::io::Join;
 
 /// 后台握手的结果：成功的连接，或失败时对方的来路与错误。
@@ -34,6 +38,8 @@ mod conn_diag;
 mod metered;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metered::set_system_networks;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod egress_guard;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod egress_proxy;
 #[cfg(not(target_arch = "wasm32"))]
@@ -122,7 +128,10 @@ pub fn canonical_public_relay(url: &str) -> Option<String> {
 /// 公共中继保留它自己的 QUIC 地址探测配置（和 RelayMode::Default 一样），
 /// 自建中继不登记 QUIC 探测（锚点不提供，登记了要等探测超时）。
 #[cfg(not(target_arch = "wasm32"))]
-fn classify_pool(urls: &[String]) -> io::Result<(Vec<RelayUrl>, Vec<RelayUrl>, Vec<iroh::RelayConfig>)> {
+fn classify_pool(
+    urls: &[String],
+    known_public: &[RelayUrl],
+) -> io::Result<(Vec<RelayUrl>, Vec<RelayUrl>, Vec<iroh::RelayConfig>)> {
     let public = iroh::defaults::prod::default_relay_map();
     let mut own = Vec::new();
     let mut fallback = Vec::new();
@@ -136,12 +145,40 @@ fn classify_pool(urls: &[String]) -> io::Result<(Vec<RelayUrl>, Vec<RelayUrl>, V
         if let Some(config) = public.get(&url) {
             fallback.push(url);
             configs.push((*config).clone());
+        } else if known_public.contains(&url) {
+            // R291：测试/私有部署注入的公共后备集合也按公共后备档处理。
+            fallback.push(url.clone());
+            configs.push(iroh::RelayConfig::new(url, None));
         } else {
             own.push(url.clone());
             configs.push(iroh::RelayConfig::new(url, None));
         }
     }
     Ok((own, fallback, configs))
+}
+
+/// R288/R291：把候选 URL 规范化为 RelayUrl；公共 URL 统一走 `canonical_public_relay`。
+/// 浏览器节点只有一个中继、没有候选池，不编这套池清单解析（守 WASM 体积预算）。
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_pool_urls(urls: &[String]) -> io::Result<Vec<RelayUrl>> {
+    let mut out = Vec::new();
+    for raw in urls {
+        let canonical = canonical_public_relay(raw).unwrap_or_else(|| raw.clone());
+        let url: RelayUrl = canonical.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    Ok(out)
+}
+
+/// R288/R291：给候选 URL 取 RelayConfig；公共中继保留它自己的 QUIC 地址探测配置。
+#[cfg(not(target_arch = "wasm32"))]
+fn relay_config_for(url: &RelayUrl) -> Arc<iroh::RelayConfig> {
+    iroh::defaults::prod::default_relay_map()
+        .get(url)
+        .map(|c| Arc::new((*c).clone()))
+        .unwrap_or_else(|| Arc::new(iroh::RelayConfig::new(url.clone(), None)))
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +202,13 @@ pub struct Config {
     pub allow_virtual_direct: bool,
     /// 移动端电源模式路径保活（R281）；`None` 保持桌面默认 1s/5s。
     pub keepalive: Option<PathKeepAlive>,
+    /// 公共中继默认作为共享池后备（R291）：开启时把公共中继注入为最低优先档后备。
+    /// 显式给出的 `default`/公共 URL 不受此开关影响。
+    pub public_relay_fallback: bool,
+    /// 测试/私有部署注入公共后备地址集合；`None` 使用 iroh 官方 4 个公共地区地址。
+    pub public_relay_urls: Option<Vec<String>>,
+    /// R295：显式保留 loopback/unspecified 中继 URL 用于本机开发/测试（默认 false，通告与接收双侧过滤）。
+    pub allow_loopback_relays: bool,
     /// 出站代理（R197）：中继、PKARR、发现服务等全部出站 HTTP(S) 共用。
     /// 默认直连；`NEXUS_RELAY_PROXY_FROM_ENV=1` 兼容等价于 `Env`。
     #[cfg(not(target_arch = "wasm32"))]
@@ -174,7 +218,7 @@ pub struct Config {
 impl Config {
     /// 只在本机回环地址上通信，不连任何外部服务。用于测试。
     pub fn local_only() -> Self {
-        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, keepalive: None, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
+        Self { relay: Relay::Disabled, discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: true, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: true, #[cfg(not(target_arch = "wasm32"))] egress_proxy: EgressProxy::Off }
     }
 }
 
@@ -192,6 +236,9 @@ impl Default for Config {
             rendezvous: None,
             allow_virtual_direct: false,
             keepalive: None,
+            public_relay_fallback: true,
+            public_relay_urls: None,
+            allow_loopback_relays: false,
             #[cfg(not(target_arch = "wasm32"))]
             egress_proxy: EgressProxy::Direct,
         }
@@ -242,6 +289,15 @@ pub struct IrohTransport {
     /// 但要在 `relay ls` 里看得到。
     #[cfg(not(target_arch = "wasm32"))]
     fallback_relays: Vec<RelayUrl>,
+    /// 连接配置中显式给出的公共候选（R291）：随配置替换。
+    #[cfg(not(target_arch = "wasm32"))]
+    config_fallback_relays: RefCell<Vec<RelayUrl>>,
+    /// R291：开关开启时自动注入的公共后备地址（规范化去重后唯一来源）。
+    #[cfg(not(target_arch = "wasm32"))]
+    effective_public_fallback: Vec<RelayUrl>,
+    /// R291：公共后备开关与已知公共 URL 集合（不随配置注入改变）。
+    public_relay_fallback_enabled: bool,
+    known_public_urls: Vec<RelayUrl>,
     /// 连接配置下发的中继候选及优先级（R127、R191）：随配置替换，按优先级排序。
     #[cfg(not(target_arch = "wasm32"))]
     pool_relays: RefCell<Vec<(RelayUrl, u8)>>,
@@ -268,6 +324,8 @@ pub struct IrohTransport {
     /// 通告时不带本机虚拟地址，拨号时不用落在虚拟网段里的对端地址。
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     allow_virtual_direct: bool,
+    /// R295：显式允许 loopback/unspecified 中继 URL（默认 false：通告与接收双侧过滤）。
+    allow_loopback_relays: bool,
     /// 虚拟网段缓存（R189）：接口扫描读 sysfs，5 秒内复用。
     /// 内容是（本机虚拟地址，虚拟网段）。
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -294,6 +352,37 @@ pub struct IrohTransport {
     /// 解析后的出站代理（R197）：`None` 直连。发现/推送/探测/健康检查共用。
     #[cfg(not(target_arch = "wasm32"))]
     egress_proxy: Option<egress_proxy::ProxyEndpoint>,
+}
+
+/// R253/R290：singleflight 拨号清理守卫。拨号方 future 被外层超时取消时也移除
+/// `dialing` 条目并唤醒等待方，避免残留条目让后续连接永远等待已取消的拨号。
+#[cfg(not(target_arch = "wasm32"))]
+struct DialCleanup<'a> {
+    dialing: &'a std::cell::RefCell<HashMap<NodeId, (u64, DialDone)>>,
+    to: NodeId,
+    gen: u64,
+    tx: Option<DialDone>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DialCleanup<'_> {
+    fn finish(&mut self, outcome: Result<(), String>) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut dialing) = self.dialing.try_borrow_mut() {
+                if dialing.get(&self.to).is_some_and(|(cur, _)| *cur == self.gen) {
+                    dialing.remove(&self.to);
+                }
+            }
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DialCleanup<'_> {
+    fn drop(&mut self) {
+        self.finish(Err("拨号已取消或已超时".into()));
+    }
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -383,6 +472,15 @@ impl IrohTransport {
         #[cfg(not(target_arch = "wasm32"))]
         alpns.push(transit::TRANSIT_ALPN.to_vec());
         builder = builder.secret_key(SecretKey::from_bytes(&seed)).alpns(alpns);
+        // R292：中继拨号/地址解析不走 Android active-network 假 DNS；socket 保护/绑定由
+        // vendor iroh-relay 的拨号钩子执行，失败 fail-closed。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(resolver) = egress_guard::iroh_dns_resolver() {
+                builder = builder.dns_resolver(resolver);
+            }
+            builder = builder.relay_dial_socket_hook(egress_guard::relay_dial_socket_hook());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let transit = transit::Transit::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -417,30 +515,84 @@ impl IrohTransport {
             quic = quic.congestion_controller_factory(std::sync::Arc::new(bbr));
         }
         builder = builder.transport_config(quic.build());
+        // 浏览器节点没有候选池/公共后备注入：known_public 恒空，公共中继的
+        // 识别只靠 canonical_public_relay（Relay::Custom 分类与通告剥离都走它）。
+        #[cfg(not(target_arch = "wasm32"))]
+        let known_public: Vec<RelayUrl> = {
+            let public_raw = config.public_relay_urls.clone().unwrap_or_else(public_relay_urls);
+            parse_pool_urls(&public_raw).unwrap_or_default()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let known_public: Vec<RelayUrl> = Vec::new();
         let mut relay = Vec::new();
         #[allow(unused_mut, unused_variables)]
         let mut fallback_relays: Vec<RelayUrl> = Vec::new();
         builder = match &config.relay {
-            Relay::Default => builder.relay_mode(RelayMode::Default),
+            Relay::Default => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // R291：显式 default（或纯公共）仍保留全部公共中继；注入地址集合是唯一来源。
+                    fallback_relays = known_public.clone();
+                    if config.public_relay_urls.is_some() {
+                        let map = iroh::RelayMap::from_iter(fallback_relays.iter().map(|u| (*relay_config_for(u)).clone()));
+                        builder.relay_mode(if fallback_relays.is_empty() { RelayMode::Disabled } else { RelayMode::Custom(map) })
+                    } else {
+                        builder.relay_mode(RelayMode::Default)
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    builder.relay_mode(RelayMode::Default)
+                }
+            }
             Relay::Disabled => builder.relay_mode(RelayMode::Disabled),
             Relay::Custom(url) => {
                 let url: RelayUrl = url.parse().map_err(|e| io_err(format!("中继地址无效：{e}")))?;
-                relay.push(url.clone());
+                let canonical = canonical_public_relay(&url.to_string());
+                if canonical.is_some() || known_public.contains(&url) {
+                    fallback_relays.push(url.clone());
+                } else {
+                    relay.push(url.clone());
+                }
                 // 自建中继（锚点）不提供 QUIC 地址探测：不登记它，否则启动时要等探测超时（3 秒）
                 // 才选定它为本端的中继，这期间别人经它连不上本端。
                 builder.relay_mode(RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(url, None))))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Relay::Pool(urls) => {
-                let (own, fallback, configs) = classify_pool(urls)?;
+                let (own, fallback, _configs) = classify_pool(urls, &known_public)?;
                 relay = own;
                 fallback_relays = fallback;
-                if configs.is_empty() {
-                    builder.relay_mode(RelayMode::Disabled)
-                } else {
-                    builder.relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter(configs)))
+                builder.relay_mode(RelayMode::Disabled)
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (over_limit, effective_public_fallback) = {
+            let implicit = if config.public_relay_fallback && !matches!(config.relay, Relay::Disabled) {
+                known_public.clone()
+            } else {
+                Vec::new()
+            };
+            let local_pairs: Vec<(RelayUrl, u8)> = relay.iter().map(|u| (u.clone(), 0)).collect();
+            let mut all_fallback = fallback_relays.clone();
+            for url in &implicit {
+                if !all_fallback.contains(url) && !relay.contains(url) {
+                    all_fallback.push(url.clone());
                 }
             }
+            let (own_active, fallback_active, over) = pool::select_pool(&[], &local_pairs, &all_fallback);
+            relay = own_active.iter().map(|(u, _)| u.clone()).collect();
+            fallback_relays = fallback_active.clone();
+            if matches!(config.relay, Relay::Pool(_)) {
+                let active: Vec<RelayUrl> = relay.iter().cloned().chain(fallback_relays.iter().cloned()).collect();
+                if active.is_empty() {
+                    builder = builder.relay_mode(RelayMode::Disabled);
+                } else {
+                    let map = iroh::RelayMap::from_iter(active.iter().map(|u| (*relay_config_for(u)).clone()));
+                    builder = builder.relay_mode(RelayMode::Custom(map));
+                }
+            }
+            (over, implicit)
         };
         // 浏览器里本来就只有中继。
         #[cfg(not(target_arch = "wasm32"))]
@@ -518,10 +670,16 @@ impl IrohTransport {
                 // 启动参数指定的中继优先级为 0（R191）。
                 configured: relay.iter().map(|u| (u.clone(), 0)).collect(),
                 fallback: fallback_relays.clone(),
+                over_limit: over_limit.clone(),
+                inserted: relay.iter().cloned().chain(fallback_relays.iter().cloned()).collect(),
                 hot_standby: std::env::var_os("NEXUS_RELAY_HOT_STANDBY").is_some_and(|value| value == "1"),
                 ..Default::default()
             }));
+            let initial_pool: Vec<RelayUrl> = relay.iter().cloned().chain(fallback_relays.iter().cloned()).collect();
             if tokio::runtime::Handle::try_current().is_ok() {
+                // 立即 pin 全部初始活跃中继（R288），不必等监控第一拍。
+                ep.nexus_set_pool_relays(initial_pool.clone(), relay.clone()).await;
+                ep.nexus_set_own_relays(relay.clone());
                 tokio::spawn(pool::monitor_relays(ep.clone(), h.clone(), egress_proxy.clone()));
                 tokio::spawn(conn_diag::watch_home_relay(ep.clone()));
             }
@@ -534,6 +692,12 @@ impl IrohTransport {
             #[cfg(not(target_arch = "wasm32"))]
             fallback_relays,
             #[cfg(not(target_arch = "wasm32"))]
+            config_fallback_relays: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            effective_public_fallback,
+            public_relay_fallback_enabled: config.public_relay_fallback,
+            known_public_urls: known_public,
+            #[cfg(not(target_arch = "wasm32"))]
             pool_relays: RefCell::default(),
             hints: RefCell::default(),
             conns: RefCell::default(),
@@ -545,6 +709,7 @@ impl IrohTransport {
             own_rx: RefCell::new(Some(own_rx)),
             relay_only: !config.direct,
             allow_virtual_direct: config.allow_virtual_direct,
+            allow_loopback_relays: config.allow_loopback_relays,
             virtual_nets_cache: RefCell::default(),
             offline,
             scheduling: config.scheduling,
@@ -568,15 +733,63 @@ impl IrohTransport {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_health(&self) {
-        // 启动参数与锚点中继优先级为 0、在前；连接配置候选已按优先级排序（R191）。
-        let all: Vec<(RelayUrl, u8)> = self
-            .relay
-            .borrow()
-            .iter()
-            .map(|u| (u.clone(), 0))
-            .chain(self.pool_relays.borrow().iter().cloned())
-            .collect();
-        self.health.lock().unwrap_or_else(|e| e.into_inner()).configured = all;
+        // R288/R291：配置候选优先于本地启动参数/锚点，按确定性顺序在 16 条上限内
+        // 选取；公共后备预留名额，超出上限的候选记入 over_limit 供诊断列出。
+        let config: Vec<(RelayUrl, u8)> = self.pool_relays.borrow().clone();
+        let local: Vec<(RelayUrl, u8)> = self.relay.borrow().iter().map(|u| (u.clone(), 0)).collect();
+        let mut fallback = self.fallback_relays.clone();
+        for url in self.config_fallback_relays.borrow().iter().chain(self.effective_public_fallback.iter()) {
+            if !fallback.contains(url) {
+                fallback.push(url.clone());
+            }
+        }
+        let (own, fb, mut over) = pool::select_pool(&config, &local, &fallback);
+        for c in &mut over {
+            // 本地启动参数/锚点候选（fixed 来源）即使超出上限也明确标成 fixed，
+            // 供诊断区分“超限的是启动参数”还是“配置池候选”。
+            if !c.fixed && self.relay.borrow().contains(&c.url) {
+                c.fixed = true;
+            }
+        }
+        let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        h.configured = own;
+        h.fallback = fb;
+        h.over_limit = over;
+    }
+
+    /// R288/R291：当前应保持连接（pin）的中继（活跃自有+公共后备，去掉
+    /// 已隔离的）。公共后备只保持中继连接待命，不在此开 QUIC path。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn active_pool_urls(&self) -> Vec<RelayUrl> {
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<RelayUrl> = Vec::new();
+        for url in h.configured.iter().map(|(u, _)| u).chain(h.fallback.iter()) {
+            if !h.quarantined.contains_key(url) && !out.contains(url) {
+                out.push(url.clone());
+            }
+        }
+        out
+    }
+
+    /// R291：当前活跃自有中继 URL（公共后备不参与自有优先档）。
+    /// 同时是池 path 集合：只有 configured 健康中继在每条连接上常开
+    /// path，公共后备/已隔离中继不开，配额留给直连/custom 路径；
+    /// 自有全失效时 standby 机制按需打开一条后备 path。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn active_own_urls(&self) -> Vec<RelayUrl> {
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (url, _) in h.configured.iter() {
+            if !h.quarantined.contains_key(url) && !out.contains(url) {
+                out.push(url.clone());
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_own_relay_priority(&self) {
+        self.ep.nexus_set_own_relays(self.active_own_urls());
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -709,30 +922,130 @@ impl IrohTransport {
         (Vec::new(), Vec::new())
     }
 
+    /// 本机自己配置的中继（wasm 只有启动时那一个；原生含配置池候选）。
+    fn own_relay_urls(&self) -> Vec<RelayUrl> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.relay.borrow().clone()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out: Vec<RelayUrl> = h.configured.iter().map(|(u, _)| u.clone()).collect();
+            for u in self.relay.borrow().iter() {
+                if !out.contains(u) {
+                    out.push(u.clone());
+                }
+            }
+            out
+        }
+    }
+
     /// 取对端的地址提示，拨号前再剥一次虚拟网段地址（R189）：
     /// hint 入库后隧道才起来时，入库时的过滤看不见新接口。
     fn hint_addr(&self, node: NodeId) -> Option<EndpointAddr> {
         let mut addr = self.hints.borrow().get(&node).cloned()?;
+        strip_unusable_relays(&mut addr, self.allow_loopback_relays, &self.own_relay_urls());
         strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
+        // R291：hint 只通告自有中继，公共后备不进 hint（见 current_addr）；
+        // 接收端在拨号时自行补齐——但只在 hint 里的中继本机已确认全部失效
+        // （隔离中，或候选连接已断且有错误）时才补，避免自有中继健康时
+        // 拨号先绕道公共后备。补齐只作用于本次拨号地址，不回写 hint。
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let hint_relays: Vec<RelayUrl> = addr
+                .addrs
+                .iter()
+                .filter_map(|a| match a {
+                    iroh::TransportAddr::Relay(u) => Some(u.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !hint_relays.is_empty() {
+                let (failed, supplement) = {
+                    let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut failed: Vec<RelayUrl> = h.quarantined.keys().cloned().collect();
+                    for status in self.ep.nexus_relay_pool_status().get() {
+                        if h.is_candidate(status.url())
+                            && !status.is_connected()
+                            && status.last_error().is_some()
+                            && !failed.contains(status.url())
+                        {
+                            failed.push(status.url().clone());
+                        }
+                    }
+                    let supplement: Vec<RelayUrl> = h
+                        .fallback
+                        .iter()
+                        .filter(|u| !h.quarantined.contains_key(*u) && !hint_relays.contains(u))
+                        .cloned()
+                        .collect();
+                    (failed, supplement)
+                };
+                if should_supplement_fallback(&hint_relays, &failed) {
+                    for url in supplement {
+                        addr = addr.with_relay_url(url);
+                    }
+                }
+            }
+        }
+        // 只经中继的节点（浏览器）拨号地址里一个中继都没有时，补上自己
+        // 配置的中继：对端可能就在同一个中继上，只是 hint 里的 loopback
+        // 中继在通告侧被 R295 剥掉（anchor-dev 默认配置）。不补则拨号
+        // 地址为空集，连接永远建不起来。
+        if self.relay_only && !addr.addrs.iter().any(|a| a.is_relay()) {
+            for url in self.own_relay_urls() {
+                addr = addr.with_relay_url(url);
+            }
+        }
         Some(addr)
     }
 
     /// 本端点当前的完整地址。直连地址在没有外部服务时也包含绑定的本地套接字。
     fn current_addr(&self) -> EndpointAddr {
         let mut addr = self.ep.addr();
-        // 全部候选中继都放进地址提示：本端的 home relay 故障切换后，对端照样能在新的 home relay 上找到本端。
-        for url in self.relay.borrow().iter() {
-            addr = addr.with_relay_url(url.clone());
+        // R291：地址提示只通告自有/configured 中继，不通告公共后备。
+        // 公共后备是人人可知的默认池，接收端拨号时自行补齐（见 hint_addr）；
+        // 写进 hint 只会撑长邀请码，并让按集合序取第一个中继的入口
+        // （网页登录 hint_relay）绕道字母序靠前的公共地区中继。
+        // 例外：完全没有自有中继时通告单个后备（优先当前 home），
+        // 否则纯公共节点 hint 里一个中继都没有、入口无从拨号。
+        #[cfg(target_arch = "wasm32")]
+        {
+            let own: Vec<RelayUrl> = self.relay.borrow().clone();
+            if own.is_empty() {
+                // ep.addr() 里至多带当前 home 一个中继；无自有时原样保留它。
+            } else {
+                strip_public_fallback_relays(&mut addr, &self.known_public_urls, None);
+                for url in own {
+                    addr = addr.with_relay_url(url);
+                }
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        for (url, _) in self.pool_relays.borrow().iter() {
-            addr = addr.with_relay_url(url.clone());
-        }
-        // 公共后备也进提示：自建 home 故障后对端要能照提示在公共中继上找到本端，
-        // 不能等重新通告（对端只知道已死的自建地址时联系不上）。
-        #[cfg(not(target_arch = "wasm32"))]
-        for url in self.health.lock().unwrap_or_else(|e| e.into_inner()).fallback.iter() {
-            addr = addr.with_relay_url(url.clone());
+        {
+            let (own, fallback): (Vec<RelayUrl>, Vec<RelayUrl>) = {
+                let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    h.configured.iter().map(|(u, _)| u.clone()).collect(),
+                    h.fallback.clone(),
+                )
+            };
+            let home = self
+                .ep
+                .home_relay_status()
+                .get()
+                .into_iter()
+                .find(|s| s.is_connected())
+                .map(|s| s.url().clone());
+            let advertised = select_advertised_relays(&own, &fallback, home.as_ref());
+            let keep_fallback = if own.is_empty() { advertised.first() } else { None };
+            strip_public_fallback_relays(&mut addr, &fallback, keep_fallback);
+            // ep.addr() 可能带一个已不在池内的公共 home；known_public 兜底再剥一次。
+            strip_public_fallback_relays(&mut addr, &self.known_public_urls, keep_fallback);
+            for url in advertised {
+                addr = addr.with_relay_url(url);
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         for sock in self.ep.bound_sockets() {
@@ -740,12 +1053,17 @@ impl IrohTransport {
                 addr = addr.with_ip_addr(sock);
             }
         }
-        // R189：不通告本机虚拟网卡上的地址（对端拿它当直连会和中继路径反复切换）。
-        // 精确匹配本机虚拟地址，不按网段，免得误剥重叠网段里的物理地址。
-        let own = self.virtual_filter().0;
+        // R295：通告侧同样过滤 loopback/unspecified relay URL（与接收侧共用 relay_url_is_loopback）。
+        strip_unusable_relays(&mut addr, self.allow_loopback_relays, &[]);
+        // R189/R295：不通告本机虚拟网卡上的地址（含 EasyTier tun），按本机虚拟地址与虚拟网段兜底过滤。
+        let (own, nets) = self.virtual_filter();
+        #[cfg(target_arch = "wasm32")]
+        let _ = &own;
+        #[cfg(not(target_arch = "wasm32"))]
         if !own.is_empty() {
             addr.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Ip(s) if own.contains(&s.ip())));
         }
+        strip_virtual_addrs(&mut addr, &nets);
         addr
     }
 }
@@ -772,6 +1090,68 @@ async fn dial_timeout<F: std::future::Future>(dur: std::time::Duration, fut: F) 
         let _ = dur;
         Ok(fut.await)
     }
+}
+
+/// R295：去掉 loopback/unspecified relay URL（复用 `nexus_fabric::relay_url_is_loopback`）。
+/// 例外：与本机自己配置的中继相同的 loopback 中继保留——剥离的理由是
+/// 「对端的 loopback 不是我的 loopback」，而这个中继本机正连着、确定可达；
+/// 浏览器经 anchor-dev 的 localhost 中继登记时，hint 里只有它，剥掉就无路可拨。
+fn strip_unusable_relays(addr: &mut EndpointAddr, allow_loopback: bool, keep: &[RelayUrl]) {
+    if !allow_loopback {
+        addr.addrs.retain(|a| !matches!(
+            a,
+            iroh::TransportAddr::Relay(u)
+                if nexus_fabric::relay_url_is_loopback(u.as_str()) && !keep.contains(u)
+        ));
+    }
+}
+
+/// R291：hint 通告哪些中继。自有/configured 全部通告（含暂时隔离的，
+/// 恢复后对端照旧能找到）；公共后备不通告。没有自有时通告单个后备：
+/// 优先当前 home，否则后备表第一个——纯公共节点的 hint 不能没有中继。
+/// （wasm 节点无池健康状态，current_addr 直接保留 ep.addr() 的 home。）
+#[cfg(not(target_arch = "wasm32"))]
+fn select_advertised_relays(
+    own: &[RelayUrl],
+    fallback: &[RelayUrl],
+    home: Option<&RelayUrl>,
+) -> Vec<RelayUrl> {
+    if !own.is_empty() {
+        return own.to_vec();
+    }
+    match home.filter(|u| fallback.contains(u)).or_else(|| fallback.first()) {
+        Some(url) => vec![url.clone()],
+        None => Vec::new(),
+    }
+}
+
+/// R291：剥掉地址里的公共后备中继（在 `fallback` 表内、或规范化后是
+/// iroh 公共中继），`keep` 是无自有时唯一通告的那个后备，不剥。
+fn strip_public_fallback_relays(
+    addr: &mut EndpointAddr,
+    fallback: &[RelayUrl],
+    keep: Option<&RelayUrl>,
+) {
+    addr.addrs.retain(|a| match a {
+        iroh::TransportAddr::Relay(u) => {
+            Some(u) == keep || !(fallback.contains(u) || is_public_relay(u))
+        }
+        _ => true,
+    });
+}
+
+/// R291：拨号补齐判定。hint 里有中继且本机已确认它们全部失效时，
+/// 才把本机公共后备补进拨号地址；hint 无中继（对端直连/禁用中继）
+/// 或任一 hint 中继未确认失效时不补，避免健康自有中继被公共后备抢先。
+#[cfg(not(target_arch = "wasm32"))]
+fn should_supplement_fallback(hint_relays: &[RelayUrl], failed: &[RelayUrl]) -> bool {
+    !hint_relays.is_empty() && hint_relays.iter().all(|u| failed.contains(u))
+}
+
+/// R295：接收侧一次性过滤（loopback relay + virtual_direct=false 时的虚拟网段 IP），供 add_hint 与单测共用。
+fn filter_hint_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)], allow_loopback: bool, keep: &[RelayUrl]) {
+    strip_unusable_relays(addr, allow_loopback, keep);
+    strip_virtual_addrs(addr, nets);
 }
 
 /// 去掉落在虚拟网段里的 IP 地址（R189）；中继与自定义传输地址不动。
@@ -887,12 +1267,23 @@ impl Transport for IrohTransport {
     }
 
     fn add_hint(&self, node: NodeId, hint: &str) {
+        // 名册/加入码的地址刷新不能抹掉已经在用的转接自定义路径（R290）。
+        let existing_customs: Vec<iroh::TransportAddr> = self
+            .hints
+            .borrow()
+            .get(&node)
+            .map(|old| old.addrs.iter().filter(|a| matches!(a, iroh::TransportAddr::Custom(_))).cloned().collect())
+            .unwrap_or_default();
         let Some(mut addr) = decode_hint(node, hint) else { return };
         if self.relay_only {
-            addr.addrs.retain(|a| a.is_relay());
+            addr.addrs.retain(|a| a.is_relay() || matches!(a, iroh::TransportAddr::Custom(_)));
         }
-        // R189：对端通告了虚拟网段里的地址也不尝试（经隧道才够得着，不是真直连）。
-        strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
+        for c in existing_customs {
+            addr.addrs.insert(c);
+        }
+        // R295：接收侧一次过滤 loopback/unspecified relay URL 与虚拟网段 IP
+        // （virtual_direct=true 时 virtual_filter 为空，行为不变）。
+        filter_hint_addrs(&mut addr, &self.virtual_filter().1, self.allow_loopback_relays, &self.own_relay_urls());
         if node != self.me {
             self.hints.borrow_mut().insert(node, addr);
         }
@@ -957,14 +1348,9 @@ impl Transport for IrohTransport {
             let gen = self.next_connection_generation.get() + 1;
             self.next_connection_generation.set(gen);
             self.dialing.borrow_mut().insert(to, (gen, tx.clone()));
+            let mut cleanup = DialCleanup { dialing: &self.dialing, to, gen, tx: Some(tx) };
             let result = self.dial(to, proto).await;
-            {
-                let mut dialing = self.dialing.borrow_mut();
-                if dialing.get(&to).is_some_and(|(cur, _)| *cur == gen) {
-                    dialing.remove(&to);
-                }
-            }
-            let _ = tx.send(Some(result.as_ref().map(|_| ()).map_err(|e| e.to_string())));
+            cleanup.finish(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
             return result;
         }
     }
@@ -1256,20 +1642,37 @@ impl Transport for IrohTransport {
         }
         // 锚点只提供中继，不提供 QUIC 地址发现。锚点与启动参数中继同属优先级 0（R191，
         // 见 sync_health）；同一地址也在连接配置池里时，0 档的那条决定档位。
-        self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
-        self.relay.borrow_mut().push(url);
+        self.relay.borrow_mut().push(url.clone());
         self.sync_health();
+        #[cfg(not(target_arch = "wasm32"))]
+        let active = self.active_pool_urls().contains(&url);
+        #[cfg(not(target_arch = "wasm32"))]
+        if active {
+            self.ep.insert_relay(url.clone(), relay_config_for(&url)).await;
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.ep.insert_relay(url.clone(), std::sync::Arc::new(iroh::RelayConfig::new(url.clone(), None))).await;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ep
+            .nexus_set_pool_relays(self.active_pool_urls(), self.active_own_urls())
+            .await;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_own_relay_priority();
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn set_relays(&self, relays: &[nexus_fabric::RelayChoice]) -> io::Result<()> {
-        // 签名配置里的公共中继地址同样只作后备，不进自有优先集（R182）；
+        // 签名配置里的公共中继地址同样只作后备，不进自有优先集（R182/R291）；
         // 启动参数的公共后备受保护，配置移除同名候选时不连带删掉它。
         let urls: Vec<String> = relays.iter().map(|c| c.url.clone()).collect();
-        let (own, config_fallback, _) = classify_pool(&urls)?;
-        // 自有候选带上优先级（R191）：按优先级稳定排序后去重，同一地址出现多次时
-        // 保留数值最小（最优先）的那条。
+        let (own, config_fallback, _) = classify_pool(&urls, &self.known_public_urls)?;
+        let old_active: Vec<RelayUrl> = {
+            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            h.configured.iter().map(|(u, _)| u.clone()).chain(h.fallback.iter().cloned()).collect()
+        };
+        // 自有候选带上优先级（R191/R288）：按 (优先级, 规范化 URL) 确定性排序后去重，
+        // 同一地址出现多次时保留数值最小（最优先）的那条。
         let mut parsed: Vec<(RelayUrl, u8)> = Vec::new();
         for choice in relays {
             let canonical = canonical_public_relay(&choice.url).unwrap_or_else(|| choice.url.clone());
@@ -1278,7 +1681,7 @@ impl Transport for IrohTransport {
                 parsed.push((url, choice.priority));
             }
         }
-        parsed.sort_by_key(|(_, priority)| *priority);
+        parsed.sort_by(|(ua, pa), (ub, pb)| (*pa, ua.as_str()).cmp(&(*pb, ub.as_str())));
         let mut seen: Vec<RelayUrl> = Vec::new();
         parsed.retain(|(url, _)| {
             let fresh = !seen.contains(url);
@@ -1287,94 +1690,126 @@ impl Transport for IrohTransport {
             }
             fresh
         });
-        let old: Vec<RelayUrl> = self.pool_relays.borrow().iter().map(|(u, _)| u.clone()).collect();
-        let fixed = self.relay.borrow().clone();
-        let startup_fallback = self.fallback_relays.clone();
-        for url in parsed.iter().map(|(u, _)| u).chain(config_fallback.iter()) {
-            if !old.contains(url) && !fixed.contains(url) && !startup_fallback.contains(url) {
-                let config = iroh::defaults::prod::default_relay_map()
-                    .get(url)
-                    .map(|c| (*c).clone())
-                    .unwrap_or_else(|| iroh::RelayConfig::new(url.clone(), None));
-                self.ep.insert_relay(url.clone(), std::sync::Arc::new(config)).await;
+        let config_fallback_urls: Vec<RelayUrl> = {
+            let mut out = Vec::new();
+            for url in config_fallback.iter() {
+                if !out.contains(url) {
+                    out.push(url.clone());
+                }
+            }
+            out
+        };
+        *self.pool_relays.borrow_mut() = parsed;
+        *self.config_fallback_relays.borrow_mut() = config_fallback_urls;
+        self.sync_health();
+        let new_active: Vec<RelayUrl> = {
+            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            h.configured.iter().map(|(u, _)| u.clone()).chain(h.fallback.iter().cloned()).collect()
+        };
+        let inserted: Vec<RelayUrl> = {
+            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            h.inserted.clone()
+        };
+        for url in &new_active {
+            if !inserted.contains(url) {
+                self.ep.insert_relay(url.clone(), relay_config_for(url)).await;
             }
         }
-        let old_fallback = {
-            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
-            h.fallback.clone()
-        };
-        for url in old.iter().chain(old_fallback.iter()) {
-            if !parsed.iter().any(|(u, _)| u == url) && !config_fallback.contains(url) && !fixed.contains(url) && !startup_fallback.contains(url) {
+        for url in &inserted {
+            if !new_active.contains(url) {
                 self.ep.remove_relay(url).await;
             }
         }
-        *self.pool_relays.borrow_mut() = parsed;
         {
             let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
-            let mut fallback = startup_fallback;
-            for url in config_fallback {
-                if !fallback.contains(&url) {
-                    fallback.push(url);
-                }
-            }
-            h.fallback = fallback;
+            h.inserted = new_active.iter().filter(|u| !h.quarantined.contains_key(*u)).cloned().collect();
         }
-        self.sync_health();
+        self.ep
+            .nexus_set_pool_relays(self.active_pool_urls(), self.active_own_urls())
+            .await;
+        self.apply_own_relay_priority();
+        let _ = old_active;
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn relay_runtime(&self) -> Vec<nexus_fabric::RelayRuntime> {
-        let statuses = self.ep.home_relay_status().get();
+        let pool_statuses = self.ep.nexus_relay_pool_status().get();
+        let home_statuses = self.ep.home_relay_status().get();
+        let status_for = |url: &RelayUrl| {
+            pool_statuses
+                .iter()
+                .find(|s| s.url() == url)
+                .or_else(|| home_statuses.iter().find(|s| s.url() == url))
+        };
+        let home_selected = |url: &RelayUrl| home_statuses.iter().any(|s| s.url() == url);
+        let (configured, fallback, over_limit, quarantined, degraded) = {
+            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                h.configured.clone(),
+                h.fallback.clone(),
+                h.over_limit.clone(),
+                h.quarantined.keys().cloned().collect::<HashSet<RelayUrl>>(),
+                h.degraded_detail.clone(),
+            )
+        };
+        let fixed_set: HashSet<RelayUrl> = self.relay.borrow().iter().cloned().collect();
+        let config_priorities: HashMap<RelayUrl, u8> = self.pool_relays.borrow().iter().cloned().collect();
         let mut out: Vec<nexus_fabric::RelayRuntime> = Vec::new();
-        let fallback: Vec<RelayUrl> = self.health.lock().unwrap_or_else(|e| e.into_inner()).fallback.clone();
-        let configured: Vec<RelayUrl> = self
-            .relay
-            .borrow()
-            .iter()
-            .cloned()
-            .chain(self.pool_relays.borrow().iter().map(|(u, _)| u.clone()))
-            .chain(fallback.iter().cloned())
-            .collect();
-        for url in configured {
+        for (url, priority) in configured.iter().cloned().chain(fallback.iter().map(|u| (u.clone(), 0))) {
             if out.iter().any(|r| r.url == url.to_string()) {
                 continue;
             }
-            let status = statuses.iter().find(|s| s.url() == &url);
-            #[cfg(not(target_arch = "wasm32"))]
-            let quarantined = self.health.lock().unwrap_or_else(|e| e.into_inner()).is_quarantined(&url);
-            #[cfg(target_arch = "wasm32")]
-            let quarantined = false;
-            // 双来源（启动参数/锚点 + 连接配置池）同一地址只出一条：实际档位取
-            // 数值最小的来源，fixed 标记让上层显示按 cli/anchor 来源标注（R191）。
-            let fixed = self.relay.borrow().contains(&url);
-            let priority = self
-                .pool_relays
-                .borrow()
-                .iter()
-                .filter(|(u, _)| u == &url)
-                .map(|(_, p)| *p)
-                .chain(fixed.then_some(0))
-                .min();
+            let status = status_for(&url);
+            let is_fallback = fallback.contains(&url);
+            let fixed = fixed_set.contains(&url);
+            let priority = if fixed { Some(0) } else { config_priorities.get(&url).copied().or(Some(priority)) };
+            let last_error = if quarantined.contains(&url) {
+                Some("持续失败，已暂时移出候选，正在退避探测".to_string())
+            } else if status.is_some_and(|s| s.is_connected()) && degraded.contains_key(&url) {
+                degraded.get(&url).cloned()
+            } else {
+                status.and_then(|s| s.last_error().map(|e| {
+                    let mut text = format!("{e:#}");
+                    if text.contains("Failed to resolve") || text.contains("Resolve failed") {
+                        if let Some(reason) = url.host_str().and_then(egress_guard::last_dns_error_for) {
+                            text.push_str(&format!("（{reason}）"));
+                        }
+                    }
+                    text
+                }))
+            };
             out.push(nexus_fabric::RelayRuntime {
                 url: url.to_string(),
-                home: status.is_some(),
+                home: home_selected(&url),
                 connected: status.is_some_and(|s| s.is_connected()),
-                last_error: if quarantined {
-                    Some("持续失败，已暂时移出候选，正在退避探测".to_string())
-                } else {
-                    status.and_then(|s| s.last_error().map(|e| format!("{e:#}")))
-                },
+                last_error,
                 fixed,
                 priority,
-                fallback: fallback.contains(&url),
+                fallback: is_fallback,
             });
         }
-        for s in statuses.iter() {
+        for c in over_limit {
+            if out.iter().any(|r| r.url == c.url.to_string()) {
+                continue;
+            }
+            let fixed = fixed_set.contains(&c.url);
+            let priority = if fixed { Some(0) } else { c.priority };
+            out.push(nexus_fabric::RelayRuntime {
+                url: c.url.to_string(),
+                home: false,
+                connected: false,
+                last_error: Some("超出每端点 16 条上限未连接".to_string()),
+                fixed,
+                priority,
+                fallback: c.fallback,
+            });
+        }
+        for s in pool_statuses.iter().chain(home_statuses.iter()) {
             if !out.iter().any(|r| r.url == s.url().to_string()) {
                 out.push(nexus_fabric::RelayRuntime {
                     url: s.url().to_string(),
-                    home: true,
+                    home: home_selected(s.url()),
                     connected: s.is_connected(),
                     last_error: s.last_error().map(|e| format!("{e:#}")),
                     fixed: false,
@@ -1384,6 +1819,14 @@ impl Transport for IrohTransport {
             }
         }
         out
+    }
+
+    fn public_relay_fallback_enabled(&self) -> bool {
+        self.public_relay_fallback_enabled
+    }
+
+    fn public_relay_fallback_urls(&self) -> Vec<String> {
+        self.known_public_urls.iter().map(|u| u.to_string()).collect()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1472,6 +1915,26 @@ impl Transport for IrohTransport {
     fn transit_sessions(&self) -> Vec<nexus_fabric::TransitRuntime> {
         self.transit.sessions()
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_queued(&self) -> u32 {
+        self.transit.queue_status().queued as u32
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transit_release(&self, target: NodeId) {
+        // R296：撤下 hints 里到 target 的转接自定义地址并释放端点 UDP 会话标记；
+        // 已选中的其他路径不受影响，后续新连接不再带这条转接候选。
+        {
+            let mut hints = self.hints.borrow_mut();
+            if let Some(addr) = hints.get_mut(&target) {
+                addr.addrs.retain(|a| {
+                    !matches!(a, iroh::TransportAddr::Custom(c)
+                        if transit::parse_transit_addr(c).is_some_and(|(_, peer)| peer == target))
+                });
+            }
+        }
+        self.transit.release_peer(target);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn transit_route(&self, target: NodeId, via: NodeId) -> io::Result<()> {
@@ -1518,6 +1981,16 @@ impl Transport for IrohTransport {
         let mut events = std::mem::take(&mut self.health.lock().unwrap_or_else(|e| e.into_inner()).events);
         events.extend(self.transit.take_events());
         events
+    }
+
+    fn peer_rx_bytes(&self, node: NodeId) -> Option<u64> {
+        let cached = self.conns.borrow().get(&node).cloned()?;
+        if cached.conn.close_reason().is_some() {
+            return None;
+        }
+        let paths = cached.conn.paths();
+        let selected = paths.iter().find(|p| p.is_selected())?;
+        Some(selected.stats().udp_rx.bytes)
     }
 
     fn active_peers(&self) -> Vec<(NodeId, &'static str, Option<u32>)> {
@@ -1580,15 +2053,25 @@ pub fn relay_hint(node: NodeId, relay: &str) -> Result<String, String> {
     Ok(encode_hint(&EndpointAddr::new(id).with_relay_url(url)))
 }
 
-/// 地址提示里的中继地址（有多个时取第一个）。
+/// 地址提示里的中继地址。优先自有/非公共中继（R291 防御纵深）：
+/// 旧 hint 可能仍带公共后备，地址集合按序排列时字母序靠前的公共
+/// 地区中继（如 aps1）会胜过自有中继，入口拨号便绕道远方。
+/// 只有公共中继时才取公共的第一个。
 pub fn hint_relay(hint: &str) -> Option<String> {
     let bytes = nexus_wire::hex_decode(hint)?;
     let addrs = decode_addrs(&bytes).or_else(|| postcard::from_bytes::<EndpointAddr>(&bytes).ok().map(|a| a.addrs))?;
-    let first = addrs.iter().find_map(|a| match a {
-        iroh::TransportAddr::Relay(u) => Some(u.to_string()),
-        _ => None,
-    });
-    first
+    let relays: Vec<&RelayUrl> = addrs
+        .iter()
+        .filter_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u),
+            _ => None,
+        })
+        .collect();
+    relays
+        .iter()
+        .find(|u| !is_public_relay(u))
+        .or_else(|| relays.first())
+        .map(|u| u.to_string())
 }
 
 /// 地址提示的第一个字节：之后只有地址，不带设备标识（M6.1，标识在提示之外总是已知的）。
@@ -1800,7 +2283,7 @@ mod tests {
             "https://use1-1.relay.n0.iroh.link./".to_string(),
             "https://relay-b.example".to_string(),
         ];
-        let (own, fallback, configs) = classify_pool(&urls).unwrap();
+        let (own, fallback, configs) = classify_pool(&urls, &[]).unwrap();
         assert_eq!(own.len(), 2, "自建两个：{own:?}");
         assert_eq!(fallback.len(), 1, "公共后备一个（等价形式去重）：{fallback:?}");
         assert!(is_public_relay(&fallback[0]));
@@ -1828,4 +2311,191 @@ mod tests {
         assert!(!should_replace_cached(small, large, true, true));
         assert!(!should_replace_cached(large, small, false, false));
     }
+
+    // covers: R295 F295-1, F295-2
+    #[test]
+    fn r295_filter_hint_strips_loopback_relay_and_virtual_net_reusing_existing_checks() {
+        let node = NodeId(*SecretKey::from_bytes(&[11; 32]).public().as_bytes());
+        let id = iroh::EndpointId::from_bytes(&node.0).unwrap();
+        let mut addr = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_relay_url("https://signal.bewith.link".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap())
+            .with_ip_addr("192.168.1.20:4433".parse().unwrap());
+        let nets = vec![("10.144.144.0".parse().unwrap(), 24u8)];
+        filter_hint_addrs(&mut addr, &nets, false, &[]);
+        let relays: Vec<String> = addr.addrs.iter().filter_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+            _ => None,
+        }).collect();
+        assert_eq!(relays, vec!["https://signal.bewith.link/".to_string()], "loopback relay 必须被剥离");
+        let ips: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+        assert_eq!(ips, vec!["192.168.1.20:4433".to_string()], "虚拟网段 IP 必须被剥离");
+
+        // 与本机自己配置的中继相同的 loopback 中继保留（浏览器经
+        // anchor-dev localhost 中继登记的入口），别的 loopback 仍剥离。
+        let mut addr_keep = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_relay_url("http://localhost:9999".parse().unwrap());
+        let keep: Vec<RelayUrl> = vec!["http://127.0.0.1:3341".parse().unwrap()];
+        filter_hint_addrs(&mut addr_keep, &nets, false, &keep);
+        let kept: Vec<String> = addr_keep.addrs.iter().filter_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+            _ => None,
+        }).collect();
+        assert_eq!(kept, vec!["http://127.0.0.1:3341/".to_string()]);
+
+        // 显式 local-only（allow_loopback=true）保留 loopback relay，但 virtual_direct=false 仍剥离虚拟 IP。
+        let mut addr2 = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap());
+        filter_hint_addrs(&mut addr2, &nets, true, &[]);
+        assert!(addr2.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if u.as_str().contains("127.0.0.1"))));
+        assert_eq!(addr2.ip_addrs().count(), 0);
+
+        // virtual_direct=true 回归：nets 为空时虚拟网段 IP 原样保留。
+        let mut addr3 = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_ip_addr("10.144.144.11:4433".parse().unwrap());
+        filter_hint_addrs(&mut addr3, &[], false, &[]);
+        assert_eq!(addr3.ip_addrs().count(), 1);
+        assert!(!addr3.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(_))));
+    }
+
+    // covers: R295 F295-1
+    #[tokio::test(flavor = "current_thread")]
+    async fn r295_current_addr_hides_loopback_relay_unless_explicit_local_only() {
+        let config = |allow_loopback_relays| Config {
+            relay: Relay::Pool(vec!["http://127.0.0.1:3341".to_string()]),
+            discovery: false,
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            direct: true,
+            scheduling: true,
+            rendezvous: None,
+            allow_virtual_direct: false,
+            keepalive: None,
+            public_relay_fallback: false,
+            public_relay_urls: None,
+            allow_loopback_relays,
+            egress_proxy: EgressProxy::Off,
+        };
+        let t = IrohTransport::bind([12; 32], config(false)).await.unwrap();
+        let hint = t.local_hint();
+        let decoded = decode_hint(t.node_id(), &hint).unwrap();
+        assert!(!decoded.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if nexus_fabric::relay_url_is_loopback(u.as_str()))),
+            "通告侧 local_hint/current_addr 不得含 loopback relay");
+        // local-only 显式开关保留 loopback relay（本机开发/测试）。
+        let t2 = IrohTransport::bind([13; 32], config(true)).await.unwrap();
+        let decoded2 = decode_hint(t2.node_id(), &t2.local_hint()).unwrap();
+        assert!(decoded2.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if u.as_str().contains("127.0.0.1"))));
+    }
+
+    // covers: R291
+    #[test]
+    fn hint_relay_prefers_own_over_public_fallback() {
+        // 旧 hint 同时带自有与公共后备：集合序里 aps1 公共中继排在
+        // signal 自有中继前面，hint_relay 仍必须取自有的。
+        let node = NodeId(*SecretKey::from_bytes(&[21; 32]).public().as_bytes());
+        let id = iroh::EndpointId::from_bytes(&node.0).unwrap();
+        let addr = EndpointAddr::new(id)
+            .with_relay_url("https://aps1-1.relay.n0.iroh.link".parse().unwrap())
+            .with_relay_url("https://signal.bewith.link".parse().unwrap())
+            .with_relay_url("https://use1-1.relay.n0.iroh.link".parse().unwrap());
+        assert_eq!(
+            hint_relay(&encode_hint(&addr)).as_deref(),
+            Some("https://signal.bewith.link/")
+        );
+        // 只有公共中继时取公共的（纯公共节点入口仍可用）。
+        let public_only = EndpointAddr::new(id)
+            .with_relay_url("https://use1-1.relay.n0.iroh.link".parse().unwrap())
+            .with_relay_url("https://aps1-1.relay.n0.iroh.link".parse().unwrap());
+        let picked = hint_relay(&encode_hint(&public_only)).unwrap();
+        assert!(canonical_public_relay(&picked).is_some(), "{picked}");
+    }
+
+    // covers: R291
+    #[test]
+    fn advertised_relays_exclude_public_fallback_unless_no_own() {
+        let own: Vec<RelayUrl> = vec!["https://signal.bewith.link".parse().unwrap()];
+        let fallback: Vec<RelayUrl> = public_relay_urls()
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        assert_eq!(select_advertised_relays(&own, &fallback, Some(&fallback[0])), own);
+        // 无自有：只通告单个后备，优先当前 home。
+        assert_eq!(
+            select_advertised_relays(&[], &fallback, Some(&fallback[2])),
+            vec![fallback[2].clone()]
+        );
+        assert_eq!(
+            select_advertised_relays(&[], &fallback, None),
+            vec![fallback[0].clone()]
+        );
+        assert!(select_advertised_relays(&[], &[], None).is_empty());
+    }
+
+    // covers: R291
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn supplement_fallback_only_when_all_hint_relays_failed() {
+        let own: RelayUrl = "https://signal.bewith.link".parse().unwrap();
+        let other: RelayUrl = "https://relay-b.example".parse().unwrap();
+        assert!(!should_supplement_fallback(&[], std::slice::from_ref(&own)));
+        assert!(!should_supplement_fallback(std::slice::from_ref(&own), &[]));
+        assert!(!should_supplement_fallback(
+            &[own.clone(), other.clone()],
+            std::slice::from_ref(&own)
+        ));
+        assert!(should_supplement_fallback(
+            &[own.clone(), other.clone()],
+            &[own, other]
+        ));
+    }
+
+    // covers: R291
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_addr_hint_excludes_public_fallback() {
+        let config = |relay: Relay| Config {
+            relay,
+            discovery: false,
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            direct: true,
+            scheduling: true,
+            rendezvous: None,
+            allow_virtual_direct: false,
+            keepalive: None,
+            public_relay_fallback: true,
+            public_relay_urls: Some(vec![
+                "http://127.0.0.1:3343".to_string(),
+                "http://127.0.0.1:3344".to_string(),
+            ]),
+            allow_loopback_relays: true,
+            egress_proxy: EgressProxy::Off,
+        };
+        let relays_of = |t: &IrohTransport| -> Vec<String> {
+            decode_hint(t.node_id(), &t.local_hint())
+                .unwrap()
+                .addrs
+                .iter()
+                .filter_map(|a| match a {
+                    iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // 有自有中继：hint 只带自有，注入的公共后备一个都不通告。
+        let t = IrohTransport::bind(
+            [22; 32],
+            config(Relay::Pool(vec!["http://127.0.0.1:3341".to_string()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relays_of(&t), vec!["http://127.0.0.1:3341/".to_string()]);
+        // 无自有中继：hint 只带单个后备，不把整个后备池写进去。
+        let t2 = IrohTransport::bind([23; 32], config(Relay::Pool(vec![])))
+            .await
+            .unwrap();
+        assert_eq!(relays_of(&t2).len(), 1, "{:?}", relays_of(&t2));
+    }
+
 }

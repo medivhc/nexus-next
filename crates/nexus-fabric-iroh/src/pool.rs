@@ -1,5 +1,6 @@
 //! 中继池与碰头服务池（R127–R130）：多候选中继的探测、成员中继的准入、多碰头服务的发布与查询。
 
+use crate::egress_guard;
 use crate::egress_proxy::{self, ProxyEndpoint};
 use crate::rendezvous;
 use iroh::endpoint::presets;
@@ -12,6 +13,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 
 const PROBE_ALPN: &[u8] = b"nexus/relay-probe/1";
 /// 单个探测步骤的上限。
@@ -51,17 +54,106 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
         steps.push(ProbeStep { name: "parse".into(), ok: false, elapsed_ms: None, detail: "地址里没有主机".into() });
         return EndpointProbe { ok: false, steps, rtt_ms: None };
     };
+    let scheme = url.scheme().to_string();
     let step_timeout = egress_proxy::probe_timeout(proxy, PROBE_STEP_TIMEOUT);
     let started = Instant::now();
-    match tokio::time::timeout(step_timeout, egress_proxy::connect(proxy, &host, port)).await {
-        Ok(Ok(_)) => steps.push(step("tcp", true, started, format!("{host}:{port}"))),
-        Ok(Err(e)) => {
-            steps.push(step("tcp", false, started, format!("{host}:{port}：{e}")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+    if let Some(proxy) = proxy {
+        let tcp_started = Instant::now();
+        let resolution = egress_guard::DnsResolution { addrs: Vec::new(), resolver_source: "proxy", dns_server: None };
+        match tokio::time::timeout(step_timeout, egress_proxy::connect(Some(proxy), &host, port)).await {
+            Ok(Ok(_)) => {
+                let tcp_ms = tcp_started.elapsed().as_millis();
+                steps.push(step(
+                    "tcp",
+                    true,
+                    started,
+                    format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms={tcp_ms} relay_scheme={scheme} via_caddy_hint=false"),
+                ));
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, "unknown");
+            }
+            Ok(Err(e)) => {
+                steps.push(step("tcp", false, started, format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms=- relay_scheme={scheme}：{e}")));
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, "unknown");
+                return finish_probe(&url, steps, false, None);
+            }
+            Err(_) => {
+                steps.push(step("tcp", false, started, format!("{host}:{port} dns_ms=- resolver_source=proxy dns_server=- tcp_ms=- relay_scheme={scheme}：超时（黑洞或被丢弃）")));
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, true, "unknown");
+                return finish_probe(&url, steps, false, None);
+            }
         }
-        Err(_) => {
-            steps.push(step("tcp", false, started, format!("{host}:{port}：超时（黑洞或被丢弃）")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+    } else {
+        let dns_started = Instant::now();
+        let resolved = tokio::time::timeout(step_timeout, egress_guard::resolve_host_addrs(&host, port)).await;
+        match resolved {
+            Ok(Ok((addrs, resolution))) => {
+                let dns_ms = dns_started.elapsed().as_millis();
+                let tcp_started = Instant::now();
+                let mut last_err: Option<String> = None;
+                let mut ok = false;
+                let mut bypass_observation = "unknown";
+                for addr in addrs {
+                    match tokio::time::timeout(step_timeout, egress_guard::connect_addr_observed(addr)).await {
+                        Ok(Ok((_, mode))) => {
+                            bypass_observation = mode;
+                            ok = true;
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            if e.to_string().contains("relay_egress_blocked") {
+                                let tcp_ms = tcp_started.elapsed().as_millis();
+                                steps.push(step(
+                                    "tcp",
+                                    false,
+                                    started,
+                                    format!(
+                                        "{host}:{port} dns_ms={dns_ms} resolver_source={} dns_server={} tcp_ms={tcp_ms} relay_scheme={scheme}：{e}",
+                                        resolution.resolver_source,
+                                        fmt_dns_server(resolution.dns_server)
+                                    ),
+                                ));
+                                return finish_probe(&url, steps, false, None);
+                            }
+                            last_err = Some(e.to_string());
+                        }
+                        Err(_) => last_err = Some("超时（黑洞或被丢弃）".into()),
+                    }
+                }
+                let tcp_ms = tcp_started.elapsed().as_millis();
+                let detail_base = format!(
+                    "{host}:{port} dns_ms={dns_ms} resolver_source={} dns_server={} tcp_ms={tcp_ms} relay_scheme={scheme} via_caddy_hint=false",
+                    resolution.resolver_source,
+                    fmt_dns_server(resolution.dns_server)
+                );
+                egress_guard::emit_relay_egress(url.as_str(), &host, port, &resolution, false, bypass_observation);
+                if ok {
+                    steps.push(step("tcp", true, started, detail_base));
+                } else {
+                    steps.push(step("tcp", false, started, format!("{detail_base}：{}", last_err.unwrap_or_else(|| "连接失败".into()))));
+                    return finish_probe(&url, steps, false, None);
+                }
+            }
+            Ok(Err(e)) => {
+                let dns_ms = dns_started.elapsed().as_millis();
+                let source = if e.to_string().contains("relay_egress_blocked") { "vpn-rejected" } else { "underlying-dns" };
+                steps.push(step(
+                    "tcp",
+                    false,
+                    started,
+                    format!("{host}:{port} dns_ms={dns_ms} resolver_source={source} dns_server=- tcp_ms=- relay_scheme={scheme}：{e}"),
+                ));
+                return finish_probe(&url, steps, false, None);
+            }
+            Err(_) => {
+                let dns_ms = dns_started.elapsed().as_millis();
+                steps.push(step(
+                    "tcp",
+                    false,
+                    started,
+                    format!("{host}:{port} dns_ms={dns_ms} resolver_source=underlying-dns dns_server=- tcp_ms=- relay_scheme={scheme}：DNS 解析超时"),
+                ));
+                return finish_probe(&url, steps, false, None);
+            }
         }
     }
     let started = Instant::now();
@@ -85,8 +177,8 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     let (a, b) = match tokio::join!(bind(seeds[0]), bind(seeds[1])) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
-            steps.push(step("relay_handshake", false, started, format!("临时端点创建失败：{e}")));
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+            steps.push(step("relay_handshake", false, started, format!("临时端点创建失败：{e} tls_ms=- upgrade_ms=- register_ms=-")));
+            return finish_probe(&url, steps, false, None);
         }
     };
     let homed = |ep: &Endpoint| {
@@ -108,18 +200,26 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     };
     let handshake = tokio::time::timeout(step_timeout, async { tokio::try_join!(homed(&a), homed(&b)) }).await;
     match handshake {
-        Ok(Ok(_)) => steps.push(step("relay_handshake", true, started, "两个临时端点都以它为 home relay")),
+        Ok(Ok(_)) => {
+            let handshake_ms = started.elapsed().as_millis();
+            steps.push(step(
+                "relay_handshake",
+                true,
+                started,
+                format!("两个临时端点都完成中继握手 tls_ms=- upgrade_ms=- register_ms={handshake_ms} handshake_ms={handshake_ms} relay_scheme={scheme}"),
+            ));
+        }
         Ok(Err(e)) => {
-            steps.push(step("relay_handshake", false, started, e));
+            steps.push(step("relay_handshake", false, started, format!("{e} tls_ms=- upgrade_ms=- register_ms=- relay_scheme={scheme}")));
             a.close().await;
             b.close().await;
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+            return finish_probe(&url, steps, false, None);
         }
         Err(_) => {
-            steps.push(step("relay_handshake", false, started, "超时：中继没有完成握手（TLS 或中继协议）"));
+            steps.push(step("relay_handshake", false, started, format!("超时：中继没有完成握手（TLS 或中继协议） tls_ms=- upgrade_ms=- register_ms=- relay_scheme={scheme}")));
             a.close().await;
             b.close().await;
-            return EndpointProbe { ok: false, steps, rtt_ms: None };
+            return finish_probe(&url, steps, false, None);
         }
     }
     let started = Instant::now();
@@ -136,44 +236,93 @@ pub async fn probe_relay(url: &str, seeds: [[u8; 32]; 2], extra_roots: &[rustls_
     };
     let client = async {
         let addr = EndpointAddr::new(b.id()).with_relay_url(url.clone());
+        let connect_started = Instant::now();
         let conn = a.connect(addr, PROBE_ALPN).await.map_err(io_err)?;
+        let forward_connect_ms = connect_started.elapsed().as_millis() as u64;
         let (mut send, mut recv) = conn.open_bi().await.map_err(io_err)?;
         let ping = Instant::now();
         send.write_all(b"nexus-relay-prob").await.map_err(io_err)?;
         let mut buf = [0u8; 16];
         recv.read_exact(&mut buf).await.map_err(io_err)?;
         let rtt = ping.elapsed();
+        let path_rtt_ms = conn
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.stats().rtt.as_millis() as u64);
         conn.close(0u32.into(), b"done");
         if &buf != b"nexus-relay-prob" {
             return Err(io_err("回显内容不一致"));
         }
-        Ok(rtt)
+        Ok((rtt, path_rtt_ms, forward_connect_ms))
     };
     let forward = tokio::time::timeout(step_timeout, async {
         tokio::select! {
             r = client => r,
-            r = server => r.and(Err(io_err("对端提前结束"))),
+            r = server => match r {
+                Ok(()) => Err(io_err("对端提前结束")),
+                Err(e) => Err(e),
+            },
         }
     })
     .await;
-    let result = match forward {
-        Ok(Ok(rtt)) => {
+    match forward {
+        Ok(Ok((rtt, path_rtt_ms, forward_connect_ms))) => {
             let ms = rtt.as_millis().min(u32::MAX as u128) as u32;
-            steps.push(step("relay_forward", true, started, format!("端到端加密往返 {ms}ms")));
-            EndpointProbe { ok: true, steps, rtt_ms: Some(ms) }
+            let echo_ms = rtt.as_millis() as u64;
+            let path_text = path_rtt_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            let overhead_text = path_rtt_ms
+                .map(|p| echo_ms.saturating_sub(p).to_string())
+                .unwrap_or_else(|| "-".into());
+            steps.push(step(
+                "relay_forward",
+                true,
+                started,
+                format!(
+                    "端到端加密往返 {ms}ms forward_connect_ms={forward_connect_ms} path_rtt_ms={path_text} overhead_ms={overhead_text} relay_scheme={scheme}"
+                ),
+            ));
+            finish_probe(&url, steps, true, Some(ms))
         }
         Ok(Err(e)) => {
-            steps.push(step("relay_forward", false, started, format!("转发失败：{e}")));
-            EndpointProbe { ok: false, steps, rtt_ms: None }
+            steps.push(step("relay_forward", false, started, format!("转发失败：{e} forward_connect_ms=- path_rtt_ms=- overhead_ms=- relay_scheme={scheme}")));
+            finish_probe(&url, steps, false, None)
         }
         Err(_) => {
-            steps.push(step("relay_forward", false, started, "超时：中继没有转发数据（可能拒绝了未授权端点）"));
-            EndpointProbe { ok: false, steps, rtt_ms: None }
+            steps.push(step("relay_forward", false, started, format!("超时：中继没有转发数据（可能拒绝了未授权端点） forward_connect_ms=- path_rtt_ms=- overhead_ms=- relay_scheme={scheme}")));
+            finish_probe(&url, steps, false, None)
         }
-    };
-    a.close().await;
-    b.close().await;
-    result
+    }
+}
+
+fn fmt_dns_server(ip: Option<std::net::IpAddr>) -> String {
+    ip.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into())
+}
+
+fn finish_probe(url: &RelayUrl, steps: Vec<ProbeStep>, ok: bool, rtt_ms: Option<u32>) -> EndpointProbe {
+    let mut facts = serde_json::Map::new();
+    for s in &steps {
+        for token in s.detail.split_whitespace() {
+            if let Some((k, v)) = token.split_once('=') {
+                facts.entry(k.to_string()).or_insert_with(|| serde_json::json!(v));
+            }
+        }
+    }
+    let mut event = serde_json::json!({
+        "relay": url.to_string(),
+        "ok": ok,
+        "rtt_ms": rtt_ms,
+        "steps": steps.iter().map(|s| serde_json::json!({
+            "name": s.name, "ok": s.ok, "elapsed_ms": s.elapsed_ms, "detail": s.detail
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(obj) = event.as_object_mut() {
+        for (k, v) in facts {
+            obj.entry(k).or_insert(v);
+        }
+    }
+    nexus_fabric::diag::emit("relay.probe.breakdown", event);
+    EndpointProbe { ok, steps, rtt_ms }
 }
 
 /// 成员中继的准入名单（R129）：名册里的设备和管理设备临时准入的探测端点。
@@ -497,13 +646,37 @@ pub(crate) struct RelayHealth {
     pub(crate) events: Vec<nexus_fabric::FabricEvent>,
     /// 连着、但 `/ping` 连续失败的次数（网络黑洞：连接还在，什么也过不去）。
     pub(crate) ping_failures: HashMap<RelayUrl, u32>,
+    /// R288：因超出每端点 16 条上限而未连接的候选（含原因）。
+    pub(crate) over_limit: Vec<PoolCandidate>,
+    /// R288：已 pin 到 vendor 共享池、当前应保持连接的中继集合。
+    pub(crate) pool_pinned: Vec<RelayUrl>,
+    /// R291：已下发 vendor 的池 path 集合（configured 健康中继子集）；
+    /// 与 pool_pinned 分开记，任一变化都要重新下发。
+    pub(crate) pool_path_relays: Vec<RelayUrl>,
+    /// R288：当前登记在 Endpoint RelayMap 里的候选（隔离时移除、恢复时放回）。
+    pub(crate) inserted: Vec<RelayUrl>,
+    /// R289：成功 `/ping` 样本的 EWMA（毫秒）；仅成功样本更新。
+    pub(crate) ping_ewma_ms: HashMap<RelayUrl, f64>,
+    /// R289：最近一次探测时刻与结果（诊断展示）。
+    pub(crate) last_probe: HashMap<RelayUrl, Instant>,
+    pub(crate) last_probe_ok: HashMap<RelayUrl, bool>,
+    /// R289：已连接但探测失败（降级，不隔离）。
+    pub(crate) degraded: HashSet<RelayUrl>,
+    pub(crate) degraded_detail: HashMap<RelayUrl, String>,
+    /// R289：每条候选的下次探测时刻与正在探测标记（防重叠）。
+    pub(crate) next_probe: HashMap<RelayUrl, Instant>,
+    pub(crate) probing: HashSet<RelayUrl>,
+    /// R289：路径活动证据：疑似黑洞候选与最近一次选中路径 rx 增长。
+    pub(crate) blackhole_evidence: HashSet<RelayUrl>,
+    pub(crate) path_rx: HashMap<RelayUrl, (Instant, u64, u64)>,
+    pub(crate) last_activity: HashMap<RelayUrl, Instant>,
+    /// R289：恢复连续成功计数、最近成功时刻与恢复检查中标记。
+    pub(crate) recovery_successes: HashMap<RelayUrl, u32>,
+    pub(crate) last_recovery_success: HashMap<RelayUrl, Instant>,
+    pub(crate) recovery_inflight: HashSet<RelayUrl>,
 }
 
 impl RelayHealth {
-    pub(crate) fn is_quarantined(&self, url: &RelayUrl) -> bool {
-        self.quarantined.contains_key(url)
-    }
-
     pub(crate) fn is_configured(&self, url: &RelayUrl) -> bool {
         self.configured.iter().any(|(u, _)| u == url)
     }
@@ -524,23 +697,203 @@ impl RelayHealth {
     }
 }
 
-/// 中继持续失败多久后移出候选。
-const RELAY_FAIL_GRACE: Duration = Duration::from_millis(1500);
+/// R288：每端点同时保持的活跃中继连接上限。超过的候选不连接，但在诊断中列出。
+pub const RELAY_POOL_MAX_ACTIVE: usize = 16;
+/// R289：探测间隔下限、超时上下限与隔离/恢复迟滞参数。
+const RELAY_BACKOFF_MIN: Duration = Duration::from_secs(2);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
-/// home relay 的应用层健康检查间隔、超时和判定失败的连续次数。
-const RELAY_PING_EVERY: Duration = Duration::from_millis(1500);
-const RELAY_PING_TIMEOUT: Duration = Duration::from_millis(1500);
-const RELAY_PING_FAILURES: u32 = 2;
-/// connected 持续多久算稳定（R254）：稳定后清 failing 计时；未稳定就
-/// 反复断开重连（flap）时保留计时，断开后能及时隔离而不是永远豁免。
-const RELAY_CONNECTED_STABLE: Duration = Duration::from_secs(10);
-/// flap 累计窗口（R254）：两次不稳定断开相隔超过窗口不算 flap，
-/// 累计过期清掉，避免陈旧计数在数小时后误隔离。
-const RELAY_FLAP_WINDOW: Duration = Duration::from_secs(60);
+const RELAY_PING_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const RELAY_PING_FLOOR_DIRECT: Duration = Duration::from_secs(5);
+const RELAY_PING_CAP_DIRECT: Duration = Duration::from_secs(20);
+const RELAY_PING_FLOOR_PROXY: Duration = Duration::from_secs(15);
+const RELAY_PING_CAP_PROXY: Duration = Duration::from_secs(40);
+const RELAY_CONNECTED_STABLE: Duration = Duration::from_secs(30);
+const RELAY_FLAP_WINDOW: Duration = Duration::from_secs(120);
+const RELAY_FLAP_FAIL_MIN: Duration = Duration::from_secs(15);
+const RELAY_CONNECTION_FAIL_MIN: Duration = Duration::from_secs(15);
+const RELAY_BLACKHOLE_FAIL_MIN: Duration = Duration::from_secs(30);
+const RELAY_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+/// R292：已连接且有选中路径活动时跳过新建 `/ping` 的活动窗口。
+const RELAY_PATH_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
+/// R289：路径活动无增长多久算疑似黑洞（与 vendor PATH_IDLE_TIMEOUT 一致）。
+const RELAY_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 健康检查超时：经代理时 CONNECT+TLS 可能几秒，1.5 秒会把活中继误判死并隔离。
-fn ping_timeout(proxy: Option<&ProxyEndpoint>) -> Duration {
-    egress_proxy::probe_timeout(proxy, RELAY_PING_TIMEOUT)
+/// R288：一个候选中继在池选择阶段的状态（用于 relay ls / doctor 展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PoolCandidate {
+    pub url: RelayUrl,
+    pub priority: Option<u8>,
+    pub fixed: bool,
+    pub fallback: bool,
+    pub over_limit: bool,
+}
+
+/// R288：按确定性顺序在 16 条活跃上限内选取自有中继与公共后备。
+/// `config` 是签名连接配置下发的自有候选（按 `(priority, URL)` 排序且在本地候选之前），
+/// `local` 是启动参数/锚点候选（同排序在配置之后）；`fallback` 是公共后备候选。
+/// 公共后备占用的名额最多为 16，剩余名额给自有候选；超出的自有候选带原因列出。
+pub(crate) fn select_pool(
+    config: &[(RelayUrl, u8)],
+    local: &[(RelayUrl, u8)],
+    fallback: &[RelayUrl],
+) -> (Vec<(RelayUrl, u8)>, Vec<RelayUrl>, Vec<PoolCandidate>) {
+    let sort_list = |list: &[(RelayUrl, u8)]| {
+        let mut v: Vec<(RelayUrl, u8)> = list.to_vec();
+        v.sort_by(|(ua, pa), (ub, pb)| (*pa, ua.as_str()).cmp(&(*pb, ub.as_str())));
+        v
+    };
+    let mut own: Vec<(RelayUrl, u8)> = Vec::new();
+    let mut seen: HashSet<RelayUrl> = HashSet::new();
+    for (url, priority) in sort_list(config).into_iter().chain(sort_list(local)) {
+        if seen.insert(url.clone()) {
+            own.push((url, priority));
+        }
+    }
+    let mut fb: Vec<RelayUrl> = Vec::new();
+    for url in fallback {
+        if seen.insert(url.clone()) {
+            fb.push(url.clone());
+        }
+    }
+    let reserved = fb.len().min(RELAY_POOL_MAX_ACTIVE);
+    let own_limit = RELAY_POOL_MAX_ACTIVE.saturating_sub(reserved);
+    let active_own: Vec<(RelayUrl, u8)> = own.iter().take(own_limit).cloned().collect();
+    let active_fb: Vec<RelayUrl> = fb.iter().take(reserved).cloned().collect();
+    let mut over = Vec::new();
+    for (url, priority) in own.into_iter().skip(own_limit) {
+        over.push(PoolCandidate { url, priority: Some(priority), fixed: false, fallback: false, over_limit: true });
+    }
+    for url in fb.into_iter().skip(reserved) {
+        over.push(PoolCandidate { url, priority: None, fixed: false, fallback: true, over_limit: true });
+    }
+    (active_own, active_fb, over)
+}
+
+/// R289-A4：探测超时 = `clamp(4×EWMA, floor, cap)`；无样本用 floor。
+/// 直连 floor 5s / cap 20s；经代理 floor 15s / cap 40s。
+pub(crate) fn probe_timeout_for(ewma_ms: Option<f64>, proxied: bool) -> Duration {
+    let (floor, cap) = if proxied {
+        (RELAY_PING_FLOOR_PROXY, RELAY_PING_CAP_PROXY)
+    } else {
+        (RELAY_PING_FLOOR_DIRECT, RELAY_PING_CAP_DIRECT)
+    };
+    match ewma_ms.filter(|v| v.is_finite() && *v > 0.0) {
+        None => floor,
+        Some(ms) => {
+            let raw = Duration::from_secs_f64((ms * 4.0 / 1000.0).min(u32::MAX as f64));
+            raw.clamp(floor, cap)
+        }
+    }
+}
+
+/// R289：探测超时自适应 EWMA；成功样本才更新，失败不衰减样本。
+pub(crate) fn update_probe_ewma(previous: Option<f64>, sample_ms: f64) -> f64 {
+    match previous {
+        Some(prev) if prev.is_finite() && prev > 0.0 => 0.75 * prev + 0.25 * sample_ms.max(0.0),
+        _ => sample_ms.max(0.0),
+    }
+}
+
+/// 探测间隔：不短于 5s，且不短于该候选当前探测超时，避免长超时期间重叠。
+pub(crate) fn probe_interval(timeout: Duration) -> Duration {
+    timeout.max(RELAY_PING_MIN_INTERVAL)
+}
+
+/// R292：已连接且 30s 内有选中路径活动证据的候选跳过新建 TCP/TLS `/ping`。
+pub(crate) fn skip_probe_while_active(connected: bool, last_activity: Option<Instant>, now: Instant) -> bool {
+    connected
+        && last_activity
+            .is_some_and(|at| now.saturating_duration_since(at) <= RELAY_PATH_ACTIVE_WINDOW)
+}
+
+/// R289-A3：恢复连续成功迟滞与退避（纯函数，虚拟时间可测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryStep {
+    pub recovered: bool,
+    pub successes: u32,
+    pub backoff: Duration,
+    /// 下次恢复检查的延迟；`None` 表示已恢复，不再排队。
+    pub delay: Option<Duration>,
+}
+
+/// 一次恢复检查后的状态转移：
+/// - 成功 1 次只记录并安排 2s 后复查，不恢复；
+/// - 连续第 2 次成功且两次间隔 ≥2s 才恢复；
+/// - 任一失败清零连续计数并把退避翻倍（2s 起、封顶 30s）。
+pub(crate) fn recovery_step(
+    success: bool,
+    previous_successes: u32,
+    since_last_success: Option<Duration>,
+    backoff: Duration,
+) -> RecoveryStep {
+    let backoff = backoff.clamp(RELAY_BACKOFF_MIN, RELAY_BACKOFF_MAX);
+    if !success {
+        let next_backoff = (backoff * 2).min(RELAY_BACKOFF_MAX);
+        return RecoveryStep { recovered: false, successes: 0, backoff: next_backoff, delay: Some(next_backoff) };
+    }
+    if previous_successes == 0 {
+        return RecoveryStep {
+            recovered: false,
+            successes: 1,
+            backoff,
+            delay: Some(RELAY_RECOVERY_INTERVAL),
+        };
+    }
+    let elapsed = since_last_success.unwrap_or(Duration::ZERO);
+    if elapsed >= RELAY_RECOVERY_INTERVAL {
+        RecoveryStep { recovered: true, successes: previous_successes + 1, backoff, delay: None }
+    } else {
+        RecoveryStep {
+            recovered: false,
+            successes: previous_successes,
+            backoff,
+            delay: Some(RELAY_RECOVERY_INTERVAL - elapsed),
+        }
+    }
+}
+
+/// R289-A2：隔离门槛的纯逻辑输入。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IsolationInput<'a> {
+    pub connected: bool,
+    pub has_error: bool,
+    pub last_error: Option<&'a str>,
+    pub consecutive_failures: u32,
+    pub failing_for: Duration,
+    pub probe_timeout: Duration,
+    pub alternatives: usize,
+    pub blackhole: bool,
+    pub flap: bool,
+}
+
+/// R289：只有同时满足备选、连续失败次数与持续时间才隔离；
+/// 已连接且无连接级错误/黑洞证据时，探测失败永不单独隔离。
+pub(crate) fn isolation_reason(i: IsolationInput<'_>) -> Option<&'static str> {
+    if i.alternatives == 0 {
+        return None;
+    }
+    let connection_failed = !i.connected || i.has_error;
+    if connection_failed {
+        let need_for = RELAY_CONNECTION_FAIL_MIN.max(i.probe_timeout.saturating_mul(2));
+        if i.consecutive_failures >= 3 && i.failing_for >= need_for {
+            let dns = i
+                .last_error
+                .is_some_and(|e| e.contains("DNS") || e.contains("解析"));
+            return Some(if dns { "dns" } else { "connection" });
+        }
+        return None;
+    }
+    if i.blackhole {
+        let need_for = RELAY_BLACKHOLE_FAIL_MIN.max(i.probe_timeout.saturating_mul(3));
+        if i.consecutive_failures >= 5 && i.failing_for >= need_for {
+            return Some("blackhole");
+        }
+        return None;
+    }
+    if i.flap && i.failing_for >= RELAY_FLAP_FAIL_MIN {
+        return Some("flap");
+    }
+    None
 }
 
 fn health_event(kind: &'static str, url: &RelayUrl, result: &'static str, detail: Option<String>) -> nexus_fabric::FabricEvent {
@@ -548,15 +901,17 @@ fn health_event(kind: &'static str, url: &RelayUrl, result: &'static str, detail
     nexus_fabric::FabricEvent { kind, node: None, path: Some("relay"), candidate: Some(url.to_string()), result, detail }
 }
 
-async fn tcp_alive(url: &RelayUrl, proxy: Option<&ProxyEndpoint>) -> bool {
+async fn tcp_alive(url: &RelayUrl, proxy: Option<&ProxyEndpoint>, probe_timeout: Duration) -> bool {
     let Some((host, port)) = host_port(url) else { return false };
-    // 经代理时 CONNECT 本身就可能几秒（沙箱实测 6.41 秒），800ms 必然误判死。
-    let budget = egress_proxy::probe_timeout(proxy, Duration::from_millis(800));
+    // R289：直连预算 clamp(timeout/2, 2s, 5s)，经代理 floor 15s / cap 40s。
+    let budget = match proxy {
+        Some(_) => egress_proxy::probe_timeout(proxy, probe_timeout / 2).min(RELAY_PING_CAP_PROXY),
+        None => (probe_timeout / 2).clamp(Duration::from_secs(2), Duration::from_secs(5)),
+    };
     matches!(tokio::time::timeout(budget, egress_proxy::connect(proxy, &host, port)).await, Ok(Ok(_)))
 }
 
 /// 一次优先档选择的结果（R191）：(优先档中继, 当前档优先级, 自有候选及优先级与隔离状态, 公共后备及隔离状态)。
-/// 同一地址双来源时候选保留两条，靠 priority 区分（隔离按地址记，两条的 quarantined 相同）。
 type PreferredSelection = (Vec<RelayUrl>, Option<u8>, Vec<(RelayUrl, u8, bool)>, Vec<(RelayUrl, bool)>);
 
 /// 当前优先档的优先级数值（R191）：未被隔离的候选中最小的优先级；没有未隔离候选时为 `None`。
@@ -582,15 +937,7 @@ fn is_loopback_relay(url: &RelayUrl) -> bool {
     nexus_fabric::relay_url_is_loopback(url.as_str())
 }
 
-/// 优先作为 home 的中继（R182、R191、R269）：只取未被隔离候选中优先级数值最小的那一档，
-/// 按配置顺序去重；同档多个交给 vendor 在档内按测得的延迟选。最优档全部被隔离时
-/// 自动落到下一档；全部被隔离或没有候选时为空（回退到全部中继，含公共中继）。
-///
-/// R269：loopback 候选（localhost / 127.0.0.0/8 / ::1）不作为 R191 的普通档位参与延迟竞争——
-/// 只要存在未隔离的非 loopback 候选，就把 loopback 排除出优先集（即使它的优先级数值更小或同为 0）。
-/// 这样在 `--anchor-dev`（localhost，0 档）与 signal 等中继并存时，home 只在非 loopback 中选。
-/// 只有当没有可用非 loopback 候选（完全没有，或全部被隔离）时，loopback 才按最后手段保留可用；
-/// 它只对本机开发/测试有意义，外部设备无法经回环地址到达本机，`relay ls` / `doctor` 会明示。
+/// 优先作为 home 的中继（R182、R191、R269）...
 pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &HashMap<RelayUrl, (Instant, Duration)>) -> Vec<RelayUrl> {
     let Some(tier) = preferred_priority(configured, quarantined) else {
         return Vec::new();
@@ -609,152 +956,302 @@ pub(crate) fn preferred_relays(configured: &[(RelayUrl, u8)], quarantined: &Hash
     out
 }
 
-/// 使用自有中继的 R191 优先档（R269）；仅剩回环自有中继时仍保留回环自有档，
-/// 公共后备不抢自有候选——只有自有候选为空或全部被隔离（优先集为空）时，
-/// 才由 vendor R182「优先集合为空回退全集」语义让公共后备接管。
+/// 使用自有中继的 R191 优先档（R269）...
 fn preferred_home(
     configured: &[(RelayUrl, u8)], _fallback: &[RelayUrl], quarantined: &HashMap<RelayUrl, (Instant, Duration)>,
 ) -> (Vec<RelayUrl>, Option<u8>) {
     (preferred_relays(configured, quarantined), preferred_priority(configured, quarantined))
 }
 
-/// 是否把一条中继隔离（R254）：经出站代理时，已连接的 home relay
-/// 不因应用层 ping 单独失败被隔离。ping 每次新建 CONNECT+TLS，
-/// 代理慢时 ping 失败与已建立的中继连接是否在转发无关；拿它推翻
-/// connected 状态会亲手制造 home 横跳（htch-m33 孤岛形态）。
-/// 直连时 ping 失败仍是可信的黑洞信号（R127：TCP 不断、数据不通，
-/// 10 秒内故障切换），已连接也照常隔离。
-pub(crate) fn should_quarantine(connected: bool, proxied: bool, ping_dead: bool, has_error: bool, flap_dead: bool, failing_for: Duration, alternatives: usize) -> bool {
-    if connected && proxied {
-        return false;
-    }
-    if connected && !ping_dead {
-        return false;
-    }
-    (ping_dead || has_error || flap_dead) && failing_for >= RELAY_FAIL_GRACE && alternatives > 0
-}
-
-/// flap 累计是否仍在窗口内（R254）。
-fn flap_active(h: &RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) -> bool {
-    proxied && h.flap.get(url).is_some_and(|(since, _)| now.duration_since(*since) <= RELAY_FLAP_WINDOW)
-}
-
-/// 经代理 flap 判定：窗口内不稳定断开至少 2 次且距首次满 grace（R254）。
-/// 单次瞬时断开不算；重连后稳定满阈值会清掉累计（on_connected_tick）。
-fn flap_dead(h: &RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) -> bool {
-    flap_active(h, url, proxied, now)
-        && h.flap.get(url).is_some_and(|(since, count)| *count >= 2 && now.duration_since(*since) >= RELAY_FAIL_GRACE)
-}
-
-/// monitor 每 tick 见到未 connected 的 home 时更新累计（R254）：
-/// 若上一段 connected 未满稳定阈值就断开，记一次不稳定断开并保留
-/// failing 计时（Connecting 的 last_error 为空也不能清，见调用点）。
-/// status 消失（home 被主动降级/移出 home 集合）不是断开，不计 flap
-/// 并清累计，避免降级被误判成 flap 隔离。
-fn on_disconnected_tick(h: &mut RelayHealth, url: &RelayUrl, status_present: bool, proxied: bool, now: Instant) {
-    let connected_since = h.connected_since.remove(url);
-    if !status_present {
-        h.flap.remove(url);
-        h.failing_since.remove(url);
-        return;
-    }
-    let Some(since) = connected_since else { return };
-    // failing 计时只计断开后的时长：connected 期间不累计，否则单次
-    // 断开会凭 connected 前的旧计时绕过 grace 立即隔离。flap 时长
-    // 单独记在 flap 里（evaluate_relay 用 flap 首次时刻判定）。
-    h.failing_since.remove(url);
-    if proxied && now.duration_since(since) < RELAY_CONNECTED_STABLE {
-        // 窗口外的旧累计先过期，再从本次重新计。
-        if h.flap.get(url).is_some_and(|(first, _)| now.duration_since(*first) > RELAY_FLAP_WINDOW) {
-            h.flap.remove(url);
-        }
-        let entry = h.flap.entry(url.clone()).or_insert((now, 0));
-        entry.1 += 1;
-    }
-}
-
-/// 清掉已不在候选集里的中继的健康累计（R254）：候选被配置移除后
-/// connected/flap/failing/ping 残留会在它日后重新加入时误伤。
+/// 清掉已不在候选集里的中继的健康累计（R289）：候选被配置移除后
+/// connected/flap/failing/ping ewma 残留会在它日后重新加入时误伤。
 fn prune_health(h: &mut RelayHealth) {
     let candidates: HashSet<RelayUrl> = h.candidates().into_iter().collect();
     h.connected_since.retain(|u, _| candidates.contains(u));
     h.flap.retain(|u, _| candidates.contains(u));
     h.failing_since.retain(|u, _| candidates.contains(u));
     h.ping_failures.retain(|u, _| candidates.contains(u));
+    h.ping_ewma_ms.retain(|u, _| candidates.contains(u));
+    h.degraded.retain(|u| candidates.contains(u));
+    h.degraded_detail.retain(|u, _| candidates.contains(u));
+    h.next_probe.retain(|u, _| candidates.contains(u));
+    h.blackhole_evidence.retain(|u| candidates.contains(u));
+    h.path_rx.retain(|u, _| candidates.contains(u));
+    h.recovery_successes.retain(|u, _| candidates.contains(u));
+    h.last_recovery_success.retain(|u, _| candidates.contains(u));
+    h.probing.retain(|u| candidates.contains(u));
+    h.recovery_inflight.retain(|u| candidates.contains(u));
 }
 
-/// monitor 对一条候选的单 tick 隔离判定（R254，抽出以便测 tick 序列）：
-/// status 为 None 表示不在 home 集合（peer home/已降级），
-/// Some((connected, has_error)) 为 home 状态。返回 Some(原因) 表示隔离。
-fn evaluate_relay(h: &mut RelayHealth, url: &RelayUrl, status: Option<(bool, bool)>, proxied: bool, now: Instant, alternatives: usize) -> Option<&'static str> {
-    let (connected, has_error) = status.unwrap_or((false, false));
-    if connected {
-        if on_connected_tick(h, url, proxied, now) {
-            return None;
+/// R289：记录一次 `/ping` 探测结果并更新 EWMA、连续失败与下次探测时刻。
+/// 返回本次失败是否来自 DNS（用于诊断详情）。
+pub(crate) fn record_probe_result(
+    h: &mut RelayHealth,
+    url: &RelayUrl,
+    ok: bool,
+    sample_ms: Option<f64>,
+    now: Instant,
+    proxied: bool,
+) {
+    h.last_probe.insert(url.clone(), now);
+    h.last_probe_ok.insert(url.clone(), ok);
+    if ok {
+        if let Some(sample) = sample_ms {
+            let prev = h.ping_ewma_ms.get(url).copied();
+            h.ping_ewma_ms.insert(url.clone(), update_probe_ewma(prev, sample));
         }
+        h.ping_failures.remove(url);
+        h.failing_since.remove(url);
+        h.degraded.remove(url);
+        h.degraded_detail.remove(url);
     } else {
-        on_disconnected_tick(h, url, status.is_some(), proxied, now);
+        let n = h.ping_failures.entry(url.clone()).or_insert(0);
+        *n = n.saturating_add(1);
+        h.failing_since.entry(url.clone()).or_insert(now);
+        if h.connected_since.contains_key(url) {
+            h.degraded.insert(url.clone());
+            h.degraded_detail.insert(url.clone(), "探测失败但连接仍可用（已降级，等待复查）".into());
+        }
     }
-    let ping_dead = h.ping_failures.get(url).copied().unwrap_or(0) >= RELAY_PING_FAILURES;
-    let flap = flap_dead(h, url, proxied, now);
-    if !ping_dead && !flap && !has_error {
-        // R254：flap 窗口内不许 Connecting 态清 failing 计时，否则
-        // 连上→断开→重连的 established flap 永远不隔离；窗口过期则清。
-        if flap_active(h, url, proxied, now) {
-            // 保留计时
+    let timeout = probe_timeout_for(h.ping_ewma_ms.get(url).copied(), proxied);
+    h.next_probe.insert(url.clone(), now + probe_interval(timeout));
+}
+
+/// R289：状态 tick 更新稳定窗口、flap 累计与 failing 计时（直连/代理同规则）。
+pub(crate) fn on_status_tick(
+    h: &mut RelayHealth,
+    url: &RelayUrl,
+    status_present: bool,
+    connected: bool,
+    has_error: bool,
+    now: Instant,
+) {
+    if !status_present {
+        // 主动降级/配置移除不是断开：不计 flap，清累计。
+        h.connected_since.remove(url);
+        h.flap.remove(url);
+        h.failing_since.remove(url);
+        return;
+    }
+    if connected {
+        let since = *h.connected_since.entry(url.clone()).or_insert(now);
+        if now.duration_since(since) >= RELAY_CONNECTED_STABLE {
+            h.failing_since.remove(url);
+            h.flap.remove(url);
+        }
+        return;
+    }
+    // 未连接/连接错误：若上一段 connected 未满稳定窗口，累计一次不稳定断开。
+    if let Some(since) = h.connected_since.remove(url) {
+        if now.duration_since(since) < RELAY_CONNECTED_STABLE {
+            let entry = h.flap.entry(url.clone()).or_insert((now, 0));
+            if now.duration_since(entry.0) > RELAY_FLAP_WINDOW {
+                *entry = (now, 0);
+            }
+            entry.1 = entry.1.saturating_add(1);
         } else {
             h.flap.remove(url);
-            h.failing_since.remove(url);
         }
-        return None;
     }
-    let since = if ping_dead {
-        now - RELAY_FAIL_GRACE
-    } else if flap {
-        h.flap.get(url).map(|(first, _)| *first).unwrap_or(now)
-    } else {
-        *h.failing_since.entry(url.clone()).or_insert(now)
-    };
-    if should_quarantine(connected, proxied, ping_dead, has_error, flap, now.duration_since(since), alternatives) {
-        Some(if ping_dead { "ping" } else if flap { "flap" } else { "error" })
-    } else {
-        None
+    if has_error || h.ping_failures.get(url).copied().unwrap_or(0) > 0 {
+        h.failing_since.entry(url.clone()).or_insert(now);
     }
 }
 
-/// monitor 每 tick 见到 connected 的 home 时更新健康累计（R254）。
-/// 返回 true 表示本 tick 豁免隔离判定（经代理已连接）；直连返回 false，
-/// 走原判定（ping 黑洞信号照常隔离，R127）。
-/// 经代理时清 ping 累计（断开后旧计数不立刻触发隔离）；failing 计时
-/// 只在 connected 稳定满 RELAY_CONNECTED_STABLE 后才清——flap 时保留
-/// 计时使断开后及时隔离，长期稳定后清掉免得陈旧计时误伤瞬时断开。
-fn on_connected_tick(h: &mut RelayHealth, url: &RelayUrl, proxied: bool, now: Instant) -> bool {
-    let since = *h.connected_since.entry(url.clone()).or_insert(now);
-    if !proxied {
+/// R289：当前 flap 计数是否达到阈值（120s 窗口内 ≥3 次短断开且 failing ≥15s）。
+fn flap_dead(h: &RelayHealth, url: &RelayUrl, now: Instant) -> bool {
+    let Some((first, count)) = h.flap.get(url).copied() else { return false };
+    if now.duration_since(first) > RELAY_FLAP_WINDOW || count < 3 {
         return false;
     }
-    h.ping_failures.remove(url);
-    if now.duration_since(since) >= RELAY_CONNECTED_STABLE {
-        h.failing_since.remove(url);
-        h.flap.remove(url);
+    h.failing_since
+        .get(url)
+        .is_some_and(|since| now.duration_since(*since) >= RELAY_FLAP_FAIL_MIN)
+}
+
+/// R289：监控每 tick 对一条候选评估健康与隔离门槛；状态消失只清累计不隔离。
+pub(crate) fn evaluate_relay(
+    h: &mut RelayHealth,
+    url: &RelayUrl,
+    status: Option<(bool, Option<&str>)>,
+    proxied: bool,
+    now: Instant,
+    alternatives: usize,
+    blackhole: bool,
+) -> Option<&'static str> {
+    let (connected, has_error, last_error) = match status {
+        Some((connected, error)) => (connected, error.is_some(), error),
+        None => {
+            on_status_tick(h, url, false, false, false, now);
+            h.degraded.remove(url);
+            h.degraded_detail.remove(url);
+            return None;
+        }
+    };
+    on_status_tick(h, url, true, connected, has_error, now);
+    let failures = h.ping_failures.get(url).copied().unwrap_or(0);
+    if connected && !has_error {
+        let failing_for = h.failing_since.get(url).map(|s| now.duration_since(*s)).unwrap_or_default();
+        if failures > 0 {
+            h.degraded.insert(url.clone());
+            let detail = last_error
+                .map(|e| format!("探测失败但连接仍可用（已降级，等待复查）：{e}"))
+                .unwrap_or_else(|| "探测失败但连接仍可用（已降级，等待复查）".into());
+            h.degraded_detail.insert(url.clone(), detail);
+        } else if failing_for == Duration::ZERO {
+            h.degraded.remove(url);
+            h.degraded_detail.remove(url);
+        }
     }
-    true
+    let failing_for = h.failing_since.get(url).map(|s| now.duration_since(*s)).unwrap_or_default();
+    let timeout = probe_timeout_for(h.ping_ewma_ms.get(url).copied(), proxied);
+    isolation_reason(IsolationInput {
+        connected,
+        has_error,
+        last_error,
+        consecutive_failures: failures,
+        failing_for,
+        probe_timeout: timeout,
+        alternatives,
+        blackhole,
+        flap: flap_dead(h, url, now),
+    })
+}
+
+/// R289：隔离候选：清空连续计数并进入 2s 起退避，只记一条 `relay.candidate.unhealthy`。
+pub(crate) fn quarantine_candidate(
+    h: &mut RelayHealth,
+    url: &RelayUrl,
+    reason: &'static str,
+    err_text: Option<&str>,
+    now: Instant,
+) {
+    let detail = match reason {
+        "dns" => Some(err_text.map(str::to_string).unwrap_or_else(|| "DNS 解析失败".into())),
+        "connection" => Some(err_text.map(str::to_string).unwrap_or_else(|| "中继连接失败".into())),
+        "blackhole" => Some("中继连接仍在但探测连续失败且选中路径 5 秒内无接收数据（疑似黑洞）".to_string()),
+        "flap" => Some("中继反复短断开重连（flap）".to_string()),
+        _ => err_text.map(str::to_string),
+    };
+    h.ping_failures.remove(url);
+    h.failing_since.remove(url);
+    h.connected_since.remove(url);
+    h.flap.remove(url);
+    h.degraded.remove(url);
+    h.blackhole_evidence.remove(url);
+    h.path_rx.remove(url);
+    h.recovery_successes.remove(url);
+    h.last_recovery_success.remove(url);
+    h.inserted.retain(|u| u != url);
+    h.quarantined.insert(url.clone(), (now + RELAY_BACKOFF_MIN, RELAY_BACKOFF_MIN));
+    h.events.push(health_event("relay.candidate.unhealthy", url, "failed", detail));
+}
+
+/// R289：应用一次恢复检查结果；返回 `true` 表示连续两次成功（间隔 ≥2s）已恢复，
+/// 调用方应把候选放回 RelayMap。仅恢复迁移记一条 `relay.candidate.recovered`。
+pub(crate) fn apply_recovery_result(
+    h: &mut RelayHealth,
+    url: &RelayUrl,
+    alive: bool,
+    sample_ms: Option<f64>,
+    now: Instant,
+) -> bool {
+    let Some((_, backoff)) = h.quarantined.get(url).copied() else { return false };
+    let prev_successes = h.recovery_successes.get(url).copied().unwrap_or(0);
+    let since_last = h.last_recovery_success.get(url).map(|t| now.duration_since(*t));
+    let step = recovery_step(alive, prev_successes, since_last, backoff);
+    if alive {
+        if let Some(sample) = sample_ms {
+            let prev = h.ping_ewma_ms.get(url).copied();
+            h.ping_ewma_ms.insert(url.clone(), update_probe_ewma(prev, sample));
+        }
+        h.ping_failures.remove(url);
+        h.failing_since.remove(url);
+        h.degraded.remove(url);
+        h.degraded_detail.remove(url);
+    }
+    if step.recovered {
+        h.quarantined.remove(url);
+        h.recovery_successes.remove(url);
+        h.last_recovery_success.remove(url);
+        h.connected_since.remove(url);
+        h.flap.remove(url);
+        h.failing_since.remove(url);
+        h.ping_failures.remove(url);
+        h.blackhole_evidence.remove(url);
+        h.path_rx.remove(url);
+        h.degraded.remove(url);
+        h.degraded_detail.remove(url);
+        h.next_probe.remove(url);
+        if !h.inserted.contains(url) {
+            h.inserted.push(url.clone());
+        }
+        h.events.push(health_event("relay.candidate.recovered", url, "recovered", None));
+        true
+    } else {
+        if step.successes > 0 {
+            h.recovery_successes.insert(url.clone(), step.successes);
+            if prev_successes == 0 {
+                h.last_recovery_success.insert(url.clone(), now);
+            }
+        } else {
+            h.recovery_successes.insert(url.clone(), 0);
+            h.last_recovery_success.remove(url);
+        }
+        let delay = step.delay.unwrap_or(RELAY_RECOVERY_INTERVAL);
+        h.quarantined.insert(url.clone(), (now + delay, step.backoff));
+        false
+    }
 }
 
 /// 后台检查中继健康，直到端点关闭。
 pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>, proxy: Option<ProxyEndpoint>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
-    let mut ping_due = Instant::now();
+    let tls_config = ep.tls_config().clone();
     let mut applied_assist: Option<(Option<RelayUrl>, Option<RelayUrl>, Vec<RelayUrl>)> = None;
+    let mut applied_home_degraded: Option<Option<RelayUrl>> = None;
     // 任一变化都记 diag 说明选择理由（R191）。
     let mut applied_preferred: Option<PreferredSelection> = None;
+    type ProbeResult = (RelayUrl, bool, Option<f64>);
+    type ProbeFuture = futures_util::future::BoxFuture<'static, ProbeResult>;
+    let mut probes: FuturesUnordered<ProbeFuture> = FuturesUnordered::new();
+    let mut recoveries: FuturesUnordered<ProbeFuture> = FuturesUnordered::new();
     loop {
         tokio::select! {
             _ = ep.closed() => return,
+            Some((url, ok, sample)) = probes.next(), if !probes.is_empty() => {
+                let now = Instant::now();
+                let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+                h.probing.remove(&url);
+                record_probe_result(&mut h, &url, ok, sample, now, proxy.is_some());
+                continue;
+            }
+            Some((url, alive, sample)) = recoveries.next(), if !recoveries.is_empty() => {
+                let now = Instant::now();
+                let recovered = {
+                    let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+                    h.recovery_inflight.remove(&url);
+                    if h.is_candidate(&url) {
+                        apply_recovery_result(&mut h, &url, alive, sample, now)
+                    } else {
+                        h.quarantined.remove(&url);
+                        h.recovery_successes.remove(&url);
+                        h.last_recovery_success.remove(&url);
+                        false
+                    }
+                };
+                if recovered {
+                    let config = iroh::defaults::prod::default_relay_map()
+                        .get(&url)
+                        .map(|c| (*c).clone())
+                        .unwrap_or_else(|| iroh::RelayConfig::new(url.clone(), None));
+                    ep.insert_relay(url.clone(), Arc::new(config)).await;
+                }
+                continue;
+            }
             _ = tick.tick() => {}
         }
-        // R182、R191：网络自有的中继（启动参数、锚点、中继池）中，未被移出的最低优先级
-        // 数值档优先作为 home，同档按延迟选；公共中继只作后备。
+        // R182、R191/R288：自有中继的优选档位仅用于路径偏好，不再阻止非 home 中继保持连接。
         let (preferred, tier, candidates, fallback) = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
             let (preferred, tier) = preferred_home(&h.configured, &h.fallback, &h.quarantined);
@@ -765,7 +1262,7 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 h.fallback.iter().map(|u| (u.clone(), h.quarantined.contains_key(u))).collect(),
             )
         };
-        let selection = (preferred, tier, candidates, fallback);
+        let selection = (preferred.clone(), tier, candidates, fallback);
         if applied_preferred.as_ref() != Some(&selection) {
             let (preferred, tier, candidates, fallback) = &selection;
             let only_loopback = !preferred.is_empty() && preferred.iter().all(is_loopback_relay);
@@ -784,9 +1281,9 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 }
             } else {
                 match tier {
-                    Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选 home"),
-                    None if candidates.is_empty() => "没有配置自有中继候选，照原样在全部中继里选 home".to_string(),
-                    None => "自有中继候选全部被隔离，回退到全部中继（含公共中继）选 home".to_string(),
+                    Some(tier) => format!("未被隔离的候选中最低优先级档 {tier}，同档按测得延迟选首选"),
+                    None if candidates.is_empty() => "没有配置自有中继候选，在公共后备中选择首选".to_string(),
+                    None => "自有中继候选全部被隔离，回退到公共后备中选择首选".to_string(),
                 }
             };
             nexus_fabric::diag::emit(
@@ -802,15 +1299,89 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
             if applied_preferred.as_ref().map(|(relays, _, _, _)| relays) != Some(preferred) {
                 iroh::nexus_set_preferred_relays(preferred.clone());
             }
-            applied_preferred = Some(selection);
+            applied_preferred = Some((preferred.clone(), *tier, selection.2.clone(), selection.3.clone()));
         }
-        let statuses = ep.home_relay_status().get();
-        // Home is where peers are told to find us, not necessarily where a
-        // live connection sends. Track the actual selected relay on each active
-        // connection, even if we never observed it as our own home.
-        let mut monitored: HashSet<RelayUrl> = statuses.iter().map(|s| s.url().clone()).collect();
+        // R288：所有池内候选（含公共后备）保持已连接，状态来自共享池 watcher。
+        let home_statuses = ep.home_relay_status().get();
+        let mut statuses = ep.nexus_relay_pool_status().get();
+        for s in &home_statuses {
+            if !statuses.iter().any(|x| x.url() == s.url()) {
+                statuses.push(s.clone());
+            }
+        }
+        // R289/R127：内部首选中继连接仍在但应用层探测持续失败（降级）时，不隔离也不拆路径，
+        // 只让 vendor 内部首选标记切到另一个已连接池内中继（用户面不再暴露 home 概念）。
+        let degraded_home: Option<RelayUrl> = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            home_statuses
+                .iter()
+                .find(|s| h.degraded.contains(s.url()))
+                .map(|s| s.url().clone())
+        };
+        if applied_home_degraded.as_ref() != Some(&degraded_home) {
+            ep.nexus_set_home_degraded(degraded_home.clone());
+            applied_home_degraded = Some(degraded_home);
+        }
+        let desired_pin: Vec<RelayUrl> = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for u in h
+                .configured
+                .iter()
+                .map(|(u, _)| u)
+                .chain(h.fallback.iter())
+                .filter(|u| !h.quarantined.contains_key(*u))
+            {
+                if !out.contains(u) {
+                    out.push(u.clone());
+                }
+            }
+            out
+        };
+        // R291：池 path 只开 configured 健康中继；公共后备只 pin 保持
+        // 连接，隔离/移除的 configured 中继离开 path 集合后 vendor
+        // 关闭其已开 path，把配额还给直连/custom。
+        let desired_path: Vec<RelayUrl> = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (u, _) in h.configured.iter() {
+                if !h.quarantined.contains_key(u) && !out.contains(u) {
+                    out.push(u.clone());
+                }
+            }
+            out
+        };
+        let pin_changed = {
+            let h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.pool_pinned != desired_pin || h.pool_path_relays != desired_path
+        };
+        if pin_changed {
+            ep.nexus_set_pool_relays(desired_pin.clone(), desired_path.clone()).await;
+            let own: Vec<RelayUrl> = {
+                let h = health.lock().unwrap_or_else(|e| e.into_inner());
+                h.configured
+                    .iter()
+                    .map(|(u, _)| u.clone())
+                    .filter(|u| !h.quarantined.contains_key(u))
+                    .collect()
+            };
+            ep.nexus_set_own_relays(own);
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            h.pool_pinned = desired_pin.clone();
+            h.pool_path_relays = desired_path.clone();
+        }
+        let now = Instant::now();
+        // 连接路径活动证据：选中中继路径 rx_bytes 5s 无增长 → 疑似黑洞（只在连接仍 connected 时作为隔离门槛）。
+        let mut monitored: HashSet<RelayUrl> = desired_pin.iter().cloned().collect();
+        for s in &statuses {
+            if health.lock().unwrap_or_else(|e| e.into_inner()).is_candidate(s.url()) {
+                monitored.insert(s.url().clone());
+            }
+        }
         {
             let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut selected_now: HashSet<RelayUrl> = HashSet::new();
+            let mut rx_seen: Vec<(RelayUrl, u64, u64)> = Vec::new();
             h.connections.retain(|_, weak| {
                 let Some(conn) = weak.upgrade() else { return false };
                 if conn.close_reason().is_some() {
@@ -818,99 +1389,177 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
                 }
                 for path in conn.paths().iter().filter(|p| p.is_selected()) {
                     if let iroh::TransportAddr::Relay(url) = path.remote_addr() {
-                        monitored.insert(url.clone());
+                        selected_now.insert(url.clone());
+                        let stats = path.stats();
+                        rx_seen.push((url.clone(), stats.udp_rx.bytes, stats.udp_tx.bytes));
                     }
                 }
                 true
             });
+            for (url, rx, tx) in rx_seen {
+                match h.path_rx.get(&url).copied() {
+                    Some((_at, prev_rx, _prev_tx)) if rx > prev_rx => {
+                        h.path_rx.insert(url.clone(), (now, rx, tx));
+                        h.last_activity.insert(url.clone(), now);
+                        h.blackhole_evidence.remove(&url);
+                    }
+                    Some((at, prev_rx, _prev_tx)) if tx > 0 => {
+                        // 有发送但 5s 无接收增长：路径疑似黑洞（空闲连接不误判）。
+                        let (base_at, base_rx) = (at, prev_rx);
+                        if now.duration_since(base_at) >= RELAY_PATH_IDLE_TIMEOUT {
+                            h.blackhole_evidence.insert(url.clone());
+                        }
+                        h.path_rx.insert(url.clone(), (base_at, base_rx, tx));
+                    }
+                    Some((at, prev_rx, _)) if !h.blackhole_evidence.contains(&url) => {
+                        // 没有新流量：重置活动基线，不把空闲误当黑洞。
+                        h.path_rx.insert(url.clone(), (now, prev_rx, tx));
+                        let _ = at;
+                    }
+                    Some(_) => {}
+                    None => {
+                        h.path_rx.insert(url.clone(), (now, rx, tx));
+                        h.last_activity.insert(url.clone(), now);
+                        h.blackhole_evidence.remove(&url);
+                    }
+                }
+            }
+            let stale: Vec<RelayUrl> = h.path_rx.keys().filter(|u| !selected_now.contains(*u)).cloned().collect();
+            for url in stale {
+                // 保留疑似黑洞标签直到该中继恢复/被隔离清除，避免切走后因陈旧低 RTT 又切回黑洞路径。
+                h.path_rx.remove(&url);
+            }
             monitored.retain(|url| h.is_candidate(url) && !h.quarantined.contains_key(url));
             prune_health(&mut h);
         }
-        if let Some((Some(pinned), Some(_), _)) = applied_assist.as_ref() {
-            monitored.insert(pinned.clone());
-        }
-        if ping_due.elapsed() >= ping_timeout(proxy.as_ref()).max(RELAY_PING_EVERY) {
-            ping_due = Instant::now();
-            let tls = ep.tls_config();
-            // R254：经代理已连接的 home 不 ping——结果会被豁免逻辑丢弃，
-            // 还白白阻塞 monitor 一个探针预算（经代理最长 15 秒）。
-            let results = futures_util::future::join_all(monitored.iter().filter(|url|
-                !statuses.iter().any(|s| s.url() == *url && (!s.is_connected() || proxy.is_some()))
-            ).map(|url| {
-                let proxy = proxy.clone();
-                async move {
-                    (url, crate::discovery::relay_ping(url.as_str(), tls, ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok())
-                }
-            })).await;
-            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
-            for (url, ok) in results {
-                if ok {
-                    h.ping_failures.remove(url);
-                } else {
-                    *h.ping_failures.entry(url.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-        let now = Instant::now();
+        // R289：隔离判定。
         let mut to_remove = Vec::new();
         {
             let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
-            for url in monitored {
-                if h.quarantined.contains_key(&url) {
+            for url in monitored.iter() {
+                if h.quarantined.contains_key(url) {
                     continue;
                 }
-                let status = statuses.iter().find(|s| s.url() == &url);
-                let alternatives = h.candidates().iter().filter(|u| **u != url && !h.quarantined.contains_key(*u)).count();
+                let status = statuses.iter().find(|s| s.url() == url);
+                let err_text = status.and_then(|s| s.last_error()).map(|e| format!("{e:#}"));
+                let status_tuple = status.map(|s| (s.is_connected(), err_text.as_deref()));
+                let alternatives = h
+                    .candidates()
+                    .iter()
+                    .filter(|u| *u != url && !h.quarantined.contains_key(*u))
+                    .count();
+                let blackhole = h.blackhole_evidence.contains(url);
                 let verdict = evaluate_relay(
                     &mut h,
-                    &url,
-                    status.map(|s| (s.is_connected(), s.last_error().is_some())),
+                    url,
+                    status_tuple,
                     proxy.is_some(),
                     now,
                     alternatives,
+                    blackhole,
                 );
                 if let Some(reason) = verdict {
-                    if !h.is_candidate(&url) {
+                    if !h.is_candidate(url) {
                         continue;
                     }
-                    let detail = match reason {
-                        "ping" => Some("中继应用层探测连续失败（可能是网络黑洞）".to_string()),
-                        "flap" => Some("home relay 反复断开重连（flap）".to_string()),
-                        _ => status.and_then(|s| s.last_error()).map(|e| format!("{e:#}")),
-                    };
-                    h.failing_since.remove(&url);
-                    h.ping_failures.remove(&url);
-                    h.connected_since.remove(&url);
-                    h.flap.remove(&url);
-                    h.quarantined.insert(url.clone(), (now + Duration::from_secs(1), Duration::from_secs(1)));
-                    h.events.push(health_event("relay.candidate.unhealthy", &url, "failed", detail));
-                    to_remove.push(url);
+                    quarantine_candidate(&mut h, url, reason, err_text.as_deref(), now);
+                    to_remove.push(url.clone());
                 }
             }
         }
         for url in to_remove {
             ep.remove_relay(&url).await;
         }
+        // 计划下一轮 `/ping`（每条候选独立超时、同轮不重叠、间隔 ≥ max(5s, timeout)）。
+        let proxied = proxy.is_some();
+        let mut to_probe: Vec<(RelayUrl, Duration)> = Vec::new();
+        {
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let active: Vec<RelayUrl> = desired_pin.to_vec();
+            for url in active {
+                if h.quarantined.contains_key(&url) || h.probing.contains(&url) {
+                    continue;
+                }
+                let timeout = probe_timeout_for(h.ping_ewma_ms.get(&url).copied(), proxied);
+                let connected = statuses
+                    .iter()
+                    .find(|s| s.url() == &url)
+                    .is_some_and(|s| s.is_connected());
+                if skip_probe_while_active(connected, h.last_activity.get(&url).copied(), now) {
+                    let next = h.next_probe.entry(url.clone()).or_insert(now + probe_interval(timeout));
+                    if *next <= now {
+                        *next = now + probe_interval(timeout);
+                    }
+                    continue;
+                }
+                let due = h.next_probe.get(&url).is_none_or(|t| *t <= now);
+                if due {
+                    h.probing.insert(url.clone());
+                    to_probe.push((url, timeout));
+                }
+            }
+        }
+        for (url, timeout) in to_probe {
+            let proxy = proxy.clone();
+            let tls = tls_config.clone();
+            probes.push(Box::pin(async move {
+                let started = Instant::now();
+                let ok = crate::discovery::relay_ping(url.as_str(), &tls, timeout, proxy.as_ref()).await.is_ok();
+                let sample = ok.then(|| started.elapsed().as_secs_f64() * 1000.0);
+                (url, ok, sample)
+            }));
+        }
+        // 恢复检查：到期且不在进行中的隔离候选异步探测（TCP + /ping），连续两次成功才恢复。
+        let mut due_recovery: Vec<(RelayUrl, Duration)> = Vec::new();
+        {
+            let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let due: Vec<RelayUrl> = h
+                .quarantined
+                .iter()
+                .filter(|(u, (next, _))| *next <= now && !h.recovery_inflight.contains(*u))
+                .map(|(u, _)| u.clone())
+                .collect();
+            for url in due {
+                h.recovery_inflight.insert(url.clone());
+                let timeout = probe_timeout_for(h.ping_ewma_ms.get(&url).copied(), proxied);
+                due_recovery.push((url, timeout));
+            }
+        }
+        for (url, timeout) in due_recovery {
+            let proxy = proxy.clone();
+            let tls = tls_config.clone();
+            recoveries.push(Box::pin(async move {
+                let alive_tcp = tcp_alive(&url, proxy.as_ref(), timeout).await;
+                let started = Instant::now();
+                let ping_ok = alive_tcp
+                    && crate::discovery::relay_ping(url.as_str(), &tls, timeout, proxy.as_ref()).await.is_ok();
+                let sample = ping_ok.then(|| started.elapsed().as_secs_f64() * 1000.0);
+                (url, alive_tcp && ping_ok, sample)
+            }));
+        }
+        // 故障切换辅助：failed 列出全部隔离中继 + 路径层已失败的中继（连接级错误或
+        // 选中路径疑似黑洞），无需等隔离门槛完成即可让其它已连接池内中继承载路径（R288/R289）。
         let assist = {
             let h = health.lock().unwrap_or_else(|e| e.into_inner());
-            let mut failed: Vec<_> = h.quarantined.keys().cloned().collect();
+            let mut failed: HashSet<RelayUrl> = h.quarantined.keys().cloned().collect();
+            failed.extend(h.blackhole_evidence.iter().cloned());
+            for s in &statuses {
+                if h.is_candidate(s.url()) && !s.is_connected() && s.last_error().is_some() {
+                    failed.insert(s.url().clone());
+                }
+            }
+            let mut failed: Vec<_> = failed.into_iter().collect();
             failed.sort();
-            // configured 已按优先档顺序排列（启动参数/锚点在前、池内按优先级），
-            // 第一个符合条件的即当前最优先的可用候选（R191）。
             let standby = if !failed.is_empty() {
-                // Both endpoints know the pool; after a failure probe the first
-                // allowed alternate on the same QUIC connection.
-                h.candidates().iter().find(|u| !h.quarantined.contains_key(*u)).cloned()
+                h.candidates().iter().find(|u| !failed.contains(*u)).cloned()
             } else if h.hot_standby {
-                h.candidates().iter().find(|u| !statuses.iter().any(|s| s.url() == *u)).cloned()
+                h.candidates().iter().find(|u| !home_statuses.iter().any(|s| s.url() == *u)).cloned()
             } else {
                 None
             };
-            // The already-registered home may be an alternate for a specific
-            // established connection: it need not match that connection's
-            // incumbent. Probe it in addition to the pinned alternate.
             let hot_home = if h.hot_standby && failed.is_empty() && h.candidates().len() > 1 {
-                statuses.iter().find(|s| s.is_connected() && h.is_candidate(s.url())).map(|s| s.url().clone())
+                home_statuses.iter().find(|s| s.is_connected() && h.is_candidate(s.url())).map(|s| s.url().clone())
             } else {
                 None
             };
@@ -919,45 +1568,6 @@ pub(crate) async fn monitor_relays(ep: Endpoint, health: Arc<Mutex<RelayHealth>>
         if applied_assist.as_ref() != Some(&assist) {
             ep.nexus_relay_continuity(assist.0.clone(), assist.1.clone(), assist.2.clone()).await;
             applied_assist = Some(assist);
-        }
-        let due: Vec<RelayUrl> = {
-            let h = health.lock().unwrap_or_else(|e| e.into_inner());
-            h.quarantined.iter().filter(|(_, (next, _))| *next <= now).map(|(u, _)| u.clone()).collect()
-        };
-        // 恢复探测并行跑：经代理每条最长两个预算周期，串行会把 monitor
-        // 循环拖住一分钟量级，期间优先档选择与隔离判定都不更新。
-        let recovery = futures_util::future::join_all(due.into_iter().map(|url| {
-            let proxy = proxy.clone();
-            let tls = ep.tls_config();
-            async move {
-                let alive = tcp_alive(&url, proxy.as_ref()).await && crate::discovery::relay_ping(url.as_str(), tls, ping_timeout(proxy.as_ref()), proxy.as_ref()).await.is_ok();
-                (url, alive)
-            }
-        }))
-        .await;
-        for (url, alive) in recovery {
-            let still_configured = {
-                let mut h = health.lock().unwrap_or_else(|e| e.into_inner());
-                let configured = h.is_candidate(&url);
-                if alive || !configured {
-                    h.quarantined.remove(&url);
-                    if configured {
-                        h.events.push(health_event("relay.candidate.recovered", &url, "recovered", None));
-                    }
-                } else if let Some((next, backoff)) = h.quarantined.get_mut(&url) {
-                    *backoff = (*backoff * 2).min(RELAY_BACKOFF_MAX);
-                    *next = Instant::now() + *backoff;
-                }
-                configured
-            };
-            if alive && still_configured {
-                // 公共后备恢复时放回它原有的配置（含 QUIC 探测），不要降级成无探测配置。
-                let config = iroh::defaults::prod::default_relay_map()
-                    .get(&url)
-                    .map(|c| (*c).clone())
-                    .unwrap_or_else(|| iroh::RelayConfig::new(url.clone(), None));
-                ep.insert_relay(url.clone(), Arc::new(config)).await;
-            }
         }
     }
 }
@@ -982,141 +1592,222 @@ mod preferred_tests {
         assert!(preferred_relays(&[], &HashMap::new()).is_empty(), "no own relays: unchanged behaviour");
     }
 
-    // covers: R254
+    // covers: R289 F289-1
     #[test]
-    fn connected_home_is_never_quarantined_by_ping_alone() {
-        let grace = RELAY_FAIL_GRACE;
-        // 经代理已连接：ping 连续失败、甚至同时有历史错误，都不隔离
-        // （ping 新建 CONNECT 失败与已建立连接是否转发无关）。
-        assert!(!should_quarantine(true, true, true, false, false, grace * 10, 2));
-        assert!(!should_quarantine(true, true, true, true, false, grace * 10, 2));
-        assert!(!should_quarantine(true, true, false, true, false, grace * 10, 2));
-        // 直连已连接 + ping 判定死亡 = 黑洞信号，照常隔离（R127）。
-        assert!(should_quarantine(true, false, true, false, false, grace, 1));
-        // 直连已连接但 ping 没死：历史错误不隔离。
-        assert!(!should_quarantine(true, false, false, true, false, grace * 10, 2));
-        // 未连接：ping 判定死亡或连接报错，满 grace 且有备选才隔离。
-        assert!(should_quarantine(false, true, true, false, false, grace, 1));
-        assert!(should_quarantine(false, false, false, true, false, grace, 1));
-        // 未满 grace、无备选、或无失败信号：不隔离。
-        assert!(!should_quarantine(false, false, true, false, false, grace / 2, 1));
-        assert!(!should_quarantine(false, false, true, false, false, grace, 0));
-        assert!(!should_quarantine(false, false, false, false, false, grace * 10, 2));
+    fn probe_timeout_scales_with_ewma_and_bounds() {
+        assert_eq!(probe_timeout_for(None, false), Duration::from_secs(5));
+        assert_eq!(probe_timeout_for(Some(100.0), false), Duration::from_secs(5));
+        assert_eq!(probe_timeout_for(Some(1000.0), false), Duration::from_secs(5));
+        assert_eq!(probe_timeout_for(Some(2000.0), false), Duration::from_secs(8));
+        assert_eq!(probe_timeout_for(Some(5000.0), false), Duration::from_secs(20));
+        assert_eq!(probe_timeout_for(Some(9000.0), false), Duration::from_secs(20));
+        assert_eq!(probe_timeout_for(None, true), Duration::from_secs(15));
+        assert_eq!(probe_timeout_for(Some(1000.0), true), Duration::from_secs(15));
+        assert_eq!(probe_timeout_for(Some(6400.0), true), Duration::from_secs_f64(25.6));
+        assert_eq!(probe_timeout_for(Some(20000.0), true), Duration::from_secs(40));
+        assert_eq!(update_probe_ewma(None, 100.0), 100.0);
+        assert_eq!(update_probe_ewma(Some(100.0), 300.0), 150.0);
+        assert_eq!(probe_interval(Duration::from_secs(2)), Duration::from_secs(5));
+        assert_eq!(probe_interval(Duration::from_secs(8)), Duration::from_secs(8));
     }
 
-    // covers: R254
+    // covers: R289 F289-2, R254
     #[test]
-    fn connected_tick_clears_ping_and_stale_failing_only_when_stable() {
-        let url: RelayUrl = "https://signal.example".parse().unwrap();
-        let t0 = Instant::now();
-        let mut h = RelayHealth::default();
-        h.ping_failures.insert(url.clone(), 5);
-        h.failing_since.insert(url.clone(), t0 - Duration::from_secs(60));
-        // 经代理刚连上：豁免、清 ping 累计，但 failing 计时保留（flap 防护）。
-        assert!(on_connected_tick(&mut h, &url, true, t0));
-        assert!(!h.ping_failures.contains_key(&url));
-        assert!(h.failing_since.contains_key(&url), "flap window keeps failing timer");
-        // 稳定未满阈值：仍保留。
-        assert!(on_connected_tick(&mut h, &url, true, t0 + RELAY_CONNECTED_STABLE - Duration::from_millis(1)));
-        assert!(h.failing_since.contains_key(&url));
-        // 稳定满阈值：清陈旧 failing 计时，瞬时断开不立刻隔离。
-        assert!(on_connected_tick(&mut h, &url, true, t0 + RELAY_CONNECTED_STABLE));
-        assert!(!h.failing_since.contains_key(&url), "stable connection clears stale failing timer");
-        // 直连不豁免（R127 黑洞判定照常走），也不清 ping 累计。
-        let mut h2 = RelayHealth::default();
-        h2.ping_failures.insert(url.clone(), 2);
-        assert!(!on_connected_tick(&mut h2, &url, false, t0));
-        assert_eq!(h2.ping_failures.get(&url), Some(&2));
+    fn connected_ping_failures_never_isolate_and_isolation_boundaries() {
+        for proxied in [false, true] {
+            let url: RelayUrl = "https://relay-a.example".parse().unwrap();
+            let mut h = RelayHealth::default();
+            let t0 = Instant::now();
+            assert_eq!(evaluate_relay(&mut h, &url, Some((true, None)), proxied, t0, 2, false), None);
+            for i in 0..5u64 {
+                let now = t0 + Duration::from_secs(1 + i * 5);
+                record_probe_result(&mut h, &url, false, None, now, proxied);
+                assert_eq!(
+                    evaluate_relay(&mut h, &url, Some((true, None)), proxied, now, 2, false),
+                    None,
+                    "已连接探测失败不得隔离（proxied={proxied}）"
+                );
+            }
+            assert!(h.quarantined.is_empty());
+            assert!(h.degraded.contains(&url), "只进入降级");
+            assert!(h.events.is_empty(), "降级不产生 unhealthy 事件");
+        }
+        let timeout = Duration::from_secs(5);
+        let input = |connected, has_error, last_error, failures, failing_for, alternatives, blackhole, flap| IsolationInput {
+            connected,
+            has_error,
+            last_error,
+            consecutive_failures: failures,
+            failing_for,
+            probe_timeout: timeout,
+            alternatives,
+            blackhole,
+            flap,
+        };
+        // 连接级失败：2 次或持续时间不足不隔离；第 3 次且满 max(15s,2×timeout) 才隔离。
+        assert_eq!(isolation_reason(input(false, true, Some("连接失败"), 2, Duration::from_secs(60), 1, false, false)), None);
+        assert_eq!(isolation_reason(input(false, true, Some("连接失败"), 3, Duration::from_secs(9), 1, false, false)), None);
+        assert_eq!(
+            isolation_reason(input(false, true, Some("连接失败"), 3, Duration::from_secs(15), 1, false, false)),
+            Some("connection")
+        );
+        assert_eq!(
+            isolation_reason(input(false, true, Some("DNS 解析超时"), 3, Duration::from_secs(15), 1, false, false)),
+            Some("dns")
+        );
+        // 无备选时永不隔离。
+        assert_eq!(isolation_reason(input(false, true, Some("连接失败"), 60, Duration::from_secs(600), 0, false, false)), None);
+        // 已连接黑洞：4 次或 <30s 不隔离；5 次且 ≥max(30s,3×timeout) 才隔离。
+        assert_eq!(isolation_reason(input(true, false, None, 4, Duration::from_secs(60), 1, true, false)), None);
+        assert_eq!(isolation_reason(input(true, false, None, 5, Duration::from_secs(29), 1, true, false)), None);
+        assert_eq!(
+            isolation_reason(input(true, false, None, 5, Duration::from_secs(30), 1, true, false)),
+            Some("blackhole")
+        );
+        assert_eq!(isolation_reason(input(true, false, None, 100, Duration::from_secs(600), 1, false, false)), None);
+        // flap 需窗口内 3 次短断开且 failing ≥15s。
+        assert_eq!(isolation_reason(input(true, false, None, 0, Duration::from_secs(14), 1, false, true)), None);
+        assert_eq!(
+            isolation_reason(input(true, false, None, 0, Duration::from_secs(15), 1, false, true)),
+            Some("flap")
+        );
     }
 
-    // covers: R254
+    // covers: R289 F289-3
     #[test]
-    fn established_flap_eventually_quarantines_when_proxied() {
-        let url: RelayUrl = "https://signal.example".parse().unwrap();
-        let t0 = Instant::now();
+    fn recovery_requires_two_successes_and_doubles_backoff() {
+        let min = Duration::from_secs(2);
+        let mut backoff = min;
+        for expected in [4u64, 8, 16, 30, 30] {
+            let step = recovery_step(false, 0, None, backoff);
+            backoff = step.backoff;
+            assert!(!step.recovered);
+            assert_eq!(step.successes, 0);
+            assert_eq!(backoff, Duration::from_secs(expected));
+            assert_eq!(step.delay, Some(backoff));
+        }
+        let first = recovery_step(true, 0, None, min);
+        assert!(!first.recovered, "单次成功不得恢复");
+        assert_eq!(first.successes, 1);
+        assert_eq!(first.delay, Some(Duration::from_secs(2)));
+        let early = recovery_step(true, 1, Some(Duration::from_millis(500)), min);
+        assert!(!early.recovered);
+        assert_eq!(early.successes, 1);
+        assert_eq!(early.delay, Some(Duration::from_millis(1500)));
+        let ok = recovery_step(true, 1, Some(Duration::from_secs(2)), min);
+        assert!(ok.recovered);
+
+        // 事件：只记一次 recovered；单次成功不产生事件。
+        let url: RelayUrl = "https://relay-a.example".parse().unwrap();
         let mut h = RelayHealth::default();
-        // 第一段 connected 1 秒就断：记 1 次不稳定断开，还不隔离。
-        assert!(on_connected_tick(&mut h, &url, true, t0));
-        on_disconnected_tick(&mut h, &url, true, true, t0 + Duration::from_secs(1));
-        assert!(!flap_dead(&h, &url, true, t0 + Duration::from_secs(3)));
-        assert!(h.flap.contains_key(&url), "flap timer kept across connecting");
-        // 重连 1 秒又断：2 次不稳定断开，距首次满 grace 后判定 flap 死亡。
-        assert!(on_connected_tick(&mut h, &url, true, t0 + Duration::from_secs(2)));
-        on_disconnected_tick(&mut h, &url, true, true, t0 + Duration::from_secs(3));
-        assert!(flap_dead(&h, &url, true, t0 + Duration::from_secs(3)));
-        assert!(should_quarantine(false, true, false, false, true, RELAY_FAIL_GRACE, 1));
-        // 直连不走 flap 判定（ping 黑洞信号覆盖）。
-        assert!(!flap_dead(&h, &url, false, t0 + Duration::from_secs(3)));
-        // 重连并稳定满阈值：flap 累计与 failing 计时全清。
-        assert!(on_connected_tick(&mut h, &url, true, t0 + Duration::from_secs(4)));
-        assert!(on_connected_tick(&mut h, &url, true, t0 + Duration::from_secs(4) + RELAY_CONNECTED_STABLE));
-        assert!(!h.flap.contains_key(&url));
-        assert!(!h.failing_since.contains_key(&url));
-        // 稳定连接后断开不记 flap。
-        on_disconnected_tick(&mut h, &url, true, true, t0 + Duration::from_secs(20));
-        assert!(!h.flap.contains_key(&url));
+        let now = Instant::now();
+        h.inserted.push(url.clone());
+        h.quarantined.insert(url.clone(), (now + min, min));
+        assert!(!apply_recovery_result(&mut h, &url, true, Some(10.0), now + min));
+        assert!(h.quarantined.contains_key(&url));
+        assert_eq!(h.events.len(), 0);
+        assert!(!apply_recovery_result(&mut h, &url, false, None, now + Duration::from_secs(3)));
+        assert_eq!(h.quarantined.get(&url).unwrap().1, Duration::from_secs(4));
+        assert_eq!(h.events.len(), 0);
+        let base = now + Duration::from_secs(20);
+        assert!(!apply_recovery_result(&mut h, &url, true, Some(10.0), base));
+        assert!(h.quarantined.contains_key(&url));
+        assert!(apply_recovery_result(&mut h, &url, true, Some(10.0), base + Duration::from_secs(2)));
+        assert!(!h.quarantined.contains_key(&url));
+        assert_eq!(h.events.iter().filter(|e| e.kind == "relay.candidate.recovered").count(), 1);
+        assert_eq!(h.events.iter().filter(|e| e.kind == "relay.candidate.unhealthy").count(), 0);
+        assert_eq!(h.events.iter().filter(|e| e.kind == "relay.home.changed").count(), 0);
     }
 
-    // covers: R254
+    // covers: R289 F289-3, R254
     #[test]
-    fn evaluate_relay_tick_sequences_flap_demotion_and_expiry() {
-        let url: RelayUrl = "https://signal.example".parse().unwrap();
-        let t0 = Instant::now();
-        let sec = Duration::from_secs;
-        // established flap 全序列（含 Connecting tick）：最终隔离。
-        let mut h = RelayHealth::default();
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(1), 1), None);
-        // Connecting（无 error）不清 flap 计时。
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, false)), true, t0 + sec(1), 1), None);
-        assert!(h.flap.contains_key(&url));
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2), 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(3), 1), Some("flap"));
-        // 主动降级（status 消失）不计 flap、不隔离，累计清掉。
-        let mut h = RelayHealth::default();
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, None, true, t0 + sec(1), 1), None);
-        assert!(!h.flap.contains_key(&url));
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2), 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, None, true, t0 + sec(3), 1), None);
-        // 窗口外第二次不稳定断开重新计数，不误隔离。
-        let mut h = RelayHealth::default();
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(1), 1), None);
-        let t1 = t0 + RELAY_FLAP_WINDOW + sec(10);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t1, 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t1 + sec(1), 1), None);
-        assert_eq!(h.flap.get(&url).map(|(_, c)| *c), Some(1));
-        // 单次瞬时断开后重连稳定：不隔离，累计清。
-        let mut h = RelayHealth::default();
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0, 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(1), 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2), 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(2) + RELAY_CONNECTED_STABLE, 1), None);
-        assert!(!h.flap.contains_key(&url));
+    fn flap_and_stability_window_unified_for_direct_and_proxy() {
+        for proxied in [false, true] {
+            let url: RelayUrl = "https://relay-a.example".parse().unwrap();
+            let t0 = Instant::now();
+            let s = Duration::from_secs;
+            // 稳定满 30s 清累计；单次断开不隔离。
+            let mut h = RelayHealth::default();
+            on_status_tick(&mut h, &url, true, true, false, t0);
+            on_status_tick(&mut h, &url, true, false, true, t0 + s(1));
+            assert_eq!(h.flap.get(&url).map(|(_, c)| *c), Some(1));
+            on_status_tick(&mut h, &url, true, true, false, t0 + s(2));
+            on_status_tick(&mut h, &url, true, true, false, t0 + s(2) + RELAY_CONNECTED_STABLE);
+            assert!(!h.flap.contains_key(&url));
+            assert!(!h.failing_since.contains_key(&url));
+            assert_eq!(evaluate_relay(&mut h, &url, Some((false, None)), proxied, t0 + s(3), 1, false), None);
+
+            // 120s 内两次短断开不隔离；第三次且 failing ≥15s 才计 flap。
+            let mut h = RelayHealth::default();
+            on_status_tick(&mut h, &url, true, true, false, t0);
+            on_status_tick(&mut h, &url, true, false, true, t0 + s(1));
+            on_status_tick(&mut h, &url, true, true, false, t0 + s(2));
+            on_status_tick(&mut h, &url, true, false, true, t0 + s(3));
+            on_status_tick(&mut h, &url, true, true, false, t0 + s(4));
+            assert_eq!(h.flap.get(&url).map(|(_, c)| *c), Some(2));
+            assert_eq!(evaluate_relay(&mut h, &url, Some((true, None)), proxied, t0 + s(4), 1, false), None);
+            on_status_tick(&mut h, &url, true, false, true, t0 + s(16));
+            assert_eq!(h.flap.get(&url).map(|(_, c)| *c), Some(3));
+            on_status_tick(&mut h, &url, true, true, false, t0 + s(17));
+            assert_eq!(evaluate_relay(&mut h, &url, Some((true, None)), proxied, t0 + s(17), 1, false), Some("flap"));
+
+            // 主动降级/status 消失不计 flap 并清累计。
+            let mut h = RelayHealth::default();
+            on_status_tick(&mut h, &url, true, true, false, t0);
+            on_status_tick(&mut h, &url, true, false, true, t0 + s(1));
+            on_status_tick(&mut h, &url, false, false, false, t0 + s(2));
+            assert!(!h.flap.contains_key(&url));
+            assert!(!h.failing_since.contains_key(&url));
+
+            // 窗口外的旧计数重置为本次 1 次。
+            let mut h = RelayHealth::default();
+            h.flap.insert(url.clone(), (t0, 2));
+            h.connected_since.insert(url.clone(), t0 + s(130));
+            h.failing_since.insert(url.clone(), t0 + s(130));
+            on_status_tick(&mut h, &url, true, false, true, t0 + s(131));
+            assert_eq!(h.flap.get(&url).map(|(_, c)| *c), Some(1));
+        }
     }
 
-    // covers: R254
+    // covers: R289 F289-4, R292 F292-2, F292-4
     #[test]
-    fn single_disconnect_after_unstable_connection_still_gets_grace() {
-        let url: RelayUrl = "https://signal.example".parse().unwrap();
+    fn dns_failure_keeps_connected_and_isolates_unconnected_with_dns_reason() {
+        let url_a: RelayUrl = "https://relay-a.example".parse().unwrap();
+        let url_b: RelayUrl = "https://relay-b.example".parse().unwrap();
         let t0 = Instant::now();
-        let sec = Duration::from_secs;
         let mut h = RelayHealth::default();
-        // 断开报错攒 failing 计时 → 重连（未稳定）→ 再断开：
-        // failing 不含 connected 时长，断开当 tick 不隔离，满 grace 才隔离。
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0, 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((true, false)), true, t0 + sec(1), 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(5), 1), None);
-        assert_eq!(evaluate_relay(&mut h, &url, Some((false, true)), true, t0 + sec(5) + RELAY_FAIL_GRACE, 1), Some("error"));
-        // 候选移除后累计全清，重新加入不带残留。
+        assert_eq!(evaluate_relay(&mut h, &url_a, Some((true, None)), false, t0, 1, false), None);
+        assert_eq!(evaluate_relay(&mut h, &url_b, Some((true, None)), false, t0, 1, false), None);
+        // A 已连接：连续 DNS/探测失败 60s 不隔离、不拆除现有连接；B 不受影响。
+        for i in 1..=12u64 {
+            let now = t0 + Duration::from_secs(i * 5);
+            record_probe_result(&mut h, &url_a, false, None, now, false);
+            assert_eq!(evaluate_relay(&mut h, &url_a, Some((true, None)), false, now, 1, false), None);
+            record_probe_result(&mut h, &url_b, true, Some(20.0), now, false);
+            assert_eq!(evaluate_relay(&mut h, &url_b, Some((true, None)), false, now, 1, false), None);
+        }
+        assert!(!h.quarantined.contains_key(&url_a));
+        assert!(!h.quarantined.contains_key(&url_b));
+        assert!(h.degraded.contains(&url_a));
+
+        // A 本来未连接且 DNS 持续失败：3 次且满 15s 后隔离，原因显示 DNS，退避 2s 起。
         let mut h = RelayHealth::default();
-        h.connected_since.insert(url.clone(), t0);
-        h.flap.insert(url.clone(), (t0, 2));
-        h.failing_since.insert(url.clone(), t0);
-        h.ping_failures.insert(url.clone(), 2);
-        prune_health(&mut h);
-        assert!(h.connected_since.is_empty() && h.flap.is_empty() && h.failing_since.is_empty() && h.ping_failures.is_empty());
+        for (i, sec) in [1u64, 6, 14, 16].into_iter().enumerate() {
+            let now = t0 + Duration::from_secs(sec);
+            if i < 3 {
+                record_probe_result(&mut h, &url_a, false, None, now, false);
+            }
+            let reason = evaluate_relay(&mut h, &url_a, Some((false, Some("DNS 解析失败"))), false, now, 1, false);
+            if sec == 16 {
+                assert_eq!(reason, Some("dns"));
+                quarantine_candidate(&mut h, &url_a, "dns", Some("DNS 解析失败"), now);
+            } else {
+                assert_eq!(reason, None);
+            }
+        }
+        assert_eq!(h.quarantined.get(&url_a).unwrap().1, Duration::from_secs(2));
+        assert_eq!(h.events.len(), 1);
+        assert!(h.events[0].detail.as_deref().unwrap().contains("DNS"));
     }
 
     // covers: R191
@@ -1448,4 +2139,58 @@ mod admission_tests {
         admission.clear_serving();
         assert!(!admission.serving());
     }
+
+
+#[cfg(test)]
+mod pool_selection_tests {
+    use super::*;
+
+    fn url(i: usize) -> RelayUrl {
+        format!("https://relay-{i:02}.example").parse().unwrap()
+    }
+
+    // covers: R288 F288-1, F288-3, R291 F291-1, F291-3
+    #[test]
+    fn pool_selection_is_deterministic_capped_and_reserves_public_fallback() {
+        let config: Vec<(RelayUrl, u8)> = (0..20).map(|i| (url(i), (i % 5) as u8)).collect();
+        let local: Vec<(RelayUrl, u8)> = (100..103).map(|i| (url(i), 0)).collect();
+        let fallback: Vec<RelayUrl> = (200..204).map(url).collect();
+        let (own, fb, over) = select_pool(&config, &local, &fallback);
+        assert_eq!(own.len(), 12, "公共后备 4 条预留后，自有最多 12 条");
+        assert_eq!(fb.len(), 4);
+        assert_eq!(over.len(), (20 + 3) - 12, "超出上限的自有候选全部列出而非静默丢弃");
+        assert!(over.iter().all(|c| c.over_limit && !c.fallback));
+        assert!(own.iter().all(|(u, _)| config.iter().any(|(c, _)| c == u)), "配置候选优先于本地启动参数");
+        // 同输入任意顺序得到同一确定性选择。
+        let mut reversed = config.clone();
+        reversed.reverse();
+        let mut local_rev = local.clone();
+        local_rev.reverse();
+        let (own2, fb2, _) = select_pool(&reversed, &local_rev, &fallback);
+        assert_eq!(own, own2);
+        assert_eq!(fb, fb2);
+        // 公共后备关闭（fallback 空）时 16 个名额全部给自有，集合仍确定。
+        let (own, fb, over) = select_pool(&config, &local, &[]);
+        assert_eq!(own.len(), 16);
+        assert!(fb.is_empty());
+        assert_eq!(over.len(), 20 + 3 - 16);
+        // 去重：同一地址同时来自配置与本地只占一个名额。
+        let dup = vec![(url(0), 0)];
+        let (own, _, over) = select_pool(&dup, &dup, &[]);
+        assert_eq!(own.len(), 1);
+        assert!(over.is_empty());
+    }
+}
+
+    // covers: R292 F292-4
+    #[test]
+    fn active_path_activity_skips_new_ping_until_idle() {
+        let now = Instant::now();
+        assert!(skip_probe_while_active(true, Some(now - Duration::from_secs(29)), now));
+        assert!(skip_probe_while_active(true, Some(now), now));
+        assert!(!skip_probe_while_active(true, Some(now - Duration::from_secs(31)), now));
+        assert!(!skip_probe_while_active(false, Some(now), now), "未连接候选不能被活动路径跳过检查");
+        assert!(!skip_probe_while_active(true, None, now));
+    }
+
 }

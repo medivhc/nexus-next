@@ -1483,3 +1483,46 @@
 ### R276 一键自建部署与端点自检
 - 状态：待实现（实验功能暂停开放）。现有配置查询与手动管理接口保持原语义。脚本只提供帮助，启动/停止均在副作用前失败；端点探测代码保留供测试，不接入 CLI。见 [需求与验收](docs/feature-points/one-click-selfhost.md)。
 - 重新开放需验证容器反代、进程及编排归属、失败回滚、TLS 信任及出站授权。Docker Compose 和公网 CA 尚未实测。
+### R288 共享中继池与去除 home 单点
+- 状态：待实现
+- 节点默认与配置池内所有可拨号中继保持活跃连接（每端点上限 16，按确定性顺序选取并在诊断列出超限候选）；任意两节点只要共享一台双方可达的中继就有共同已连接中继；单台中继失效由池内其他已连接中继自动接管，已有连接不因切换被关闭。`relay ls`/`doctor` 等用户输出不再以 home/主中继描述中继；JSON 兼容字段保留并标记弃用。DNS 失败只影响对应候选，不绕过配置的代理。见 [需求与验收](docs/feature-points/relay-shared-pool.md)。
+- 验收：testkit/真实回环多节点不同中继偏好 pairwise 全通、杀/黑洞单中继 10s 内接管、手机零中继形态恢复、措辞单测、16 上限确定性、DNS 单候选失败。
+
+### R289 RTT 自适应探测与隔离/恢复迟滞
+- 状态：待实现
+- 中继探测超时按成功样本 EWMA 的 4 倍缩放并有下限/上限（直连 5–20s、经代理 15–40s），探测间隔不短于 5s 且不重叠。已连接且无连接级错误/路径黑洞证据的中继不因探测失败被隔离；隔离需连续失败 ≥3 次、持续 ≥max(15s, 2×timeout) 且有备选（无备选永不隔离）；probe 黑洞需 ≥5 次且 ≥max(30s, 3×timeout) 并有路径无活动证据。恢复需连续 2 次成功（间隔 ≥2s）才解除隔离，退避 2s 起翻倍封顶 30s；稳定窗口 30s、flap 120s 内 3 次才计。`unhealthy/recovered` 每次状态迁移至多一条，`relay.home.changed` 保留 wire/JSON 兼容但本 run 起不从池/故障路径发出。DNS/代理边界同 R288。见 [需求与验收](docs/feature-points/relay-shared-pool.md)。
+- 验收：状态机虚拟时间单测覆盖超时公式/已连接豁免/隔离门槛/恢复迟滞/flap/DNS/事件计数，既有 R127/R254/R269 回归通过。
+
+### R290 无共同中继时自动转接兜底与拒绝原因可观测
+- 状态：待实现
+- 自动转接覆盖名册内当前无任何活跃路径的 peer：连续 missing grace（默认 15s，受电源模式 tick 约束）后，经当前活跃设备查询目标可达性并按 UDP 优先选候选，绕过 R252 的优化收益门；仅查询活跃成员、每 tick 最多处理 2 个目标、单成员查询超时 3s、无候选 60s 冷却、失败退避 30s 起加倍至 5min；一跳跃点与授权/审计不变。发起方可观测候选为空/无活跃连接/服务端拒绝的具体原因，诊断显示 `transit_denied`/`no_transit_candidate`/`no_active_peer` 及中文原因；`transit.denied` 事件与 `TransitReport.last_denial` 在发起方/承担方都可见。见 [需求与验收](docs/feature-points/relay-shared-pool.md)。
+- 验收：testkit 四节点无共同中继自动转接与手机形态场景、拒绝原因矩阵、收益门/策略/零活跃连接边界与 R132/R252/R188 回归。
+
+### R291 公共中继默认作为共享池后备（可配置关闭）
+- 状态：待实现
+- 公共中继（iroh 4 个公共地区）在未显式关闭时默认进入共享池作为最低优先档后备：未给中继时纯公共；只给自建/锚点/签名配置自有候选时自动追加公共后备；显式 `default`/公共 URL 保持兼容且去重；`disabled` 仍禁用一切。公共后备在 16 条活跃上限中预留最多 4 个名额（自有最多 12）；自有全部不可用时自动接管，恢复后新路径回自有档，不拆已有流。
+- 关闭开关：CLI `--public-relay-fallback on|off`（默认 on）、环境 `NEXUS_PUBLIC_RELAY_FALLBACK`（CLI 优先）、Android R285 `relay_public_fallback`（默认改为 true，false 必须显式传给核心）；不新增 wire 字段。告知文案与 doctor/ls 在开启/接管/关闭/无候选时用用户可懂中文说明收益、第三方中继可见元数据与关闭方式。Android 新装/迁移/显式关闭契约由 R285 owner 同步，本 run 不重复实现 Java/UI。见 [需求与验收](docs/feature-points/relay-shared-pool.md)。
+- 验收：默认组合矩阵单测、关闭开关生效（CLI/环境/Android 映射）、自建全挂公共后备 10s 内接管（本地真实 relay/仿真公共注入，不访问公网）、16 上限预留与确定性、文案/诊断测试、R285 AC 修订；真机/现网 `NOT_RUN`。
+
+### R292 中继出口绕过 VPN、DNS 修复与 RTT 分解/优化
+- 状态：待实现
+- 验证核心中继/DNS 是否真绕过 VPN 与统一分流：自身 UID 排除在所有 capture/受管策略/代理引擎模式下保持；iroh Android 解析器不得把 VPN 假 DNS（198.18.0.0/16，如 198.18.0.2）当中继解析目标，改走底层物理 DNS、IP literal 或有界非 VPN 缓存（≤300s），失败按候选归类切换并保持已连接候选；保护失败 fail-closed；`--egress-proxy` 边界不回退直连；Clash/代理引擎规则不得捕获核心中继流量。见 [需求与验收](docs/feature-points/relay-shared-pool.md)。
+- 可观测与预算：保持既有 probe 三步骤 wire 结构，在 detail/本地 diag/doctor 暴露 DNS/TCP/TLS/升级/注册/forward connect/echo/path RTT/overhead 与出口路径；预算：DNS 健康 p95≤300ms（0 次假 DNS 目标）、握手 p50≤1.5s/p95≤2.5s（loopback p95≤1s）、转发 echo 较 798ms 基线 p50 下降≥30%（≤500ms）、overhead p95≤100ms（loopback echo≤50ms）。优化按收益：DNS/出口修复、连接复用/预连接、探测与数据面分离（活跃路径 30s 内不新建 `/ping`）、就近中继优选（不单点）、Caddy 路径按测量优化；跨境地理延迟只记录不承诺软件消除。
+- 验收：分段字段/诊断单测、Android fake DNS/自身排除/fail-closed/代理边界测试、弱网 R289 联动回归、本地 loopback/延迟注入优化测试；真机/AOSP 脚本、现网信号/Caddy 实测与移动端耗电流量 `NOT_RUN`。
+
+### R293 路径选择驻留与切换预算（G1）
+- 状态：已实现（vendor iroh 路径选择器改动 + 真实中继接管回归；本地单测/回环回归 PASS，真机/现网 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r293-路径选择驻留与切换预算g1)）
+- 同档切换改相对迟滞：收益 ≥max(20ms, 当前 RTT 20%) 且连续 3 个样本；驻留 60s；`switched_at` 无记录按刚切换处理；每 peer 滚动 6 次/10 分钟切换预算。
+- 严重劣化逃逸 gap ≥max(200ms, 当前 50%) 且连续两周期；当前路径消失/黑洞立即回退（≤10s），不受驻留/预算阻挡；`path.selected` diag 带 `rtt_ms` 与切换原因。
+
+### R294 online 判定一致性（G2）
+- 状态：已实现（运行时探针健康状态机 + CLI/doctor 渲染；单测与运行时缓存测试 PASS，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r294-online-判定一致性g2)）
+- peer 探针超时按历史 RTT EWMA 缩放 `clamp(4×EWMA,5s,20s)`；选中路径存在且近 30s rx 增长时，探针超时只记 degraded（在线但慢），连续 ≥3 次失败才离线；`ls`/`status`/`doctor` 与 JSON 区分在线、在线但慢（`degraded`）、离线，并记 `peer.degraded` 事件。
+
+### R295 地址通告双侧过滤（G3）
+- 状态：已实现（通告/接收双侧过滤 + EasyTier tun 分类回归；本地单测与毒 hint 回环集成测试 PASS，真机 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r295-地址通告双侧过滤g3)）
+- 通告侧 `current_addr()`/`local_hint()` 排除 loopback/unspecified relay URL 与虚拟网卡 IP（含 EasyTier tun，按虚拟网段兜底）；接收侧 `add_hint()`/`hint_addr()` 剥离 loopback relay 与 `virtual_direct=false` 时的虚拟网段 IP；复用既有 `relay_url_is_loopback` 与虚拟网段判定；显式 `allow_loopback_relays` local-only/测试开关保留；`virtual_direct=true` 行为不变。
+
+### R296 transit 扇出节流与软上限排队（G5a）
+- 状态：已实现（自动 transit 全局节流 + 承担方软上限排队 + 恢复回收；状态机/承担方单测 PASS，真机/现网 `NOT_RUN`。见 [需求与验收](docs/feature-points/relay-rootfix-gaps.md#r296-transit-扇出节流与软上限排队g5a)）
+- 自动 transit 每节点每分钟新建上限（默认 4，`NEXUS_TRANSIT_AUTO_NEW_PER_MIN`）、同一对端冷却（默认 120s）、服务端拒绝/排队退避跨目标共享（30s 起翻倍，成功清除）；承担方 `max_connections` 达上限改为软上限 + 有界排队（`transit.queued` 事件、`TransitReport.queued` 可观测，非 `denied` 风暴）；路径质量恢复/未选用回收时主动撤下 transit 候选并释放 UDP 端点会话。

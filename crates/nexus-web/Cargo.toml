@@ -23,3 +23,5 @@ js-sys = "0.3"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 console_error_panic_hook = "0.1"
+# 浏览器里没有 tracing subscriber，事件本来就是空转；关掉编译期日志代码省体积。
+tracing = { version = "0.1", features = ["release_max_level_off"] }

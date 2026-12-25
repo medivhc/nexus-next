@@ -199,6 +199,16 @@ class PlanStepTests(unittest.TestCase):
             ("cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"),
         )
 
+    def test_vendor_iroh_change_runs_vendor_selector_tests(self):
+        plan = vc.build_plan(["vendor/iroh/src/lib.rs"], ROOT)
+        self.assertEqual(
+            find_step(plan, "vendor:iroh-path-selector-tests").command,
+            ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
+             "--lib", "socket::biased_rtt_path_selector::"),
+        )
+        self.assertIn(("bash", "tools/build-web.sh", "--check"), commands(plan))
+
     def test_root_lockfile_change_triggers_wasm_build_check(self):
         plan = vc.build_plan(["Cargo.lock"], ROOT)
         self.assertIn(("bash", "tools/build-web.sh", "--check"), commands(plan))

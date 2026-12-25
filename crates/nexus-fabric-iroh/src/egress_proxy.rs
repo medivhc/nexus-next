@@ -183,9 +183,12 @@ impl ProxyEndpoint {
         } else {
             format!("{host}:{port}")
         };
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))
+        let (mut stream, _resolution) = crate::egress_guard::connect_host(&self.host, self.port)
             .await
             .map_err(|e| {
+                if e.to_string().contains("relay_egress_blocked") {
+                    return e;
+                }
                 io::Error::new(
                     e.kind(),
                     format!(
@@ -293,7 +296,8 @@ pub async fn connect(
     match proxy {
         Some(proxy) => proxy.connect(host, port).await,
         None => {
-            let stream = TcpStream::connect((host, port)).await?;
+            // R292：直连先走 DNS 来源选择（拒绝 VPN 假 DNS）与 socket 保护；失败 fail-closed。
+            let (stream, _resolution) = crate::egress_guard::connect_host(host, port).await?;
             Ok(ProxiedStream {
                 prefix: Vec::new(),
                 stream,

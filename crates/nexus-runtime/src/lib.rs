@@ -58,6 +58,7 @@ use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 mod proxy_udp;
 mod question;
 mod sensor;
+mod peer_health;
 mod push_wake;
 mod web_push;
 mod web_push_crypto;
@@ -851,6 +852,10 @@ pub struct Node<T, S: System> {
     metered: RefCell<BTreeMap<String, bool>>,
     /// 每台对端上一次探测是否在线：变化时记诊断事件（R174）。
     peer_online: RefCell<HashMap<NodeId, bool>>,
+    /// R294：处于「在线但慢」degraded 状态的对端集合。
+    peer_degraded: RefCell<HashSet<NodeId>>,
+    /// R294：peer 探针历史 RTT EWMA、连续失败与 rx 活跃度（自适应超时/degraded）。
+    probe_health: RefCell<HashMap<NodeId, peer_health::PeerProbeHealth>>,
     /// 每台对端最近一次探测结果（R281）：只读缓存查询使用，不发起高频任务。
     probe_cache: RefCell<HashMap<NodeId, StatusReport>>,
     /// Explicit auth denial dominates transport connectivity until a fresh successful probe.
@@ -1008,6 +1013,8 @@ impl<T: Transport, S: System> Node<T, S> {
             vault,
             metered,
             peer_online: RefCell::default(),
+            peer_degraded: RefCell::default(),
+            probe_health: RefCell::default(),
             probe_cache: RefCell::default(),
             probe_denied: RefCell::default(),
             probe_failures: RefCell::default(),
@@ -4924,6 +4931,7 @@ impl<T: Transport, S: System> Node<T, S> {
             role,
             profile: Some(self.node_profile()),
             last_seen: None,
+            degraded: false,
         }
     }
 
@@ -5307,6 +5315,8 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 探测调用面（R281）：显式用户命令强制探测；后台主动探测受连续失败退避约束。
+    /// R294：探针超时按 peer 历史 RTT EWMA 缩放 clamp(4×EWMA,5s,20s)；
+    /// 有选中路径且近 X 秒 rx 增长时超时只记 degraded（在线但慢），连续 ≥3 次失败才离线。
     async fn probe(&self, device: &Device, mode: ProbeMode) -> Result<StatusReport, WireError> {
         let now = self.system.now();
         if mode == ProbeMode::Background {
@@ -5317,15 +5327,35 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         let started = self.system.now();
+        let timeout = self
+            .probe_health
+            .borrow()
+            .get(&device.node_id)
+            .map(peer_health::PeerProbeHealth::probe_timeout)
+            .unwrap_or(REQUEST_TIMEOUT);
+        let rx_before = self.transport.peer_rx_bytes(device.node_id);
+        let grew_recent = {
+            let health = self.probe_health.borrow();
+            health
+                .get(&device.node_id)
+                .is_some_and(|h| h.rx_grew_recent(started.0, rx_before))
+        };
+        self.probe_health
+            .borrow_mut()
+            .entry(device.node_id)
+            .or_default()
+            .observe_rx(started.0, rx_before);
         // 探测总是以本机设备的身份进行；agent 能看到什么，由调用方按授权过滤。
         // R253：探针超时先淘汰缓存连接再重探一次——超时可能只是缓存连接已僵尸
         // （路径黑洞但未被空闲超时关闭），直接判离线会让后续探针反复复用它横跳。
         // 淘汰只影响后续取连接，不关闭连接本身，在途流不受影响。
-        let mut reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+        let mut reply = tokio::time::timeout(timeout, self.request(device, Request::NodeInfo, None)).await;
         if reply.is_err() && self.transport.evict_cached_connection(device.node_id) {
-            reply = tokio::time::timeout(REQUEST_TIMEOUT, self.request(device, Request::NodeInfo, None)).await;
+            reply = tokio::time::timeout(timeout, self.request(device, Request::NodeInfo, None)).await;
         }
         let rtt_ms = self.system.now().millis_since(started);
+        let timed_out = reply.is_err()
+            || matches!(&reply, Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut);
         // 节点自述的补充（R148）：在线时在已建好的连接上再问一次（不计入往返时间），只等一个按往返时间算的短超时：
         // 旧版本立即回应「不认识」，慢的对方最多拖 PROFILE_TIMEOUT_MAX，都当作没有上报。
         let profile = match &reply {
@@ -5348,24 +5378,91 @@ impl<T: Transport, S: System> Node<T, S> {
             profile: None,
             // 探测成功时 request_once 已记过这次通信，这里读到的就是最新值（R193）。
             last_seen: self.last_seen_of(device.node_id),
+            degraded: false,
         };
-        self.note_probe(device, &reply, rtt_ms);
-        let result = match reply {
-            Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => Ok(StatusReport {
-                info: Some(info),
-                online: true,
-                rtt_ms: Some(rtt_ms),
-                path,
-                profile,
-                ..offline
-            }),
+        let was_denied = matches!(
+            &reply,
+            Ok(Ok((Response::Error(e), _))) if e.code == ErrorCode::Denied
+        );
+        let mut degraded_report: Option<StatusReport> = None;
+        let result = match &reply {
+            Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => {
+                {
+                    let mut all = self.probe_health.borrow_mut();
+                    let h = all.entry(device.node_id).or_default();
+                    h.on_success(rtt_ms);
+                    h.observe_rx(self.system.now().0, self.transport.peer_rx_bytes(device.node_id));
+                }
+                Ok(StatusReport {
+                    info: Some(info.clone()),
+                    online: true,
+                    rtt_ms: Some(rtt_ms),
+                    path: *path,
+                    profile,
+                    ..offline
+                })
+            }
             Ok(Ok((Response::Error(e), _))) if e.code == ErrorCode::Denied => Err(err(
                 ErrorCode::Denied,
                 format!("{} 拒绝了访问（本机可能已被移出名册）：{}", device.name, e.message),
             )),
-            // 超时、连接失败、或对端自称是别的节点：一律视为不可达。
-            _ => Ok(offline),
+            _ if timed_out => {
+                let now_ms = self.system.now().0;
+                let rx_after = self.transport.peer_rx_bytes(device.node_id);
+                let grew_during = rx_before.zip(rx_after).is_some_and(|(before, after)| after > before);
+                let verdict = {
+                    let mut all = self.probe_health.borrow_mut();
+                    let h = all.entry(device.node_id).or_default();
+                    let recent = grew_recent || h.rx_grew_recent(now_ms, rx_after);
+                    let active = grew_during || recent;
+                    h.observe_rx(now_ms, rx_after);
+                    h.on_timeout(active)
+                };
+                if verdict == peer_health::ProbeVerdict::Degraded {
+                    let active = self
+                        .transport
+                        .active_peers()
+                        .into_iter()
+                        .find(|(n, _, _)| *n == device.node_id);
+                    let cached = self.probe_cache.borrow().get(&device.node_id).cloned();
+                    degraded_report = Some(StatusReport {
+                        name: device.name.clone(),
+                        node_id: device.node_id,
+                        info: cached.as_ref().and_then(|r| r.info.clone()),
+                        online: true,
+                        degraded: true,
+                        rtt_ms: active
+                            .as_ref()
+                            .and_then(|(_, _, rtt)| *rtt)
+                            .map(u64::from)
+                            .or_else(|| cached.as_ref().and_then(|r| r.rtt_ms)),
+                        path: active.as_ref().map(|(_, kind, _)| match *kind {
+                            "direct" => nexus_core_proto::PathKind::Direct,
+                            _ => nexus_core_proto::PathKind::Relay,
+                        }).or_else(|| cached.as_ref().and_then(|r| r.path)),
+                        role: Some(device.role),
+                        profile: cached.as_ref().and_then(|r| r.profile.clone()),
+                        last_seen: self.last_seen_of(device.node_id),
+                    });
+                    Ok(degraded_report.clone().unwrap())
+                } else {
+                    Ok(offline)
+                }
+            }
+            // 连接失败、对端自称是别的节点等：硬失败一律离线。
+            _ => {
+                let mut all = self.probe_health.borrow_mut();
+                let h = all.entry(device.node_id).or_default();
+                let _ = h.on_hard_failure();
+                Ok(offline)
+            }
         };
+        let degraded = degraded_report.is_some();
+        let path_kind = match &result {
+            Ok(report) if report.online => report.path,
+            _ => None,
+        };
+        self.note_probe(device, &reply, rtt_ms, degraded, was_denied, path_kind);
         self.record_probe_result(device.node_id, &result);
         result
     }
@@ -5417,6 +5514,7 @@ impl<T: Transport, S: System> Node<T, S> {
             role: Some(device.role),
             profile: None,
             last_seen: None,
+            degraded: false,
         });
         report.name = device.name.clone();
         report.role = Some(device.role);
@@ -5427,6 +5525,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let fresh = report.last_seen.is_some_and(|at| now.0 >= at.0 && now.0 - at.0 < 300_000);
         if !fresh || self.probe_denied.borrow().contains(&device.node_id) {
             report.online = false;
+            report.degraded = false;
             report.rtt_ms = None;
             report.path = None;
             report.info = None;
@@ -5437,22 +5536,50 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 对端在线与否变化时记一条诊断事件，带上探测失败的原因（R174）。
+    #[allow(clippy::too_many_arguments)]
     fn note_probe(
         &self,
         device: &Device,
         reply: &Result<io::Result<(Response, Option<nexus_core_proto::PathKind>)>, tokio::time::error::Elapsed>,
         rtt_ms: u64,
+        degraded: bool,
+        denied: bool,
+        degraded_path: Option<nexus_core_proto::PathKind>,
     ) {
-        let (online, reason, path) = match reply {
-            Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => (true, String::new(), *path),
-            Ok(Ok((Response::NodeInfo(_), _))) => (false, "对端自称是另一个节点".to_string(), None),
-            Ok(Ok((Response::Error(e), _))) => (false, format!("对端回应错误（{:?}）：{}", e.code, e.message), None),
-            Ok(Ok(_)) => (false, "对端回应了意外的内容".to_string(), None),
-            Ok(Err(e)) => (false, format!("连接失败：{e}"), None),
-            Err(_) => (false, format!("{} 秒内没有回应", REQUEST_TIMEOUT.as_secs()), None),
+        let (online, reason, path) = if degraded {
+            (true, "探针超时但选中路径仍有接收增长（在线但慢）".to_string(), degraded_path)
+        } else {
+            match reply {
+                Ok(Ok((Response::NodeInfo(info), path))) if info.node_id == device.node_id => (true, String::new(), *path),
+                Ok(Ok((Response::NodeInfo(_), _))) => (false, "对端自称是另一个节点".to_string(), None),
+                Ok(Ok((Response::Error(e), _))) if denied || e.code == ErrorCode::Denied => {
+                    (false, format!("对端回应错误（{:?}）：{}", e.code, e.message), None)
+                }
+                Ok(Ok((Response::Error(e), _))) => (false, format!("对端回应错误（{:?}）：{}", e.code, e.message), None),
+                Ok(Ok(_)) => (false, "对端回应了意外的内容".to_string(), None),
+                Ok(Err(e)) => (false, format!("连接失败：{e}"), None),
+                Err(_) => (false, "探针超时且没有活跃选中路径增长证据".to_string(), None),
+            }
         };
         let previous = self.peer_online.borrow_mut().insert(device.node_id, online);
-        if previous == Some(online) {
+        let was_degraded = self.peer_degraded.borrow().contains(&device.node_id);
+        if degraded {
+            self.peer_degraded.borrow_mut().insert(device.node_id);
+            if was_degraded {
+                return;
+            }
+            let path = path.map(|p| match p {
+                nexus_core_proto::PathKind::Direct => "direct",
+                nexus_core_proto::PathKind::Relay => "relay",
+            });
+            nexus_fabric::diag::emit(
+                "peer.degraded",
+                nexus_fabric::diag::json!({ "peer": device.node_id.short(), "peer_name": device.name, "rtt_ms": rtt_ms, "path": path, "reason": reason }),
+            );
+            return;
+        }
+        self.peer_degraded.borrow_mut().remove(&device.node_id);
+        if previous == Some(online) && !was_degraded {
             return;
         }
         let path = path.map(|p| match p {
@@ -5544,6 +5671,10 @@ impl<T: Transport, S: System> Node<T, S> {
                         "direct" => nexus_core_proto::PathKind::Direct,
                         _ => nexus_core_proto::PathKind::Relay,
                     });
+                    // R294：活跃选中路径上已缓存的 degraded 状态保留（在线但慢）。
+                    if self.probe_health.borrow().get(&d.node_id).is_some_and(|h| h.degraded()) {
+                        report.degraded = true;
+                    }
                 }
                 report.last_seen = self.last_seen_of(d.node_id);
                 ListEntry { report, is_self: false }
@@ -5572,6 +5703,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 role: Some(d.role),
                 profile: None,
                 last_seen: self.last_seen_of(d.node_id),
+                degraded: false,
             });
             ListEntry { report, is_self: false }
         }))

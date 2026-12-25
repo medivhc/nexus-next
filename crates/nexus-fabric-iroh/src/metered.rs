@@ -315,4 +315,24 @@ mod tests {
         assert_eq!(routes, vec![(ip("192.168.0.0"), 24)]);
         assert!(in_virtual_net(ip("192.168.0.9"), &routes));
     }
+
+    // covers: R295 F295-1
+    #[test]
+    fn r295_easytier_tun_is_classified_virtual_and_stripped() {
+        assert!(looks_virtual("easytier0"), "EasyTier tun 名必须判为虚拟网卡");
+        assert!(looks_virtual("tun0"));
+        assert!(!looks_virtual("eth0"));
+        let ifaces = vec![Iface {
+            name: "easytier0".into(),
+            addrs: vec!["10.144.144.11".parse().unwrap()],
+            prefixes: vec![24],
+            auto_metered: false,
+            virtual_iface: true,
+            dst_addrs: vec![],
+        }];
+        assert_eq!(own_virtual_addrs(&ifaces), vec!["10.144.144.11".parse::<std::net::IpAddr>().unwrap()]);
+        let nets = virtual_nets(&ifaces);
+        assert!(in_virtual_net("10.144.144.11".parse().unwrap(), &nets));
+    }
+
 }

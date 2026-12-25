@@ -44,7 +44,7 @@ function background(cmd, args, env = {}) {
 }
 
 const dataDir = (n) => join(root, n, "data");
-const nexusEnv = (node) => ({ ...process.env, NEXUS_AGENT_SOCKET: join(root, node, "agent.sock"), HOME: join(root, node) });
+const nexusEnv = (node) => ({ ...process.env, NEXUS_AGENT_SOCKET: join(root, node, "agent.sock"), HOME: join(root, node), NEXUS_PUBLIC_RELAY_FALLBACK: "off", NEXUS_ALLOW_LOOPBACK_RELAYS: "1" });
 function nexus(node, args, input) {
   const out = execFileSync(opt.nexus, ["--data-dir", dataDir(node), ...args], {
     env: nexusEnv(node),
@@ -78,7 +78,7 @@ try {
   for (const n of ["laptop", "home"]) {
     mkdirSync(join(root, n), { recursive: true });
     background(opt.nexus, ["--data-dir", dataDir(n), "daemon", "--name", n, ...daemonArgs[n], "--no-discovery",
-      "--agent-socket", join(root, n, "agent.sock")], { HOME: join(root, n), SHELL: "/bin/sh", PS1: "$ " });
+      "--agent-socket", join(root, n, "agent.sock")], { HOME: join(root, n), SHELL: "/bin/sh", PS1: "$ ", NEXUS_PUBLIC_RELAY_FALLBACK: "off", NEXUS_ALLOW_LOOPBACK_RELAYS: "1" });
   }
   await waitFor("锚点", () => fetch(pageUrl).then((r) => r.ok));
   await waitFor("常驻程序", () => nexus("laptop", ["status", "--json"]) && nexus("home", ["status", "--json"]));

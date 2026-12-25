@@ -79,6 +79,7 @@ panic = "abort"
 # 阶段 5（多路径）：iroh 和 noq 的分支，改动见 vendor/README.md。
 [patch.crates-io]
 iroh = { path = "vendor/iroh" }
+iroh-relay = { path = "vendor/iroh-relay" }
 noq = { path = "vendor/noq" }
 noq-proto = { path = "vendor/noq-proto" }
 noq-udp = { path = "vendor/noq-udp" }

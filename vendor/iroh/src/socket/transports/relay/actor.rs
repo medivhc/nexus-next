@@ -147,6 +147,8 @@ struct ActiveRelayActor {
     is_home_relay: bool,
     // NEXUS: a separately pinned standby is not published as the home relay.
     nexus_standby: bool,
+    // NEXUS (R288): this relay belongs to the shared pool and must stay connected.
+    nexus_pool: bool,
     /// When this expires the actor has been idle and should shut down.
     ///
     /// Unless it is managing the home relay connection.  Inactivity is only tracked on the
@@ -157,6 +159,7 @@ struct ActiveRelayActor {
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
+    pool_relay: PoolRelayWatch,
 }
 
 #[derive(Debug)]
@@ -173,6 +176,7 @@ enum ActiveRelayMessage {
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     SetNexusStandby(bool),
+    SetNexusPoolRelay(bool),
     #[cfg(test)]
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
     #[cfg(test)]
@@ -202,6 +206,7 @@ struct ActiveRelayActorOptions {
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
+    pool_relay: PoolRelayWatch,
 }
 
 /// Configuration needed to create a connection to a relay server.
@@ -210,6 +215,7 @@ struct RelayConnectionOptions {
     secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
+    relay_dial_socket_hook: Option<crate::endpoint::RelayDialSocketHook>,
     proxy_url: Option<Url>,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
@@ -274,6 +280,7 @@ impl ActiveRelayActor {
             stop_token,
             metrics,
             my_relay,
+            pool_relay,
         } = opts;
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
@@ -285,10 +292,12 @@ impl ActiveRelayActor {
             relay_client_builder,
             is_home_relay: false,
             nexus_standby: false,
+            nexus_pool: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
             metrics,
             my_relay,
+            pool_relay,
         }
     }
 
@@ -300,6 +309,7 @@ impl ActiveRelayActor {
             secret_key,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            relay_dial_socket_hook,
             proxy_url,
             prefer_ipv6,
             tls_config,
@@ -321,6 +331,11 @@ impl ActiveRelayActor {
         if let Some(token) = auth_token {
             builder = builder.auth_token(token);
         }
+        if let Some(hook) = relay_dial_socket_hook {
+            builder = builder.dial_socket_hook(iroh_relay::client::DialSocketHook::new(move |handle| {
+                hook.authorize(handle)
+            }));
+        }
         builder
     }
 
@@ -334,10 +349,11 @@ impl ActiveRelayActor {
             debug!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
-            self.my_relay.set_status(
-                &self.url,
-                RelayConnectionState::Disconnected { last_failure },
-            );
+            let state = RelayConnectionState::Disconnected {
+                last_failure: last_failure.clone(),
+            };
+            self.my_relay.set_status(&self.url, state.clone());
+            self.pool_relay.set_status(&self.url, state);
             if !was_established {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
@@ -411,6 +427,8 @@ impl ActiveRelayActor {
     async fn run_once(&mut self) -> Result<(), RelayConnectionError> {
         self.my_relay
             .set_status(&self.url, RelayConnectionState::Connecting);
+        self.pool_relay
+            .set_status(&self.url, RelayConnectionState::Connecting);
         let client = match self.run_dialing().instrument(info_span!("dialing")).await {
             Some(Ok(client)) => client,
             Some(Err(err)) => {
@@ -420,6 +438,8 @@ impl ActiveRelayActor {
             None => return Ok(()),
         };
         self.my_relay
+            .set_status(&self.url, RelayConnectionState::Connected);
+        self.pool_relay
             .set_status(&self.url, RelayConnectionState::Connected);
         self.metrics.relay_conns_success.inc();
         let res = self
@@ -505,6 +525,10 @@ impl ActiveRelayActor {
                             self.nexus_standby = enabled;
                             self.reset_inactive_timeout();
                         }
+                        ActiveRelayMessage::SetNexusPoolRelay(enabled) => {
+                            self.nexus_pool = enabled;
+                            self.reset_inactive_timeout();
+                        }
                         ActiveRelayMessage::SetHomeRelay(is_home) => {
                             self.set_home_relay(is_home);
                         }
@@ -529,7 +553,7 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby => {
+                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby && !self.nexus_pool => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
                     break None;
                 }
@@ -637,6 +661,10 @@ impl ActiveRelayActor {
                             self.nexus_standby = enabled;
                             self.reset_inactive_timeout();
                         }
+                        ActiveRelayMessage::SetNexusPoolRelay(enabled) => {
+                            self.nexus_pool = enabled;
+                            self.reset_inactive_timeout();
+                        }
                         ActiveRelayMessage::SetHomeRelay(is_home) => {
                             self.set_home_relay(is_home);
                             // We are in `run_connected`, so if we just became the home
@@ -708,7 +736,7 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby => {
+                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby && !self.nexus_pool => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (running).");
                     break Ok(());
                 }
@@ -858,7 +886,7 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby => {
+                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.nexus_standby && !self.nexus_pool => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (sending).");
                     break Ok(());
                 }
@@ -909,6 +937,9 @@ impl ConnectedRelayState {
 
 pub(super) enum RelayActorMessage {
     SetNexusStandby(Option<RelayUrl>),
+    SetNexusPoolRelays(Vec<RelayUrl>),
+    SetNexusFailedRelays(Vec<RelayUrl>),
+    SetNexusHomeDegraded(Option<RelayUrl>),
     MaybeCloseRelaysOnRebind,
     NetworkChange {
         report: Report,
@@ -942,15 +973,19 @@ pub(super) struct RelayActor {
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     nexus_standby: Option<RelayUrl>,
+    nexus_pool: BTreeSet<RelayUrl>,
     cancel_token: CancellationToken,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
+    pub pool_relay: PoolRelayWatch,
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
+    /// NEXUS: R292 中继拨号 socket 保护/绑定钩子。
+    pub relay_dial_socket_hook: Option<crate::endpoint::RelayDialSocketHook>,
     /// Proxy
     pub proxy_url: Option<Url>,
     /// If the last net_report report, reports IPv6 to be available.
@@ -1126,6 +1161,47 @@ impl HomeRelayWatch {
     }
 }
 
+/// NEXUS (R288): connection status of every relay pinned in the shared pool.
+///
+/// Unlike [`HomeRelayWatch`], which only follows the single chosen home relay,
+/// this tracks all relays kept alive by R288 so diagnostics can report every
+/// candidate's real connection state without inventing a home concept.
+#[derive(Debug, Clone)]
+pub(crate) struct PoolRelayWatch {
+    inner: Watchable<BTreeMap<RelayUrl, RelayStatus>>,
+}
+
+impl Default for PoolRelayWatch {
+    fn default() -> Self {
+        Self {
+            inner: Watchable::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl PoolRelayWatch {
+    fn set_status(&self, url: &RelayUrl, state: RelayConnectionState) {
+        let mut map = self.inner.get();
+        map.insert(url.clone(), RelayStatus::new(url.clone(), state));
+        let _ = self.inner.set(map);
+    }
+
+    fn remove(&self, url: &RelayUrl) {
+        let mut map = self.inner.get();
+        if map.remove(url).is_some() {
+            let _ = self.inner.set(map);
+        }
+    }
+
+    pub(crate) fn watch(&self) -> n0_watcher::Direct<BTreeMap<RelayUrl, RelayStatus>> {
+        self.inner.watch()
+    }
+
+    fn get(&self) -> BTreeMap<RelayUrl, RelayStatus> {
+        self.inner.get()
+    }
+}
+
 impl RelayActor {
     pub(super) fn new(
         config: Config,
@@ -1138,6 +1214,7 @@ impl RelayActor {
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
             nexus_standby: None,
+            nexus_pool: BTreeSet::new(),
             cancel_token,
         }
     }
@@ -1213,6 +1290,94 @@ impl RelayActor {
                     // Always open the exact configured relay, never substitute a learned home route.
                     let handle = self.active_relay_handle(url);
                     handle.inbox_addr.send(ActiveRelayMessage::SetNexusStandby(true)).await.ok();
+                }
+            }
+            RelayActorMessage::SetNexusHomeDegraded(degraded) => {
+                if let Some(degraded) = degraded {
+                    if self
+                        .config
+                        .my_relay
+                        .get()
+                        .as_ref()
+                        .is_some_and(|s| s.url() == &degraded)
+                    {
+                        let statuses = self.config.pool_relay.get();
+                        let alt = statuses
+                            .values()
+                            .find(|s| s.is_connected() && s.url() != &degraded)
+                            .map(|s| s.url().clone());
+                        if let Some(alt) = alt {
+                            self.config
+                                .my_relay
+                                .set(alt.clone(), RelayConnectionState::Connected);
+                            self.set_home_relay(alt).await;
+                        }
+                    }
+                }
+            }
+            RelayActorMessage::SetNexusFailedRelays(failed) => {
+                // NEXUS (R288/R289): when the incumbent home relay's path is
+                // failed, pick another connected pool relay immediately instead
+                // of waiting for quarantine or periodic net-report.
+                let current = self.config.my_relay.get();
+                let current_bad = current
+                    .as_ref()
+                    .is_none_or(|s| !s.is_connected() || failed.contains(s.url()));
+                if current_bad {
+                    let statuses = self.config.pool_relay.get();
+                    if let Some(alt) = statuses
+                        .values()
+                        .find(|s| s.is_connected() && !failed.contains(s.url()))
+                    {
+                        let url = alt.url().clone();
+                        let same = current.as_ref().is_some_and(|s| s.url() == &url);
+                        if !same {
+                            self.config
+                                .my_relay
+                                .set(url.clone(), RelayConnectionState::Connected);
+                            self.set_home_relay(url).await;
+                        }
+                    }
+                }
+            }
+            RelayActorMessage::SetNexusPoolRelays(urls) => {
+                let wanted: BTreeSet<RelayUrl> = urls.into_iter().collect();
+                let removed: Vec<RelayUrl> = self
+                    .nexus_pool
+                    .difference(&wanted)
+                    .cloned()
+                    .collect();
+                for url in removed {
+                    if let Some(handle) = self.active_relays.get(&url) {
+                        handle
+                            .inbox_addr
+                            .send(ActiveRelayMessage::SetNexusPoolRelay(false))
+                            .await
+                            .ok();
+                    }
+                    self.config.pool_relay.remove(&url);
+                }
+                let added: Vec<RelayUrl> = wanted
+                    .difference(&self.nexus_pool)
+                    .cloned()
+                    .collect();
+                self.nexus_pool = wanted;
+                for url in added {
+                    // NEXUS: R289 CR-2 恢复/重新加入池时重启该中继的 ActiveRelayActor，
+                    // 丢弃隔离期间累计的退避与卡在旧连接上的拨号，立即重建池连接。
+                    if let Some(old) = self.active_relays.remove(&url) {
+                        old.stop_token.cancel();
+                    }
+                    self.config.pool_relay.set_status(
+                        &url,
+                        RelayConnectionState::Connecting,
+                    );
+                    let handle = self.active_relay_handle(url);
+                    handle
+                        .inbox_addr
+                        .send(ActiveRelayMessage::SetNexusPoolRelay(true))
+                        .await
+                        .ok();
                 }
             }
             RelayActorMessage::NetworkChange { report } => {
@@ -1367,6 +1532,9 @@ impl RelayActor {
                 if self.nexus_standby.as_ref() == Some(&url) {
                     handle.inbox_addr.try_send(ActiveRelayMessage::SetNexusStandby(true)).ok();
                 }
+                if self.nexus_pool.contains(&url) {
+                    handle.inbox_addr.try_send(ActiveRelayMessage::SetNexusPoolRelay(true)).ok();
+                }
                 self.active_relays.insert(url, handle.clone());
                 self.log_active_relay();
                 handle
@@ -1386,6 +1554,7 @@ impl RelayActor {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: self.config.dns_resolver.clone(),
+            relay_dial_socket_hook: self.config.relay_dial_socket_hook.clone(),
             proxy_url: self.config.proxy_url.clone(),
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
@@ -1397,6 +1566,7 @@ impl RelayActor {
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(32);
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let span = info_span!("active-relay", %url);
+        let stop_token = self.cancel_token.child_token();
         let opts = ActiveRelayActorOptions {
             url,
             prio_inbox_: prio_inbox_rx,
@@ -1404,9 +1574,10 @@ impl RelayActor {
             relay_datagrams_send: send_datagram_rx,
             relay_datagrams_recv: self.relay_datagram_recv_queue.clone(),
             connection_opts,
-            stop_token: self.cancel_token.child_token(),
+            stop_token: stop_token.clone(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
+            pool_relay: self.config.pool_relay.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
         self.active_relay_tasks.spawn(
@@ -1419,6 +1590,7 @@ impl RelayActor {
             prio_inbox_addr: prio_inbox_tx,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
+            stop_token,
         };
         self.log_active_relay();
         handle
@@ -1480,6 +1652,9 @@ impl RelayActor {
         if let Some(url) = self.nexus_standby.clone() {
             self.active_relay_handle(url);
         }
+        for url in self.nexus_pool.clone() {
+            self.active_relay_handle(url);
+        }
         self.log_active_relay();
     }
 
@@ -1532,6 +1707,7 @@ struct ActiveRelayHandle {
     prio_inbox_addr: mpsc::Sender<ActiveRelayPrioMessage>,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
+    stop_token: CancellationToken,
 }
 
 /// A single datagram received from a relay server.
@@ -1578,8 +1754,10 @@ mod tests {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
         let config = Config {
             my_relay: Default::default(),
+            pool_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
+            relay_dial_socket_hook: None,
             proxy_url: None,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1623,6 +1801,7 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
+                relay_dial_socket_hook: None,
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1633,6 +1812,7 @@ mod tests {
             stop_token,
             metrics,
             my_relay: Default::default(),
+            pool_relay: Default::default(),
         };
         let task = tokio::spawn(ActiveRelayActor::new(opts).run().instrument(span));
         AbortOnDropHandle::new(task)
@@ -1988,6 +2168,7 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
+                relay_dial_socket_hook: None,
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1998,6 +2179,7 @@ mod tests {
             stop_token: CancellationToken::new(),
             metrics: Default::default(),
             my_relay: Default::default(),
+            pool_relay: Default::default(),
         };
         let mut actor = ActiveRelayActor::new(opts);
 

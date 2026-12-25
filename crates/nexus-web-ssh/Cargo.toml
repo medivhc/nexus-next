@@ -28,6 +28,9 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 getrandom = { version = "0.3", features = ["wasm_js"] }
+# 浏览器里没有 tracing subscriber，事件本来就被丢弃；release 构建关掉日志代码省体积
+# （与 nexus-web 同理，守 WebAssembly 体积预算）。
+tracing = { version = "0.1", features = ["release_max_level_off"] }
 console_error_panic_hook = "0.1"
 # russh 的加密后端 ring 在浏览器里用 getrandom 的 JS 随机源。
 ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }

@@ -504,6 +504,54 @@ impl SignedReachability {
     }
 }
 
+/// R291：公共后备中继的统一告知文案（CLI/桌面/Android 共用同一模板，平台只改变
+/// `{关闭方式}`；人类可读文本不含 home/主中继）。`platform` 为 `"android"` 时指向
+/// R285「公共中继后备」开关（不引用 CLI 旗标），其他平台给出 CLI 旗标。
+#[allow(clippy::too_many_arguments)]
+pub fn relay_fallback_notice(
+    enabled: bool,
+    has_own: bool,
+    public_count: usize,
+    platform: &str,
+    own_all_failed: bool,
+    public_took_over: bool,
+    all_unavailable: bool,
+) -> String {
+    let close = if platform == "android" {
+        "应用内「公共中继后备」开关"
+    } else {
+        "--public-relay-fallback off"
+    };
+    let count_label = if public_count == 4 {
+        "4 个 iroh 公共地区".to_string()
+    } else {
+        format!("{public_count} 个公共地区")
+    };
+    let mut text = if !enabled {
+        if has_own {
+            "公共后备中继已关闭：自建中继全部不可用时不会改走公共中继。".to_string()
+        } else {
+            "公共后备中继已关闭，且没有自建中继：中继已禁用。".to_string()
+        }
+    } else if !has_own && public_count > 0 {
+        format!("当前只使用公共中继（{count_label}）；自建中继不可用时没有其他后备，可用 {close} 关闭公共中继。")
+    } else if has_own {
+        format!(
+            "公共后备中继已开启（{count_label}）。自建中继不可用时会自动改用公共中继转发；流量端到端加密，但公共中继运营方仍能看到连接元数据（IP、时间、流量大小、节点标识）。可用 {close} 关闭。"
+        )
+    } else {
+        "公共后备中继已开启，但当前没有可用的公共中继候选。".to_string()
+    };
+    if enabled {
+        if all_unavailable {
+            text.push_str(" 当前全部中继不可用（自建与公共后备都无法连接），不会伪装在线。");
+        } else if own_all_failed && public_took_over {
+            text.push_str(" 当前自建中继全部不可用，已由公共后备接管转发。");
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     // covers: R126, R132, R133

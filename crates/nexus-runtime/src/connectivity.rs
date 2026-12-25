@@ -9,8 +9,8 @@ use nexus_core_proto::connectivity::{
 };
 use nexus_wire::connectivity::{
     ConnectivityCtl, ConnectivityCtlResponse, ConnectivityDiagnostics, ConnectivityEvent, ConnectivityRequest,
-    ConnectivityResponse, MemberRelayAdmission, PeerConnectivity, ProbeReport, ProbeStep, ReachabilityView, RelayAddSpec, RelayStatusInfo,
-    RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
+    ConnectivityResponse, MemberRelayAdmission, PeerConnectivity, ProbeReport, ProbeStep, PublicRelayFallbackStatus,
+    ReachabilityView, RelayAddSpec, RelayStatusInfo, RendezvousAddSpec, RendezvousStatusInfo, TransitReport, TransitSessionInfo,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
@@ -28,6 +28,63 @@ const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// 定期对账弥补丢失的推送；每轮只探测一小批已知成员，切换批次覆盖整个名册。
 const CONFIG_SYNC_EVERY: Duration = Duration::from_secs(10);
 const CONFIG_SYNC_FANOUT: usize = 4;
+
+/// R290：最近一次拒绝记录的来源（承担方服务端 or 发起方请求侧）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DenialScope {
+    #[default]
+    None,
+    Server,
+    Requester,
+}
+
+/// R290：发起方视角的最近一次自动转接失败原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RequesterDenial {
+    /// `transit_denied` / `no_transit_candidate` / `no_active_peer`。
+    pub category: &'static str,
+    pub detail: String,
+    pub at_ms: u64,
+}
+
+/// R290：写入发起方请求侧拒绝原因（不递增承担方计数），返回是否应记录事件
+/// （同一目标同类别/详情不重复刷事件）。
+pub(crate) fn record_requester_denial_state(
+    st: &mut ConnectivityState,
+    target: NodeId,
+    category: &'static str,
+    detail: &str,
+    now_ms: u64,
+) -> bool {
+    let duplicate = st
+        .requester_denials
+        .get(&target)
+        .is_some_and(|d| d.category == category && d.detail == detail);
+    st.last_denial = Some(format!("请求方：{detail}"));
+    st.last_denial_scope = DenialScope::Requester;
+    st.requester_denials.insert(
+        target,
+        RequesterDenial { category, detail: detail.to_string(), at_ms: now_ms },
+    );
+    !duplicate
+}
+
+/// R290：诊断中发起方拒绝原因的可读 verdict/evidence。
+pub(crate) fn requester_denial_verdict(
+    den: &RequesterDenial,
+    now_ms: u64,
+    backoff_until: Option<u64>,
+) -> (String, String) {
+    let ago_ms = now_ms.saturating_sub(den.at_ms);
+    let backoff = backoff_until
+        .filter(|until| *until > now_ms)
+        .map(|until| format!("；退避剩余 {}s", (until - now_ms).div_ceil(1000)))
+        .unwrap_or_else(|| "；等待下次评估/重试".into());
+    (
+        den.category.to_string(),
+        format!("{}（最近尝试 {ago_ms}ms 前{}）", den.detail, backoff),
+    )
+}
 
 /// 本机的转接服务设置（只在本机，不进签名配置）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +113,10 @@ pub(crate) struct ConnectivityState {
     peer_paths: HashMap<NodeId, &'static str>,
     transit_denied: u64,
     last_denial: Option<String>,
+    /// R290：`last_denial` 最近一条来自承担方服务端还是发起方请求侧。
+    last_denial_scope: DenialScope,
+    /// R290：发起方按目标记录最近拒绝原因（不递增 transit_denied 计数）。
+    requester_denials: HashMap<NodeId, RequesterDenial>,
     /// 已经记过事件的成员中继准入拒绝次数（R266）。
     relay_admission_seen: u64,
     /// 当前 home 落在公共后备中继上的集合（R268/F5）：只在状态变化时告警。
@@ -348,7 +409,16 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let _ = self.transport.set_rendezvous(&rendezvous);
         self.transport.transit_serve(serve, local.limits);
-        self.connectivity.borrow_mut().applied = Some(wanted);
+        {
+            let mut st = self.connectivity.borrow_mut();
+            st.applied = Some(wanted);
+            // R290：配置变更清理过期请求侧拒绝原因。
+            st.requester_denials.clear();
+            if st.last_denial_scope == DenialScope::Requester {
+                st.last_denial = None;
+                st.last_denial_scope = DenialScope::None;
+            }
+        }
         let revision = config.map(|c| c.revision);
         self.record_connectivity_event(
             "config.applied",
@@ -438,39 +508,98 @@ impl<T: Transport, S: System> Node<T, S> {
         let members: HashSet<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != me).collect();
         let requests_allowed = self.transit_policy().requests_allowed;
         let peers = self.transport.active_peers();
+        let active_ids: HashSet<NodeId> = peers.iter().map(|(n, _, _)| *n).collect();
         let now = self.system.now().0;
+        // R290：NEXUS_TRANSIT_AUTO=0 或策略关闭时不发任何 RPC、不改路由，只记录一次原因。
+        if !settings.enabled || !requests_allowed {
+            let missing = {
+                let mut st = self.connectivity.borrow_mut();
+                let routes = st.routes.clone();
+                st.auto.plan_missing(now, &settings, me, &active_ids, &members, &routes, 0)
+            };
+            for target in missing {
+                let detail = if !settings.enabled {
+                    "自动转接已关闭（NEXUS_TRANSIT_AUTO=0）".to_string()
+                } else {
+                    "网络策略不允许成员发起转接（requests_allowed=false）".to_string()
+                };
+                self.note_request_denial(target, "transit_denied", detail);
+                self.connectivity.borrow_mut().auto.clear_pending(target);
+            }
+            return;
+        }
         let plan = {
             let mut st = self.connectivity.borrow_mut();
             let routes = st.routes.clone();
-            let settings = crate::transit_auto::TransitAutoSettings { enabled: settings.enabled && requests_allowed, ..settings };
             st.auto.plan(now, &settings, me, &peers, &members, &routes)
         };
         for target in plan.drop {
             self.connectivity.borrow_mut().routes.remove(&target);
+            // R296：路径质量恢复后主动回收 transit（撤下转接候选地址，后续连接不再选用）。
+            self.transport.transit_release(target);
+            self.record_connectivity_event("transit.released", Some(target), Some("transit"), None, "released", Some("路径质量恢复，主动回收转接".into()));
         }
-        // R252：评估与续期并行；评估收益不达标不拨号、进冷却，拨号失败进退避，
-        // 两者都不触碰现有连接（选路是优化层，不是依赖层）。
+        // R290-A5：没有任何活跃 peer 时不发 RPC/不空转，只记录原因并释放 pending。
+        if peers.is_empty() {
+            for target in plan.missing {
+                self.note_request_denial(
+                    target,
+                    "no_active_peer",
+                    "没有活跃连接，无法发起自动转接（等待共享中继/直连恢复）".into(),
+                );
+                self.connectivity.borrow_mut().auto.clear_pending(target);
+            }
+            return;
+        }
+        // R252/R290：活跃慢路径评估、续期与无路径恢复并行；各自不触碰现有连接。
         let evals = plan.evaluate.into_iter().map(|(t, rtt)| async move {
-            (t, rtt, self.transit_auto_evaluate(t, rtt).await)
+            (t, rtt, self.transit_auto_evaluate(t, rtt, false).await)
         });
         let renews = plan.renew.into_iter().map(|(t, via)| async move {
             (t, self.transit_to(t, Some(via)).await)
         });
-        let (eval_results, renew_results) = tokio::join!(join_all(evals), join_all(renews));
+        let recovers = plan.missing.into_iter().map(|t| async move {
+            (t, self.transit_auto_evaluate(t, None, true).await)
+        });
+        let (eval_results, renew_results, recover_results) = tokio::join!(
+            join_all(evals),
+            join_all(renews),
+            join_all(recovers)
+        );
         let now = self.system.now().0;
         for (target, current_rtt, result) in eval_results {
             match result {
-                // 成功时 transit_to 已记下授权与路由。
                 Ok(true) => {}
                 Ok(false) => {
                     let mut st = self.connectivity.borrow_mut();
                     let settings = st.auto_settings;
                     st.auto.evaluated_no_benefit(now, &settings, target, current_rtt);
                 }
-                Err(_) => {
+                Err(e) => {
                     let mut st = self.connectivity.borrow_mut();
                     let settings = st.auto_settings;
                     st.auto.dial_failed(now, &settings, target);
+                    if e.code == ErrorCode::Denied || e.message.contains("拒绝") || e.message.contains("排队") || e.message.contains("软上限") {
+                        st.auto.note_shared_denial(now, &settings);
+                    }
+                }
+            }
+        }
+        for (target, result) in recover_results {
+            match result {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut st = self.connectivity.borrow_mut();
+                    let settings = st.auto_settings;
+                    st.auto.evaluated_no_benefit(now, &settings, target, None);
+                }
+                Err(e) => {
+                    let mut st = self.connectivity.borrow_mut();
+                    let settings = st.auto_settings;
+                    st.auto.dial_failed(now, &settings, target);
+                    if e.code == ErrorCode::Denied || e.message.contains("拒绝") || e.message.contains("排队") || e.message.contains("软上限") {
+                        st.auto.note_shared_denial(now, &settings);
+                    }
                 }
             }
         }
@@ -481,6 +610,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     st.auto.renew_failed(target);
                     st.routes.remove(&target);
                 }
+                self.transport.transit_release(target);
                 self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "renew_failed", Some(e.message.clone()));
             }
         }
@@ -585,7 +715,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Some("relay"),
                 Some(url.clone()),
                 "unexpected",
-                Some("当前 home 是公共后备中继，不在下发的自有中继池里；请检查私有中继健康或连接配置下发".into()),
+                Some("自建中继全部不可用，公共后备接管（公共后备档低于自有候选；自有恢复后新路径回自有优先档）".into()),
             );
         }
         for url in old_unexpected_relay.difference(&unexpected_relay) {
@@ -600,23 +730,10 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         self.connectivity.borrow_mut().unexpected_relay = unexpected_relay;
         let home_changed = home != old_home && !home.is_empty() && !old_home.is_empty();
-        if home != old_home && !home.is_empty() {
-            self.record_connectivity_event(
-                "relay.home.changed",
-                None,
-                Some("relay"),
-                home.iter().next().cloned(),
-                "changed",
-                Some(format!("{} → {}", old_home.iter().cloned().collect::<Vec<_>>().join(","), home.iter().cloned().collect::<Vec<_>>().join(","))),
-            );
-        }
-        for url in unhealthy.difference(&old_unhealthy) {
-            let detail = runtime.iter().find(|r| &r.url == url).and_then(|r| r.last_error.clone());
-            self.record_connectivity_event("relay.candidate.unhealthy", None, Some("relay"), Some(url.clone()), "failed", detail);
-        }
-        for url in old_unhealthy.difference(&unhealthy) {
-            self.record_connectivity_event("relay.candidate.recovered", None, Some("relay"), Some(url.clone()), "recovered", None);
-        }
+        // R289：`relay.home.changed` 事件类型保留于 wire/JSON 兼容，但池/故障路径不再发出
+        // （内部无用户可见 home 单点）；候选 unhealthy/recovered 只由传输层状态迁移各记一次，
+        // 这里不再从运行时快照重复合成，避免同一迁移双事件。
+        let _ = (&old_unhealthy, &unhealthy);
         let rv = self.transport.rendezvous_runtime();
         let down: BTreeSet<String> = rv
             .iter()
@@ -983,8 +1100,22 @@ impl<T: Transport, S: System> Node<T, S> {
             let mut st = self.connectivity.borrow_mut();
             st.transit_denied += 1;
             st.last_denial = Some(why.to_string());
+            st.last_denial_scope = DenialScope::Server;
         }
         self.record_connectivity_event("transit.denied", Some(peer), Some("transit"), None, "denied", Some(why.to_string()));
+    }
+
+    /// R290：记录发起方请求侧拒绝原因。不递增承担方 `transit_denied` 计数；
+    /// 同一目标同类别/详情不重复刷事件（同一退避/冷却窗口最多一条）。
+    fn note_request_denial(&self, target: NodeId, category: &'static str, detail: String) {
+        let now = self.system.now().0;
+        let emit = {
+            let mut st = self.connectivity.borrow_mut();
+            record_requester_denial_state(&mut st, target, category, &detail, now)
+        };
+        if emit {
+            self.record_connectivity_event("transit.denied", Some(target), Some("transit"), Some(target.short()), category, Some(detail));
+        }
     }
 
     /// 转接节点：验证请求方、目标、网络归属、管理策略和本机设置，签发短期凭证。
@@ -1011,6 +1142,18 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let ttl_ms = ttl_ms.clamp(1_000, TRANSIT_CAPABILITY_MAX_TTL_MS);
         if let Err(e) = self.transport.transit_authorize(peer, target, ttl_ms) {
+            if e.kind() == io::ErrorKind::WouldBlock || e.to_string().contains("排队") {
+                // R296：软上限排队不是拒绝，不递增 denied、不发 transit.denied 风暴。
+                self.record_connectivity_event(
+                    "transit.queued",
+                    Some(peer),
+                    Some("transit"),
+                    Some(target.short()),
+                    "queued",
+                    Some(e.to_string()),
+                );
+                return Response::Error(err(ErrorCode::Unreachable, e.to_string()));
+            }
             return deny(&e.to_string());
         }
         let Ok(key) = self.device_key() else { return Response::Error(internal("读不到本机设备密钥")) };
@@ -1091,7 +1234,9 @@ impl<T: Transport, S: System> Node<T, S> {
         let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机没有根"))?;
         if let Some(cfg) = self.connectivity_config() {
             if !cfg.transit_policy.requests_allowed {
-                return Err(err(ErrorCode::Denied, "网络策略不允许成员发起转接"));
+                let msg = "网络策略不允许成员发起转接";
+                self.note_request_denial(target, "transit_denied", msg.to_string());
+                return Err(err(ErrorCode::Denied, msg));
             }
         }
         let candidates: Vec<NodeId> = match via {
@@ -1112,6 +1257,7 @@ impl<T: Transport, S: System> Node<T, S> {
         &self,
         target: NodeId,
         current_rtt: Option<u32>,
+        recovery: bool,
     ) -> Result<bool, WireError> {
         let roster = self.roster().ok_or_else(|| err(ErrorCode::InvalidState, "本机还没有加入任何网络"))?;
         let root = self.trust.borrow().root.ok_or_else(|| err(ErrorCode::InvalidState, "本机没有根"))?;
@@ -1121,12 +1267,33 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         let settings = self.connectivity.borrow().auto_settings;
-        let ranked: Vec<(NodeId, Option<u32>)> = self
-            .transit_candidates(target, &roster, &root)
-            .await
+        let all_candidates = self.transit_candidates(target, &roster, &root).await;
+        if all_candidates.is_empty() {
+            let active_peers = self.transport.active_peers();
+            if active_peers.is_empty() {
+                self.note_request_denial(
+                    target,
+                    "no_active_peer",
+                    "没有活跃连接，无法发起自动转接（等待共享中继/直连恢复）".into(),
+                );
+            } else {
+                self.note_request_denial(
+                    target,
+                    "no_transit_candidate",
+                    "没有可用的共同邻居通告目标（无转接候选）".into(),
+                );
+            }
+            return Ok(false);
+        }
+        let ranked: Vec<(NodeId, Option<u32>)> = all_candidates
             .into_iter()
             .filter(|(_, predicted)| {
-                crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, *predicted)
+                crate::transit_auto::TransitAuto::auto_candidate_allowed(
+                    recovery,
+                    &settings,
+                    current_rtt,
+                    *predicted,
+                )
             })
             .collect();
         if ranked.is_empty() {
@@ -1136,16 +1303,17 @@ impl<T: Transport, S: System> Node<T, S> {
             ranked.iter().copied().collect();
         let candidates: Vec<NodeId> = ranked.into_iter().map(|(n, _)| n).collect();
         let (via, udp) = self.transit_dial_candidates(target, candidates, true, &root).await?;
-        // R252：收益门按 UDP 数据面预测；实际只通可靠流时带 +50ms 选择器
-        // 惩罚复核，复核不达标说明这条路径对当前路径选不上——回收本机
-        // 路由记录并按无收益冷却，避免周期性重拨同一候选（via 名额靠
-        // 授权 TTL 释放，路径留在连接里作后备、不断联）。
-        if !udp {
+        // R252：活跃慢路径的收益门按 UDP 数据面预测；无路径恢复（R290）不套收益门，
+        // 也不因只通可靠流而回收刚建立的路由。
+        if !recovery && !udp {
             let predicted = predicted_of.get(&via).copied().flatten().map(|p| p.saturating_add(50));
             if !crate::transit_auto::predicted_benefit_ok(&settings, current_rtt, predicted) {
-                let mut st = self.connectivity.borrow_mut();
-                st.routes.remove(&target);
-                st.auto.renew_failed(target);
+                {
+                    let mut st = self.connectivity.borrow_mut();
+                    st.routes.remove(&target);
+                    st.auto.renew_failed(target);
+                }
+                self.transport.transit_release(target);
                 return Ok(false);
             }
         }
@@ -1163,7 +1331,13 @@ impl<T: Transport, S: System> Node<T, S> {
         root: &PublicKey,
     ) -> Result<(NodeId, bool), WireError> {
         if candidates.is_empty() {
-            return Err(err(ErrorCode::Unreachable, "没有可以承担转接、且当前连着目标的共同邻居（可达性通告为空或已过期）"));
+            let (category, detail) = if self.transport.active_peers().is_empty() {
+                ("no_active_peer", "没有活跃连接，无法发起转接（等待共享中继/直连恢复）".to_string())
+            } else {
+                ("no_transit_candidate", "没有可以承担转接、且当前连着目标的共同邻居（可达性通告为空或已过期）".to_string())
+            };
+            self.note_request_denial(target, category, detail.clone());
+            return Err(err(ErrorCode::Unreachable, detail));
         }
         let count = candidates.len();
         let mut last = None;
@@ -1211,7 +1385,8 @@ impl<T: Transport, S: System> Node<T, S> {
             return Ok((b, false));
         }
         let e = last.unwrap_or_else(|| err(ErrorCode::Unreachable, "转接失败"));
-        self.record_connectivity_event("transit.denied", Some(target), Some("transit"), None, "denied", Some(e.message.clone()));
+        let detail = format!("转接请求被拒绝或不可达：{}", e.message);
+        self.note_request_denial(target, "transit_denied", detail);
         Err(e)
     }
 
@@ -1219,8 +1394,19 @@ impl<T: Transport, S: System> Node<T, S> {
         {
             let at = self.system.now().0;
             let mut st = self.connectivity.borrow_mut();
+            let is_new = !st.routes.contains_key(&target);
+            let settings = st.auto_settings;
             st.routes.insert(target, via);
             st.auto.granted(at, target, via, granted_ttl);
+            if is_new {
+                st.auto.note_new_establishment(at, &settings, target);
+            }
+            // R290：成功建立后清理该目标的过期拒绝原因。
+            st.requester_denials.remove(&target);
+            if st.requester_denials.is_empty() && st.last_denial_scope == DenialScope::Requester {
+                st.last_denial = None;
+                st.last_denial_scope = DenialScope::None;
+            }
         }
         let detail = if udp { "UDP 数据面" } else { "可靠流" };
         self.record_connectivity_event("transit.established", Some(target), Some("transit"), Some(via.short()), "established", Some(detail.into()));
@@ -1228,16 +1414,21 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 自动选转接节点：向在线的其他设备查询与目标相关的可达性通告，验证签名和有效期。
     async fn transit_candidates(&self, target: NodeId, roster: &Roster, root: &PublicKey) -> Vec<(NodeId, Option<u32>)> {
-        let others: Vec<NodeId> = roster.devices.iter().map(|d| d.node_id).filter(|n| *n != self.me() && *n != target).collect();
+        // R290：只向本机当前活跃连通的成员查询，离线成员不空等超时；单成员查询超时 3s。
+        let local_rtt: HashMap<NodeId, Option<u32>> = self.transport.active_peers().into_iter().map(|(n, _, rtt)| (n, rtt)).collect();
+        let others: Vec<NodeId> = roster
+            .devices
+            .iter()
+            .map(|d| d.node_id)
+            .filter(|n| *n != self.me() && *n != target && local_rtt.contains_key(n))
+            .collect();
         let results = join_all(others.iter().map(|b| async move {
             let body = Request::Connectivity(ConnectivityRequest::Reachability { target: Some(target) });
-            let r = tokio::time::timeout(Duration::from_secs(5), self.request_once(*b, Proto::Rpc, Principal::Device, body)).await;
+            let r = tokio::time::timeout(Duration::from_secs(3), self.request_once(*b, Proto::Rpc, Principal::Device, body)).await;
             (*b, r)
         }))
         .await;
         let now = self.system.now();
-        // 本机到各候选的往返（R184）：按「本机→候选」+「候选→目标」之和选最近的。
-        let local_rtt: HashMap<NodeId, Option<u32>> = self.transport.active_peers().into_iter().map(|(n, _, rtt)| (n, rtt)).collect();
         let mut out: Vec<(NodeId, Option<u32>, Option<u32>)> = Vec::new();
         for (b, r) in results {
             if let Ok(Ok((Response::Connectivity(ConnectivityResponse::Reachability(Some(ad))), _))) = r {
@@ -1267,10 +1458,19 @@ impl<T: Transport, S: System> Node<T, S> {
         let transit = self.transit_report();
         let active: HashMap<NodeId, (&'static str, Option<u32>)> =
             self.transport.active_peers().into_iter().map(|(n, k, r)| (n, (k, r))).collect();
-        // 非 home 的公共后备没有连接状态，不计入「全部中继不可达」的判定。
-        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable && (r.source != "public" || r.home)).all(|r| !r.connected && r.last_error.is_some());
+        // R288：所有可拨号候选（含公共后备）都有真实连接状态。
+        let relay_down = !relays.is_empty() && relays.iter().filter(|r| r.dialable).all(|r| !r.connected && r.last_error.is_some());
         let rendezvous_down = !rendezvous.is_empty() && rendezvous.iter().all(|r| r.last_error.is_some() && r.last_ok.is_none());
         let no_iface = self.transport.has_interfaces() && interfaces.iter().all(|i| i.trim_end().ends_with(' ') || !i.contains('.'));
+        let (last_denial, last_denial_scope, routes_snapshot, requester_denials, backoff_until) = {
+            let st = self.connectivity.borrow();
+            let requester_denials = st.requester_denials.clone();
+            let backoff_until: HashMap<NodeId, u64> = requester_denials
+                .keys()
+                .filter_map(|n| st.auto.backoff_until(*n).map(|until| (*n, until)))
+                .collect();
+            (st.last_denial.clone(), st.last_denial_scope, st.routes.clone(), requester_denials, backoff_until)
+        };
         let peers = self
             .roster()
             .map(|r| r.devices)
@@ -1290,8 +1490,21 @@ impl<T: Transport, S: System> Node<T, S> {
                     ("relay_unreachable".into(), "对端公布的中继在本机都有失败记录".into())
                 } else if rendezvous_down {
                     ("rendezvous_unreachable".into(), "碰头服务全部不可达：短加入码不可用，已有连接不受影响".into())
-                } else if self.connectivity.borrow().last_denial.is_some() && self.connectivity.borrow().routes.contains_key(&d.node_id) {
-                    ("transit_unauthorized".into(), "转接被拒绝".into())
+                } else if last_denial_scope == DenialScope::Server
+                    && last_denial.is_some()
+                    && routes_snapshot.contains_key(&d.node_id)
+                {
+                    (
+                        "transit_unauthorized".into(),
+                        format!("转接被拒绝（承担方记录）：{}", last_denial.as_deref().unwrap_or("")),
+                    )
+                } else if let Some(den) = requester_denials.get(&d.node_id) {
+                    requester_denial_verdict(den, now.0, backoff_until.get(&d.node_id).copied())
+                } else if active.is_empty() {
+                    (
+                        "no_active_peer".into(),
+                        "本机没有任何活跃连接，无法自动转接（等待共享中继/直连恢复）".into(),
+                    )
                 } else {
                     ("unknown".into(), "证据不足：当前没有到它的活跃连接，单次失败不能断言对端宕机".into())
                 };
@@ -1320,6 +1533,69 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
+    fn public_relay_fallback_status(&self) -> PublicRelayFallbackStatus {
+        let enabled = self.transport.public_relay_fallback_enabled();
+        let configured: Vec<String> = self.transport.public_relay_fallback_urls();
+        let relays = self.relay_status_list();
+        let own: Vec<&RelayStatusInfo> = relays
+            .iter()
+            .filter(|r| r.dialable && r.source != "public")
+            .collect();
+        let public: Vec<&RelayStatusInfo> = relays
+            .iter()
+            .filter(|r| r.dialable && r.source == "public")
+            .collect();
+        let own_all_failed = !own.is_empty() && own.iter().all(|r| !r.connected && r.last_error.is_some());
+        let active_public: Vec<String> = public.iter().filter(|r| r.connected).map(|r| r.url.clone()).collect();
+        let public_took_over = own_all_failed && !active_public.is_empty();
+        let all_unavailable = !relays.is_empty()
+            && relays
+                .iter()
+                .filter(|r| r.dialable)
+                .all(|r| !r.connected && r.last_error.is_some());
+        let public_count = if configured.is_empty() { public.len() } else { configured.len() };
+        let notice = if !enabled && own.is_empty() && public.is_empty() {
+            nexus_core_proto::connectivity::relay_fallback_notice(false, false, 0, "cli", false, false, false)
+        } else if !enabled && own.is_empty() && !public.is_empty() {
+            // 关闭开关只停自动注入，不抹掉显式 default / 显式公共 URL。
+            format!(
+                "公共后备中继已关闭：显式指定的公共中继仍生效（当前 {} 个公共中继候选）。",
+                public.len()
+            )
+        } else if !enabled {
+            nexus_core_proto::connectivity::relay_fallback_notice(
+                false,
+                !own.is_empty(),
+                public_count,
+                "cli",
+                own_all_failed,
+                public_took_over,
+                all_unavailable,
+            )
+        } else {
+            nexus_core_proto::connectivity::relay_fallback_notice(
+                true,
+                !own.is_empty(),
+                public_count,
+                "cli",
+                own_all_failed,
+                public_took_over,
+                all_unavailable,
+            )
+        };
+        PublicRelayFallbackStatus {
+            enabled,
+            public_urls: public_count,
+            configured_public_urls: configured,
+            active_public_urls: active_public,
+            own_candidates: own.len(),
+            own_all_failed,
+            public_took_over,
+            all_unavailable,
+            notice,
+        }
+    }
+
     fn transit_report(&self) -> TransitReport {
         let cfg = self.connectivity_config();
         let st = self.connectivity.borrow();
@@ -1344,6 +1620,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 .collect(),
             denied: st.transit_denied,
             last_denial: st.last_denial.clone(),
+            queued: self.transport.transit_queued(),
         }
     }
 
@@ -1375,7 +1652,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     scope: c.scope,
                     insecure: c.insecure,
                     priority: c.priority,
-                    source: "config".into(),
+                    source: if rt.is_some_and(|r| r.fallback) { "public".into() } else { "config".into() },
                     served_by: c.served_by.map(name),
                     dialable: excluded.is_none(),
                     excluded,
@@ -1576,6 +1853,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             ConnectivityCtl::RelayList => ok(ConnectivityCtlResponse::Relays(self.relay_status_list())),
             ConnectivityCtl::MemberRelayStatus => ok(ConnectivityCtlResponse::MemberRelay(self.transport.member_relay_admission())),
+            ConnectivityCtl::PublicRelayFallbackStatus => ok(ConnectivityCtlResponse::PublicRelayFallback(self.public_relay_fallback_status())),
             ConnectivityCtl::RelayProbe { target } => {
                 let cfg = self.connectivity_config();
                 let cand = cfg.as_ref().and_then(|c| c.relay(&target).cloned());
@@ -2129,4 +2407,34 @@ mod unexpected_relay_tests {
         let public_idle = rt("https://euw1.relay.iroh.network/", false, true, false);
         assert!(unexpected_home_relays(&[own, public_idle]).is_empty());
     }
+
+    // covers: R290 F290-2
+    #[test]
+    fn requester_denial_is_visible_and_does_not_increment_server_counter() {
+        let mut st = ConnectivityState::default();
+        let target = NodeId([2; 32]);
+        assert!(record_requester_denial_state(
+            &mut st,
+            target,
+            "no_transit_candidate",
+            "没有可用的共同邻居通告目标",
+            100
+        ));
+        assert_eq!(st.transit_denied, 0, "发起方写入不递增承担方拒绝计数");
+        assert_eq!(st.last_denial_scope, DenialScope::Requester);
+        assert!(st.last_denial.as_deref().unwrap().starts_with("请求方："));
+        assert_eq!(st.requester_denials.get(&target).unwrap().category, "no_transit_candidate");
+        assert!(
+            !record_requester_denial_state(&mut st, target, "no_transit_candidate", "没有可用的共同邻居通告目标", 200),
+            "同一原因不重复刷事件"
+        );
+        assert!(record_requester_denial_state(&mut st, target, "no_active_peer", "没有活跃连接", 300));
+        let (verdict, evidence) = requester_denial_verdict(st.requester_denials.get(&target).unwrap(), 1_300, Some(31_300));
+        assert_eq!(verdict, "no_active_peer");
+        assert!(evidence.contains("最近尝试 1000ms 前") && evidence.contains("退避剩余 30s"), "{evidence}");
+        let (verdict, evidence) = requester_denial_verdict(st.requester_denials.get(&target).unwrap(), 1_300, None);
+        assert_eq!(verdict, "no_active_peer");
+        assert!(evidence.contains("等待下次评估/重试"), "{evidence}");
+    }
+
 }

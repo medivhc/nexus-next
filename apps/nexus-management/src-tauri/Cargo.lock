@@ -87,6 +87,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -117,6 +118,12 @@ checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
  "alloc-no-stdlib",
 ]
+
+[[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
@@ -449,6 +456,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "blahaj"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "487933050478214ae28623a5095231bce28713322e85e32d30fce4e760c96f3a"
+dependencies = [
+ "hashbrown 0.17.2",
+ "rand",
+ "zeroize",
 ]
 
 [[package]]
@@ -2439,6 +2457,8 @@ version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash",
 ]
 
@@ -2642,7 +2662,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -3011,9 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "iroh-relay"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffa03fd9a865148bd5d2f4a617232bcb77cf23956da50ef4f8204d6772f72c79"
+version = "1.4.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -3933,7 +3951,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexus-cli"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "chrono",
  "clap",
@@ -3955,16 +3973,20 @@ dependencies = [
  "nexus-net-core",
  "nexus-runtime",
  "nexus-sys-real",
+ "nexus-web-core",
  "nexus-wire",
  "nix 0.31.4",
  "qrcode",
+ "ring",
  "russh",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-rustls-acme",
@@ -3977,9 +3999,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-core-proto"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
+ "aes-gcm 0.11.1",
  "argon2",
+ "base64 0.22.1",
  "blake3",
  "ed25519-dalek",
  "p256 0.13.2",
@@ -3991,7 +4015,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-drive-core"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -4001,19 +4025,22 @@ dependencies = [
 
 [[package]]
 name = "nexus-fabric"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "nexus-core-proto",
  "nexus-wire",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "nexus-fabric-iroh"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
+ "blake3",
  "futures-util",
+ "getrandom 0.3.4",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -4021,6 +4048,8 @@ dependencies = [
  "iroh-base",
  "iroh-dns",
  "iroh-relay",
+ "n0-error",
+ "n0-future",
  "n0-watcher",
  "nexus-core-proto",
  "nexus-fabric",
@@ -4031,6 +4060,7 @@ dependencies = [
  "postcard",
  "rustls",
  "rustls-pki-types",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
@@ -4050,18 +4080,22 @@ dependencies = [
 
 [[package]]
 name = "nexus-net-core"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "des",
  "serde",
  "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]
 name = "nexus-runtime"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
+ "aes-gcm 0.11.1",
+ "blahaj",
  "futures-util",
+ "hkdf",
  "nexus-core-proto",
  "nexus-drive-core",
  "nexus-fabric",
@@ -4069,14 +4103,17 @@ dependencies = [
  "nexus-sys",
  "nexus-term-proto",
  "nexus-wire",
+ "p256 0.14.0",
  "postcard",
+ "rand",
  "serde",
+ "sha2 0.11.3",
  "tokio",
 ]
 
 [[package]]
 name = "nexus-sys"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "nexus-core-proto",
  "nexus-term-proto",
@@ -4085,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sys-real"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "getrandom 0.3.4",
  "nexus-core-proto",
@@ -4100,15 +4137,29 @@ dependencies = [
 
 [[package]]
 name = "nexus-term-proto"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "serde",
  "vt100",
 ]
 
 [[package]]
+name = "nexus-web-core"
+version = "0.6.12"
+dependencies = [
+ "futures-util",
+ "n0-future",
+ "nexus-core-proto",
+ "nexus-drive-core",
+ "nexus-fabric",
+ "nexus-net-core",
+ "nexus-wire",
+ "tokio",
+]
+
+[[package]]
 name = "nexus-wire"
-version = "0.6.1"
+version = "0.6.12"
 dependencies = [
  "nexus-core-proto",
  "nexus-net-core",
@@ -6878,6 +6929,19 @@ dependencies = [
  "dunce",
  "embed-resource",
  "toml",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.3.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

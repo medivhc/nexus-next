@@ -2398,8 +2398,6 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e5589e7c1475700686603a970275687f760df853bc6525c7eb1347aa31d7230"
 dependencies = [
  "blake3",
  "bytes",
@@ -3215,6 +3213,8 @@ dependencies = [
  "iroh-base",
  "iroh-dns",
  "iroh-relay",
+ "n0-error",
+ "n0-future",
  "n0-watcher",
  "nexus-core-proto",
  "nexus-fabric",
@@ -3434,6 +3434,7 @@ dependencies = [
  "nexus-wire",
  "serde_json",
  "tokio",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
@@ -3464,6 +3465,7 @@ dependencies = [
  "ring",
  "russh",
  "tokio",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]

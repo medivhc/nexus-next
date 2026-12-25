@@ -198,6 +198,10 @@ struct Tasks {
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
     nexus_relay_assist: n0_watcher::Watchable<NexusRelayAssist>,
+    /// NEXUS (R288/R291): configured healthy pool relays that get a QUIC
+    /// path opened on every connection (public fallback stays pinned at
+    /// the relay layer only and is not in this set).
+    nexus_pool_path_relays: n0_watcher::Watchable<Vec<RelayUrl>>,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -215,6 +219,13 @@ impl RemoteMap {
         &self, standby: Option<iroh_base::RelayUrl>, hot_home: Option<iroh_base::RelayUrl>, failed: Vec<iroh_base::RelayUrl>,
     ) {
         let _ = self.tasks.nexus_relay_assist.set(NexusRelayAssist { standby, hot_home, failed });
+    }
+
+    /// NEXUS (R288/R291): share the pool path relays with remote-state
+    /// actors so every connection opens paths on configured healthy pool
+    /// relays, independent of which single relay is the home relay.
+    pub(super) fn set_nexus_pool_path_relays(&self, relays: Vec<RelayUrl>) {
+        let _ = self.tasks.nexus_pool_path_relays.set(relays);
     }
 
     /// Creates a new [`RemoteMap`].
@@ -238,6 +249,7 @@ impl RemoteMap {
                 poll_cleanup_waker: None,
                 path_selector,
                 nexus_relay_assist: n0_watcher::Watchable::new(NexusRelayAssist::default()),
+                nexus_pool_path_relays: n0_watcher::Watchable::new(Vec::new()),
                 span,
             },
         }
@@ -401,6 +413,7 @@ impl Tasks {
             self.address_lookup.clone(),
             self.path_selector.clone(),
             self.nexus_relay_assist.watch(),
+            self.nexus_pool_path_relays.watch(),
         )
         .start(
             initial_msgs,

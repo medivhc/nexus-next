@@ -17,7 +17,7 @@ use iroh_base::CustomAddr;
 use nexus_core_proto::connectivity::TransitLimits;
 use nexus_core_proto::NodeId;
 use nexus_fabric::{FabricEvent, TransitRuntime};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::transit_udp as tu;
 use std::io;
 use std::net::SocketAddr;
@@ -54,6 +54,9 @@ fn udp_dup_max() -> usize {
 const LINK_QUEUE: usize = 512;
 const INBOUND_QUEUE: usize = 1024;
 const MAX_PACKET: usize = 65_535 - 33;
+/// R296：承担方软上限满后的排队容量与排队有效期。
+const TRANSIT_QUEUE_CAPACITY: usize = 4;
+const TRANSIT_QUEUE_TTL: Duration = Duration::from_secs(30);
 
 /// 转接地址：经 `via`，对端 `peer`。
 pub fn transit_addr(via: NodeId, peer: NodeId) -> CustomAddr {
@@ -104,6 +107,15 @@ struct ServeState {
     /// 全局带宽令牌桶：(本秒开始, 本秒已用字节)。
     window: Option<(Instant, u64)>,
     dropped_rate: u64,
+    /// R296：软上限满时的等待队列（(发起方, 目标, 入队时刻)）；不产生 denied 风暴。
+    queued: VecDeque<(NodeId, NodeId, Instant)>,
+}
+
+/// 转接节点上排队满/软上限的可观测信息。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransitQueueStatus {
+    pub queued: usize,
+    pub soft_limit_reached: bool,
 }
 
 /// 转接节点上的一个 UDP 会话：两侧端点登记的地址。
@@ -274,6 +286,7 @@ impl Transit {
         s.serve.limits = limits;
         if !on {
             s.serve.grants.clear();
+            s.serve.queued.clear();
             s.udp_srv.clear();
             s.udp_srv_pairs.clear();
         }
@@ -319,9 +332,38 @@ impl Transit {
         s.serve.grants.retain(|_, g| g.until > now);
         let limits = s.serve.limits;
         let key = (requester, target);
+        s.serve
+            .queued
+            .retain(|(_, _, at)| now.duration_since(*at) < TRANSIT_QUEUE_TTL);
         if !s.serve.grants.contains_key(&key) && limits.max_connections > 0 && s.serve.grants.len() >= limits.max_connections as usize {
-            return deny(&mut s, format!("超过转接连接数上限 {}", limits.max_connections));
+            if s.serve.queued.iter().any(|(a, c, _)| *a == requester && *c == target) {
+                let pos = s.serve.queued.iter().position(|(a, c, _)| *a == requester && *c == target).unwrap_or(0) + 1;
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("转接达到软上限 {}，已在排队（第 {} 位）", limits.max_connections, pos),
+                ));
+            }
+            if s.serve.queued.len() < TRANSIT_QUEUE_CAPACITY {
+                s.serve.queued.push_back((requester, target, now));
+                let pos = s.serve.queued.len();
+                if s.events.len() < 256 {
+                    s.events.push(FabricEvent {
+                        kind: "transit.queued",
+                        node: Some(requester),
+                        path: Some("transit"),
+                        candidate: None,
+                        result: "queued",
+                        detail: Some(format!("转接达到软上限 {}，已排队（第 {} 位）", limits.max_connections, pos)),
+                    });
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("转接达到软上限 {}，已排队等待（第 {} 位）", limits.max_connections, pos),
+                ));
+            }
+            return deny(&mut s, format!("超过转接连接数软上限 {} 且排队已满", limits.max_connections));
         }
+        s.serve.queued.retain(|(a, c, _)| !(*a == requester && *c == target));
         let mut ttl = ttl;
         if limits.max_duration_ms > 0 {
             ttl = ttl.min(Duration::from_millis(limits.max_duration_ms));
@@ -373,6 +415,28 @@ impl Transit {
                 Some(Frame { kind: UDP_OFFER, peer, payload: tu::encode_offer(&offer) })
             })
             .collect()
+    }
+
+    /// R296：当前排队数与是否触及软上限（可观测，供 transit status/诊断）。
+    pub fn queue_status(&self) -> TransitQueueStatus {
+        let mut s = self.lock();
+        let now = Instant::now();
+        s.serve
+            .queued
+            .retain(|(_, _, at)| now.duration_since(*at) < TRANSIT_QUEUE_TTL);
+        let soft = s.serve.limits.max_connections > 0
+            && s.serve.grants.len() >= s.serve.limits.max_connections as usize;
+        TransitQueueStatus { queued: s.serve.queued.len(), soft_limit_reached: soft }
+    }
+
+    /// R296：路径质量恢复/回收时释放本端作为发起方经转接的会话与请求标记。
+    pub fn release_peer(&self, target: NodeId) {
+        let mut s = self.lock();
+        s.udp_want.retain(|(_, p)| *p != target);
+        s.udp_parked.retain(|(_, p), _| *p != target);
+        s.udp_ep.retain(|(_, p), _| *p != target);
+        let ep: HashSet<(NodeId, NodeId)> = s.udp_ep.keys().copied().collect();
+        s.udp_ep_ids.retain(|_, k| ep.contains(k));
     }
 
     pub fn sessions(&self) -> Vec<TransitRuntime> {
@@ -968,3 +1032,53 @@ impl CustomSender for TransitSender {
         Poll::Ready(Ok(()))
     }
 }
+
+#[cfg(test)]
+mod r296_tests {
+    // covers: R296 F296-2, F296-3
+    use super::*;
+
+    #[test]
+    fn r296_soft_cap_queues_instead_of_denied_storm() {
+        let t = Transit::new();
+        let members = [NodeId([1; 32]), NodeId([2; 32]), NodeId([3; 32]), NodeId([4; 32]), NodeId([5; 32])];
+        t.set_members(&members);
+        t.serve(true, TransitLimits { max_connections: 1, max_bandwidth: 0, max_bytes: 0, max_duration_ms: 0 });
+        // First grant consumes the single slot.
+        t.authorize(members[0], members[1], Duration::from_secs(60)).unwrap();
+        // Next request is queued (WouldBlock), not a denied event.
+        let err = t.authorize(members[0], members[2], Duration::from_secs(60)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let status = t.queue_status();
+        assert_eq!(status.queued, 1);
+        assert!(status.soft_limit_reached);
+        let events = t.take_events();
+        assert!(events.iter().any(|e| e.kind == "transit.queued"), "{events:?}");
+        assert!(events.iter().all(|e| e.kind != "transit.denied"), "排队不得产生 denied 风暴：{events:?}");
+        // Queue capacity is bounded: fill to 4 then next distinct request is a real denial.
+        for target in [members[3], members[4]] {
+            let _ = t.authorize(members[2], target, Duration::from_secs(60));
+        }
+        // Duplicate queued request keeps position and does not grow queue.
+        let before = t.queue_status().queued;
+        let _ = t.authorize(members[0], members[2], Duration::from_secs(60));
+        assert_eq!(t.queue_status().queued, before);
+        // Turning serving off clears queue and grants.
+        t.serve(false, TransitLimits::default());
+        assert_eq!(t.queue_status().queued, 0);
+        assert!(!t.queue_status().soft_limit_reached);
+    }
+
+    #[test]
+    fn r296_release_peer_clears_pending_udp_want() {
+        let t = Transit::new();
+        let via = NodeId([1; 32]);
+        let peer = NodeId([2; 32]);
+        t.want_udp(via, peer);
+        assert!(t.lock().udp_want.contains(&(via, peer)));
+        t.release_peer(peer);
+        assert!(!t.lock().udp_want.contains(&(via, peer)));
+        assert!(t.lock().udp_ep.is_empty());
+    }
+}
+

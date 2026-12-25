@@ -2442,6 +2442,9 @@ pub struct StatusReport {
     /// （同 R148 `profile`；`nexus doctor` 会指出版本不一致）。
     #[serde(default)]
     pub last_seen: Option<Timestamp>,
+    /// R294：在线但探针超时、仍有活跃选中路径与近期接收增长（降级在线，不判离线）。
+    #[serde(default)]
+    pub degraded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2842,6 +2845,7 @@ mod tests {
                 role: None,
                 profile: None,
                 last_seen: Some(Timestamp(42)),
+                degraded: false,
             },
             is_self: false,
         }]);
@@ -2865,6 +2869,7 @@ mod tests {
                 role: None,
                 profile: None,
                 last_seen: None,
+                degraded: false,
             },
             is_self,
         };

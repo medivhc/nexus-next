@@ -218,6 +218,17 @@ pub trait Transport {
         let _ = peer;
         false
     }
+    /// R294：到 `node` 的当前选中路径已接收字节数（没有活跃选中路径时 None）。
+    /// 运行时在 peer 探针超时时用它判断「选中路径仍活跃、rx 在增长」的 degraded 状态。
+    fn peer_rx_bytes(&self, _node: NodeId) -> Option<u64> {
+        None
+    }
+    /// R296：承担方软上限排队数（默认 0）。
+    fn transit_queued(&self) -> u32 {
+        0
+    }
+    /// R296：路径质量恢复/主动回收时撤下到 `target` 的转接候选地址与端点会话。
+    fn transit_release(&self, _target: NodeId) {}
     /// 到 `node` 的连接现在的路径（M5.1）。没有连接时为空；不区分路径的传输（仿真）给出一条。
     fn paths(&self, node: NodeId) -> Vec<nexus_wire::PathInfo> {
         let _ = node;
@@ -333,6 +344,14 @@ pub trait Transport {
     }
     /// 本机各中继的运行时状态。
     fn relay_runtime(&self) -> Vec<RelayRuntime> {
+        Vec::new()
+    }
+    /// R291：公共中继后备开关当前是否开启（默认 on，可 CLI/env/Android 显式关闭）。
+    fn public_relay_fallback_enabled(&self) -> bool {
+        true
+    }
+    /// R291：生效的公共后备中继 URL 列表（规范化后的唯一来源）。
+    fn public_relay_fallback_urls(&self) -> Vec<String> {
         Vec::new()
     }
     /// 本机成员中继（`--serve-relay`）的准入统计（R266，F6③）。不提供成员中继的传输为零值。

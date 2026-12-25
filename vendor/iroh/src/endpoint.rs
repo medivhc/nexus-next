@@ -121,6 +121,30 @@ use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
 pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
 
+/// NEXUS: R292 中继拨号 socket 注入钩子（保护/绑定底层物理网络）。
+///
+/// 在 vendored iroh-relay 创建 TCP socket 后、connect 前调用；返回 `Err(reason)`
+/// 时 fail-closed 不连接。`handle` 为 Unix fd / Windows socket 句柄。
+#[derive(Clone)]
+pub struct RelayDialSocketHook(std::sync::Arc<dyn Fn(i64) -> Result<(), String> + Send + Sync>);
+
+impl std::fmt::Debug for RelayDialSocketHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayDialSocketHook")
+    }
+}
+
+impl RelayDialSocketHook {
+    /// 创建钩子。
+    pub fn new(authorize: impl Fn(i64) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(authorize))
+    }
+
+    pub(crate) fn authorize(&self, handle: i64) -> Result<(), String> {
+        (self.0)(handle)
+    }
+}
+
 /// Builder for [`Endpoint`].
 ///
 /// By default the endpoint will generate a new random [`SecretKey`], which will result in a
@@ -142,10 +166,12 @@ pub struct Builder {
     ca_tls_config: Option<CaTlsConfig>,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
+    relay_dial_socket_hook: Option<RelayDialSocketHook>,
     transports: Vec<TransportConfig>,
     max_tls_tickets: usize,
     hooks: EndpointHooksList,
     path_selector: Arc<dyn PathSelector>,
+    nexus_own_relays: Arc<std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>>,
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -191,6 +217,9 @@ impl Builder {
 
     /// Creates an empty builder with no address lookup services, and [`RelayMode::Disabled`].
     pub fn empty() -> Self {
+        let nexus_own_relays: Arc<
+            std::sync::RwLock<std::collections::HashSet<iroh_base::RelayUrl>>,
+        > = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
         let transports = vec![
             #[cfg(not(wasm_browser))]
             TransportConfig::default_ipv4(),
@@ -210,10 +239,14 @@ impl Builder {
             ca_tls_config: None,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
+            relay_dial_socket_hook: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
             transports,
             hooks: Default::default(),
-            path_selector: Arc::new(BiasedRttPathSelector::default()),
+            path_selector: Arc::new(BiasedRttPathSelector::nexus_with_own_relays(
+                nexus_own_relays.clone(),
+            )),
+            nexus_own_relays,
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
@@ -275,11 +308,13 @@ impl Builder {
             proxy_url: self.proxy_url,
             #[cfg(not(wasm_browser))]
             dns_resolver,
+            relay_dial_socket_hook: self.relay_dial_socket_hook,
             server_config,
             tls_config,
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,
+            nexus_own_relays: self.nexus_own_relays,
             portmapper_config: self.portmapper_config,
             net_report_config: self.net_report_config,
             static_config,
@@ -692,6 +727,15 @@ impl Builder {
     #[cfg(not(wasm_browser))]
     pub fn dns_resolver(mut self, dns_resolver: DnsResolver) -> Self {
         self.dns_resolver = Some(dns_resolver);
+        self
+    }
+
+    /// NEXUS: R292 设置中继拨号 socket 的保护/绑定钩子。
+    ///
+    /// 中继 TCP 拨号 socket 创建后、connect 前调用；失败即不连接（fail-closed）。
+    #[cfg(not(wasm_browser))]
+    pub fn relay_dial_socket_hook(mut self, hook: RelayDialSocketHook) -> Self {
+        self.relay_dial_socket_hook = Some(hook);
         self
     }
 
@@ -1420,6 +1464,37 @@ impl Endpoint {
     /// [`Self::closed`].
     pub fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.inner.home_relay_status()
+    }
+
+    /// NEXUS (R288): status of every relay currently pinned in the shared pool.
+    pub fn nexus_relay_pool_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
+        self.inner.nexus_relay_pool_status()
+    }
+
+    /// NEXUS (R288/R291): pin the shared relay pool on this endpoint so every
+    /// listed relay keeps an active connection, independent of which single
+    /// relay happens to be selected as home.
+    ///
+    /// `pinned` relays stay connected (public fallback included, so failover
+    /// never waits for a fresh relay connection); `path_relays` is the subset
+    /// (configured/own healthy relays only) that additionally gets a QUIC
+    /// path opened on every connection. Opening paths over every pinned
+    /// relay would let unreachable public fallback relays exhaust the
+    /// multipath path budget and starve direct/custom paths.
+    pub async fn nexus_set_pool_relays(&self, pinned: Vec<RelayUrl>, path_relays: Vec<RelayUrl>) {
+        self.inner.nexus_set_pool_relays(pinned, path_relays).await;
+    }
+    /// NEXUS (R289): inform the relay actor that the internal home relay is
+    /// degraded at the probe layer alone (no connection/path isolation).
+    pub fn nexus_set_home_degraded(&self, degraded: Option<RelayUrl>) {
+        self.inner.nexus_set_home_degraded(degraded);
+    }
+
+
+    /// NEXUS (R291): mark which relay URLs are own candidates (public fallback
+    /// relays stay a strictly lower priority tier for new/selected paths).
+    pub fn nexus_set_own_relays(&self, relays: Vec<RelayUrl>) {
+        BiasedRttPathSelector::nexus_set_own_relays(&self.inner.nexus_own_relays, relays);
     }
 
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].

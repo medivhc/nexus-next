@@ -101,6 +101,7 @@ fn cached_list_reads_cache_without_probing_and_merges_active_and_last_seen() {
             role: Some(DeviceRole::Member),
             profile: None,
             last_seen: None,
+            degraded: false,
         },
     );
     let entries = node.cached_list(None);
@@ -230,6 +231,7 @@ fn cached_positive_expires_and_denial_dominates_active_transport() {
         role: Some(DeviceRole::Member),
         profile: None,
         last_seen: Some(Timestamp(at)),
+        degraded: false,
     };
     let (node, connects, system) = node_with_roster(vec![]);
     system.0.now_ms.set(1_000);
@@ -258,4 +260,37 @@ fn cached_positive_expires_and_denial_dominates_active_transport() {
     node.record_probe_result(laptop, &Ok(report(1_000)));
     assert!(online().online);
     assert_eq!(connects.get(), 0);
+}
+
+// covers: R294 F294-2, F294-3
+#[test]
+fn r294_selected_active_degraded_never_reports_offline_in_list() {
+    let laptop = NodeId([2; 32]);
+    let (node, _connects, system) = node_with_roster(vec![(laptop, "relay", Some(6_000))]);
+    system.0.now_ms.set(10_000);
+    node.probe_health.borrow_mut().entry(laptop).or_default().observe_rx(5_000, Some(100));
+    {
+        let mut health = node.probe_health.borrow_mut();
+        let entry = health.get_mut(&laptop).unwrap();
+        assert_eq!(entry.on_timeout(true), crate::peer_health::ProbeVerdict::Degraded);
+        assert!(entry.degraded());
+    }
+    node.probe_cache.borrow_mut().insert(
+        laptop,
+        StatusReport {
+            name: "laptop".into(),
+            node_id: laptop,
+            info: None,
+            online: true,
+            rtt_ms: Some(6_000),
+            path: Some(nexus_core_proto::PathKind::Relay),
+            role: Some(DeviceRole::Member),
+            profile: None,
+            last_seen: Some(Timestamp(10_000)),
+            degraded: true,
+        },
+    );
+    let report = node.cached_list(None).into_iter().find(|e| e.report.node_id == laptop).unwrap().report;
+    assert!(report.online, "selected 活跃时不得判离线（selected 活跃而 online=0 不可复现）");
+    assert!(report.degraded, "在线但慢应保留 degraded 标记");
 }

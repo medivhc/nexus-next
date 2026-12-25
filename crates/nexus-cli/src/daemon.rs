@@ -25,15 +25,106 @@ pub use crate::linux_management::ServiceBinding as ManagedServiceBinding;
 /// 公共中继只作后备、自建优先（R182）。`disabled` 只能单独用，混写报错——
 /// 它和别的候选同时出现时意图不明，静默丢弃任何一边都会误导。
 pub fn transport_config(local_only: bool, relay: &[String], no_discovery: bool) -> Result<Config, String> {
+    transport_config_with_public_fallback(local_only, relay, no_discovery, true, None)
+}
+
+/// R291：带公共中继后备开关与（测试注入的）公共 URL 集合的传输配置构造。
+pub fn transport_config_with_public_fallback(
+    local_only: bool,
+    relay: &[String],
+    no_discovery: bool,
+    public_fallback: bool,
+    public_urls: Option<&[String]>,
+) -> Result<Config, String> {
     if local_only {
         return Ok(Config::local_only());
     }
-    let relay = parse_relay(relay)?;
+    let defaults = public_urls.map(|v| v.to_vec()).unwrap_or_else(nexus_fabric_iroh::public_relay_urls);
+    let relay = parse_relay_with(relay, public_fallback, &defaults)?;
     let rendezvous = (!no_discovery).then(|| nexus_fabric_iroh::rendezvous::DEFAULT_URL.to_string());
-    Ok(Config { relay, discovery: !no_discovery, bind: None, direct: true, scheduling: true, rendezvous, allow_virtual_direct: false, keepalive: None, egress_proxy: nexus_fabric_iroh::EgressProxy::Direct })
+    Ok(Config {
+        relay,
+        discovery: !no_discovery,
+        bind: None,
+        direct: true,
+        scheduling: true,
+        rendezvous,
+        allow_virtual_direct: false,
+        keepalive: None,
+        public_relay_fallback: public_fallback,
+        public_relay_urls: public_urls.map(|v| v.to_vec()),
+        allow_loopback_relays: false,
+        egress_proxy: nexus_fabric_iroh::EgressProxy::Direct,
+    })
 }
 
-fn parse_relay(relay: &[String]) -> Result<Relay, String> {
+/// R291：解析 CLI > 环境的公共后备开关；未给时为默认 on。非法值在启动前报错。
+pub fn resolve_public_relay_fallback(cli: Option<&str>, env_value: Option<&str>) -> Result<bool, String> {
+    fn parse_one(value: &str, source: &str) -> Result<bool, String> {
+        match value.trim() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(format!("{source} 只接受 on 或 off：{other}")),
+        }
+    }
+    match (cli, env_value) {
+        (Some(v), _) => parse_one(v, "--public-relay-fallback"),
+        (None, Some(v)) => parse_one(v, "NEXUS_PUBLIC_RELAY_FALLBACK"),
+        (None, None) => Ok(true),
+    }
+}
+
+fn default_relay_fallback_true() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+struct ConnectionJson {
+    #[serde(default)]
+    relay_candidates: Vec<String>,
+    #[serde(default = "default_relay_fallback_true")]
+    relay_public_fallback: bool,
+    #[serde(default, rename = "relayOverride")]
+    relay_override: Option<String>,
+}
+
+/// R291/R285 核心契约：解析 Android/嵌入端连接配置 JSON，显式接受 `relay_public_fallback`
+/// （缺省 true）并落到配置；`relayOverride` 的 `default`/`disabled`/URL 仅本次精确覆盖，
+/// URL 为显式单一选择不自动追加公共。
+pub fn connection_json_transport_config(
+    json: &str,
+    local_only: bool,
+    no_discovery: bool,
+) -> Result<Config, String> {
+    if local_only {
+        return Ok(Config::local_only());
+    }
+    let parsed: ConnectionJson = serde_json::from_str(json).map_err(|e| format!("连接配置 JSON 无效：{e}"))?;
+    let fallback = parsed.relay_public_fallback;
+    let override_value = parsed.relay_override.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (args, parse_fallback) = match override_value {
+        Some("default") => (vec!["default".to_string()], fallback),
+        Some("disabled") => (vec!["disabled".to_string()], false),
+        Some(url) => (vec![url.to_string()], false),
+        None if parsed.relay_candidates.is_empty() => {
+            if fallback {
+                (vec!["default".to_string()], true)
+            } else {
+                (vec!["disabled".to_string()], false)
+            }
+        }
+        None => (parsed.relay_candidates, fallback),
+    };
+    let mut cfg = transport_config_with_public_fallback(local_only, &args, no_discovery, parse_fallback, None)?;
+    cfg.public_relay_fallback = match override_value {
+        Some("default") => fallback,
+        Some(_) => false,
+        None => fallback,
+    };
+    Ok(cfg)
+}
+
+pub(crate) fn parse_relay_with(relay: &[String], public_fallback: bool, public_urls: &[String]) -> Result<Relay, String> {
     // 先去重：重复写同一个候选（包括 disabled）是脚本叠加参数的常见形态，容忍。
     let mut values: Vec<&str> = Vec::new();
     for u in relay {
@@ -48,30 +139,54 @@ fn parse_relay(relay: &[String]) -> Result<Relay, String> {
             Err("--relay disabled 不能和别的候选混写：要么不用中继，要么给出候选".to_string())
         };
     }
-    let saw_default = values.contains(&"default");
-    let mut pool: Vec<String> = Vec::new();
-    for u in &values {
-        if *u == "default" {
-            for public in nexus_fabric_iroh::public_relay_urls() {
-                if !pool.contains(&public) {
-                    pool.push(public);
-                }
-            }
-        } else if saw_default && nexus_fabric_iroh::canonical_public_relay(u).is_some() {
-            // 手写的公共中继地址（无尾点等价形式）已包含在 default 展开里，不重复进池。
-            continue;
-        } else if !pool.contains(&u.to_string()) {
-            pool.push(u.to_string());
-        }
+    let key = |u: &str| {
+        nexus_fabric_iroh::canonical_public_relay(u).unwrap_or_else(|| u.trim_end_matches('/').to_string())
+    };
+    let defaults: Vec<String> = public_urls.iter().map(|u| key(u)).collect();
+    let is_public_url = |u: &str| {
+        nexus_fabric_iroh::canonical_public_relay(u).is_some() || defaults.iter().any(|d| *d == key(u))
+    };
+    if values.is_empty() {
+        return Ok(if public_fallback { Relay::Default } else { Relay::Disabled });
     }
     let only_default = values.iter().all(|u| *u == "default");
-    Ok(match pool.len() {
-        // 没给、或只给了 default：纯公共中继，和从前一样走 RelayMode::Default。
-        0 => Relay::Default,
-        1 if !saw_default => Relay::Custom(pool.pop().unwrap()),
-        _ if only_default => Relay::Default,
-        _ => Relay::Pool(pool),
-    })
+    if only_default {
+        return Ok(Relay::Default);
+    }
+    let mut pool: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let push = |u: String, pool: &mut Vec<String>, seen: &mut Vec<String>| {
+        let k = key(&u);
+        if !seen.contains(&k) {
+            seen.push(k);
+            pool.push(u);
+        }
+    };
+    for u in &values {
+        if *u == "default" {
+            for public in &defaults {
+                push(public.clone(), &mut pool, &mut seen);
+            }
+        } else if is_public_url(u) {
+            let canonical = nexus_fabric_iroh::canonical_public_relay(u).unwrap_or_else(|| key(u));
+            push(canonical, &mut pool, &mut seen);
+        } else {
+            push((*u).to_string(), &mut pool, &mut seen);
+        }
+    }
+    if public_fallback {
+        for public in &defaults {
+            push(public.clone(), &mut pool, &mut seen);
+        }
+    }
+    let pool_has_public = pool.iter().any(|u| {
+        nexus_fabric_iroh::canonical_public_relay(u).is_some() || defaults.iter().any(|d| *d == key(u))
+    });
+    if pool.len() == 1 && !pool_has_public {
+        Ok(Relay::Custom(pool.pop().unwrap()))
+    } else {
+        Ok(Relay::Pool(pool))
+    }
 }
 
 /// `--rendezvous` 可以给多个（R130）：第一个是主碰头服务，其余是额外的；
@@ -1128,47 +1243,138 @@ mod mix_tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    // covers: R127
+    // covers: R127, R291 F291-1, F291-2
     #[test]
-    fn relay_default_and_custom_can_mix() {
-        let public = nexus_fabric_iroh::public_relay_urls();
-        assert!(!public.is_empty());
-        // 纯公共：没给、只给 default 都还是 Relay::Default。
-        assert_eq!(parse_relay(&[]).unwrap(), Relay::Default);
-        assert_eq!(parse_relay(&strings(&["default"])).unwrap(), Relay::Default);
-        assert_eq!(parse_relay(&strings(&["default", "default"])).unwrap(), Relay::Default);
-        // 纯自建：一个是 Custom，多个是池。
+    fn relay_public_fallback_default_and_switch_matrix() {
+        // 注入本地“公共后备”URL 避免测试访问公网；真实产品默认是 4 个 iroh 公共地区地址。
+        let fallback = strings(&[
+            "http://127.0.0.1:4001",
+            "http://127.0.0.1:4002",
+            "http://127.0.0.1:4003",
+            "http://127.0.0.1:4004",
+        ]);
+        let on = |r: &[String]| parse_relay_with(r, true, &fallback).unwrap();
+        let off = |r: &[String]| parse_relay_with(r, false, &fallback).unwrap();
+        // 未给中继：on 纯公共 Default；off 不注入 -> Disabled。
+        assert_eq!(on(&[]), Relay::Default);
+        assert_eq!(off(&[]), Relay::Disabled);
+        // 只给 default（或重复）：on/off 都保持显式公共 Relay::Default。
+        assert_eq!(on(&strings(&["default"])), Relay::Default);
+        assert_eq!(off(&strings(&["default"])), Relay::Default);
+        assert_eq!(off(&strings(&["default", "default"])), Relay::Default);
+        // 只给自建：on 必须产出含公共后备的 Pool（不是会丢后备的 Custom）；off 保持原语义。
+        let own = strings(&["https://relay-a.example"]);
+        let Relay::Pool(pool) = on(&own) else { panic!("on + 自建应为含公共后备的池") };
+        assert_eq!(pool[0], "https://relay-a.example");
+        assert_eq!(pool.len(), 5);
+        assert!(fallback.iter().all(|u| pool.contains(u)));
+        assert_eq!(off(&own), Relay::Custom("https://relay-a.example".to_string()));
+        let own2 = strings(&["https://relay-a.example", "https://relay-b.example"]);
+        let Relay::Pool(pool_on) = on(&own2) else { panic!("多自建 on 应入池") };
+        assert_eq!(&pool_on[..2], &own2[..], "on 只追加公共后备，不改变自有顺序");
+        assert_eq!(pool_on.len(), 6);
+        assert_eq!(off(&own2), Relay::Pool(own2.clone()));
+        // default + 自建混写：公共与自建都在，去重；on/off 一致保留显式 default。
+        let mixed = strings(&["default", "https://relay-a.example"]);
+        let Relay::Pool(pool_on) = on(&mixed) else { panic!("default+自建 on 应入池") };
+        let Relay::Pool(pool_off) = off(&mixed) else { panic!("default+自建 off 应入池") };
+        assert_eq!(pool_on.len(), 5);
+        assert_eq!(pool_off.len(), 5);
+        assert!(pool_on.contains(&"https://relay-a.example".to_string()));
         assert_eq!(
-            parse_relay(&strings(&["https://relay-a.example"])).unwrap(),
-            Relay::Custom("https://relay-a.example".to_string())
+            &pool_on[..4],
+            &fallback[..],
+            "default 展开公共顺序兼容旧写法"
         );
-        assert_eq!(
-            parse_relay(&strings(&["https://relay-a.example", "https://relay-b.example"])).unwrap(),
-            Relay::Pool(strings(&["https://relay-a.example", "https://relay-b.example"]))
-        );
-        // 混用：default 展开为公共中继并入池子，书写顺序保留、去重。
-        let Relay::Pool(pool) = parse_relay(&strings(&["default", "https://relay-a.example"])).unwrap() else {
-            panic!("混用应当是候选池");
-        };
-        assert_eq!(&pool[..public.len()], &public[..]);
-        assert_eq!(pool.last().map(String::as_str), Some("https://relay-a.example"));
-        let Relay::Pool(pool) = parse_relay(&strings(&["https://relay-a.example", "default", "https://relay-a.example"])).unwrap() else {
-            panic!("混用应当是候选池");
-        };
+        let reversed = strings(&["https://relay-a.example", "default", "https://relay-a.example"]);
+        let Relay::Pool(pool) = on(&reversed) else { panic!() };
         assert_eq!(pool.first().map(String::as_str), Some("https://relay-a.example"));
-        assert_eq!(pool.len(), public.len() + 1, "重复的自建地址只留一个");
-        // disabled 只能单独用；重复写同一个 disabled 容忍。
-        assert_eq!(parse_relay(&strings(&["disabled"])).unwrap(), Relay::Disabled);
-        assert_eq!(parse_relay(&strings(&["disabled", "disabled"])).unwrap(), Relay::Disabled);
-        assert!(parse_relay(&strings(&["disabled", "https://relay-a.example"])).is_err());
-        assert!(parse_relay(&strings(&["default", "disabled"])).is_err());
-        // 手写公共地址与 default 混写不重复进池。
-        let Relay::Pool(pool) =
-            parse_relay(&strings(&["default", "https://use1-1.relay.n0.iroh.link", "https://relay-a.example"])).unwrap()
-        else {
-            panic!("混用应当是候选池");
-        };
-        assert_eq!(pool.len(), public.len() + 1);
+        assert_eq!(pool.len(), 5, "重复的自建只留一个，公共不重复");
+        // 显式公共 URL：on 补齐其余公共地区并去重；off 只保留显式 URL（以公共后备档入池）。
+        let explicit = strings(&["http://127.0.0.1:4002"]);
+        let Relay::Pool(pool_on) = on(&explicit) else { panic!() };
+        assert_eq!(pool_on.len(), 4);
+        assert!(fallback.iter().all(|u| pool_on.contains(u)));
+        assert_eq!(off(&explicit), Relay::Pool(strings(&["http://127.0.0.1:4002"])));
+        let explicit_with_default = strings(&["default", "http://127.0.0.1:4002"]);
+        let Relay::Pool(pool) = on(&explicit_with_default) else { panic!() };
+        assert_eq!(pool.len(), 4, "显式公共 URL 与 default 展开不重复");
+        // disabled 只能单独用；on/off 都永不复活。
+        assert_eq!(on(&strings(&["disabled"])), Relay::Disabled);
+        assert_eq!(off(&strings(&["disabled"])), Relay::Disabled);
+        assert_eq!(off(&strings(&["disabled", "disabled"])), Relay::Disabled);
+        assert!(parse_relay_with(&strings(&["disabled", "http://127.0.0.1:4001"]), true, &fallback).is_err());
+        assert!(parse_relay_with(&strings(&["default", "disabled"]), false, &fallback).is_err());
+        // 开关解析优先级 CLI > env > 默认 on；非法值报错。
+        assert_eq!(resolve_public_relay_fallback(None, None), Ok(true));
+        assert_eq!(resolve_public_relay_fallback(Some("off"), Some("on")), Ok(false));
+        assert_eq!(resolve_public_relay_fallback(None, Some("off")), Ok(false));
+        assert!(resolve_public_relay_fallback(Some("maybe"), None).is_err());
+        assert!(resolve_public_relay_fallback(None, Some("0")).is_err());
+    }
+
+    // covers: R291 F291-2, F291-3
+    #[test]
+    fn connection_json_explicit_fallback_and_override_contract() {
+        // 缺省 JSON 用默认 true；旧自定义迁移/显式关闭 false 落到核心配置。
+        let cfg = connection_json_transport_config(r#"{"relay_candidates":[]}"#, false, true).unwrap();
+        assert!(cfg.public_relay_fallback);
+        assert_eq!(cfg.relay, Relay::Default);
+        let cfg = connection_json_transport_config(
+            r#"{"relay_candidates":["https://signal.example"],"relay_public_fallback":true}"#,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(cfg.public_relay_fallback);
+        let Relay::Pool(pool) = cfg.relay else { panic!("自建 + 公共后备应入池") };
+        assert_eq!(pool[0], "https://signal.example");
+        assert!(pool.len() >= 5);
+        let cfg = connection_json_transport_config(
+            r#"{"relay_candidates":["https://signal.example"],"relay_public_fallback":false}"#,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!cfg.public_relay_fallback);
+        assert_eq!(cfg.relay, Relay::Custom("https://signal.example".into()));
+        // false 且候选为空 -> disabled，不重新种入公共。
+        let cfg = connection_json_transport_config(
+            r#"{"relay_candidates":[],"relay_public_fallback":false}"#,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!cfg.public_relay_fallback);
+        assert_eq!(cfg.relay, Relay::Disabled);
+        // 自动化 relayOverride 精确生效：URL 为显式单一选择，不自动追加公共。
+        let cfg = connection_json_transport_config(
+            r#"{"relay_candidates":["https://signal.example"],"relay_public_fallback":true,"relayOverride":"http://127.0.0.1:4444"}"#,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.relay, Relay::Custom("http://127.0.0.1:4444".into()));
+        assert!(!cfg.public_relay_fallback);
+        let cfg = connection_json_transport_config(
+            r#"{"relayOverride":"disabled","relay_public_fallback":true}"#,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.relay, Relay::Disabled);
+        let cfg = connection_json_transport_config(
+            r#"{"relayOverride":"default","relay_public_fallback":false}"#,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.relay, Relay::Default);
+        // Android 平台文案用 R285「公共中继后备」开关，不引用 CLI 旗标。
+        let android = nexus_core_proto::connectivity::relay_fallback_notice(true, true, 4, "android", false, false, false);
+        assert!(android.contains("公共后备中继已开启") && android.contains("公共中继后备") && !android.contains("--public-relay-fallback"));
+        let cli = nexus_core_proto::connectivity::relay_fallback_notice(true, true, 4, "cli", false, false, false);
+        assert!(cli.contains("公共后备中继已开启") && cli.contains("--public-relay-fallback off") && cli.contains("端到端加密"));
     }
 
     // covers: R130

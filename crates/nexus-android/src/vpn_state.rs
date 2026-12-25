@@ -695,6 +695,7 @@ mod tests {
                 role,
                 profile: None,
                 last_seen: None,
+                degraded: false,
             },
             is_self,
         }

@@ -586,7 +586,9 @@ impl World {
             scheduling: true,
             rendezvous: None,
             allow_virtual_direct: false,
-            keepalive: None,
+            // 与真实浏览器 wasm（nexus-web connect）一致：allow_loopback_relays=false。
+            // 之前这里写 true，掩盖了 hint 里 loopback 入口中继被剥掉的登记卡死。
+            keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: false,
             egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
         };
         let t = nexus_fabric_iroh::IrohTransport::bind(seed, config).await.expect("浏览器的传输无法启动");
@@ -2156,6 +2158,8 @@ impl RealWorld {
             .env("NEXUS_EXIT_TO_OWN_ADDRESSES", "1")
             // 推送唤醒（R136）的假推送中继在本机回环上，用明文 http。
             .env("NEXUS_PUSH_ALLOW_LOOPBACK_HTTP", "1")
+            // R295：本机回环中继测试夹具显式允许 loopback relay 通告/接收。
+            .env("NEXUS_ALLOW_LOOPBACK_RELAYS", "1")
             .env_remove("ENV")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
