@@ -1,0 +1,12 @@
+[package]
+name = "nexus-mobile-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Phase 2 M2.1 移动端公共轻量内核（R409–R410）：
+# Android 优先 + 按 iOS NEPacketTunnelProvider 50 MiB 硬上限预留 <25 MiB 预算；
+# 纯逻辑层（PURE）：零 unsafe、零 I/O、零高频后台轮询定时器。
+[dependencies]
+serde.workspace = true
+nexus-mesh-core.workspace = true
