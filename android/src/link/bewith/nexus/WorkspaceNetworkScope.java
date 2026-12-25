@@ -214,6 +214,12 @@ final class WorkspaceNetworkScope implements Closeable {
         return entry;
     }
 
+    /** Internal test seam: validate the task binding and current callback state. */
+    synchronized void checkTask(Grant grant, String taskId) throws IOException {
+        verify(grant);
+        if (!grant.taskId.equals(taskId)) throw new IOException("path task mismatch");
+    }
+
     /**
      * Actual Android primitives; no default resolver or unbound connect.
      * Scoped DNS is blocking and cannot be cancelled by Socket.close(); check

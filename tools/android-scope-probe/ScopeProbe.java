@@ -12,6 +12,9 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import java.io.IOException;
+import java.io.File;
+import java.nio.file.Files;
+import java.util.Arrays;
 import java.net.Socket;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -101,11 +104,62 @@ public final class ScopeProbe extends Instrumentation {
                     socket.getOutputStream().flush();
                     require(socket.getInputStream().read() == 82, "wrong fixture reply");
                     result.putString("bound_socket", "PASS: approved Wi-Fi path reached controlled TCP fixture through active test VPN");
-                    // No fallback after the owner closes; callback loss is separately asserted when Wi-Fi is disabled.
-                    try (ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand("svc wifi disable");
-                         java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
-                        while (in.read() != -1) {}
+                    File dir = new File(ctx.getFilesDir(), "scope-delivery");
+                    require(dir.mkdir(), "fresh fixture directory required");
+                    File good = new File(dir, "good.bin");
+                    File corrupt = new File(dir, "corrupt.bin");
+                    File partial = new File(dir, "partial.bin");
+                    byte[] bytes = PinnedFixtureDelivery.content();
+                    byte[] digest = PinnedFixtureDelivery.sha256().digest(bytes);
+                    final WorkspaceNetworkScope.Grant selected = grant;
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "other", hostname, port, port,
+                                corrupt, bytes.length, digest, 'P', null);
+                        throw new AssertionError("unauthorized task accepted");
+                    } catch (IOException expected) { /* before socket */ }
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", "not-allowed.test", port, port,
+                                corrupt, bytes.length, digest, 'P', null);
+                        throw new AssertionError("unauthorized source accepted");
+                    } catch (IOException expected) { /* before socket */ }
+                    PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                            good, bytes.length, digest, 'P', null);
+                    require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "published bytes mismatch");
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                corrupt, bytes.length, digest, 'C', null);
+                        throw new AssertionError("corrupt fixture published");
+                    } catch (IOException expected) {
+                        require("fixture hash mismatch".equals(expected.getMessage()), "unexpected corrupt result " + expected);
                     }
+                    require(!corrupt.exists(), "corrupt file visible");
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                good, bytes.length, digest, 'P', null);
+                        throw new AssertionError("existing file overwrite accepted");
+                    } catch (IOException expected) { /* before socket */ }
+                    final boolean[] partialReceived = {false};
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                partial, bytes.length, digest, 'L', () -> {
+                            partialReceived[0] = true;
+                            // Actual network invalidation while bytes are staged and not published.
+                            try (ParcelFileDescriptor pfd = getUiAutomation().executeShellCommand("svc wifi disable");
+                                 java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                                while (in.read() != -1) {}
+                            }
+                        });
+                        throw new AssertionError("interrupted fixture published");
+                    } catch (IOException expected) {
+                        require(partialReceived[0], "loss fixture never received bytes: " + expected);
+                    }
+                    require(!partial.exists(), "partial file visible");
+                    require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "good file replaced");
+                    require(dir.list() != null && dir.list().length == 1, "temporary files leaked");
+                    result.putString("pinned_delivery", "PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish");
+                    Files.delete(good.toPath());
+                    Files.delete(dir.toPath());
+                    // Existing tracked Q connection must close on the same network loss.
                     long lossEnd = SystemClock.elapsedRealtime() + 20000;
                     while (!socket.isClosed() && SystemClock.elapsedRealtime() < lossEnd) SystemClock.sleep(250);
                     require(socket.isClosed(), "network loss/reclassification failed to close tracked socket");

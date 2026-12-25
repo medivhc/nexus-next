@@ -1,0 +1,96 @@
+package link.bewith.nexus;
+
+import android.os.SystemClock;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.Socket;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+
+/** Disposable test-only pinned byte fixture; not HTTP, TLS or a product downloader. */
+final class PinnedFixtureDelivery {
+    static final String TASK = "fixture";
+    static final String HOST = "scope-fixture.test";
+    static final int SIZE = 32768;
+    private static final int LIMIT_MS = 8000;
+
+    interface Checkpoint { void afterFirstChunk() throws IOException; }
+
+    static byte[] content() {
+        byte[] bytes = new byte[SIZE];
+        for (int i = 0; i < bytes.length; i++) bytes[i] = (byte)(i * 31 + 7);
+        return bytes;
+    }
+
+    static MessageDigest sha256() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+
+    private static void check(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
+                              String task, long deadline) throws IOException {
+        scope.checkTask(grant, task);
+        if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("fixture deadline");
+    }
+
+    static void deliver(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
+                        String task, String host, int port, int allowedPort, File destination,
+                        int length, byte[] expected, int operation, Checkpoint checkpoint) throws IOException {
+        // The trusted instrumentation caller supplies the sole fixture endpoint.
+        // The operation is a fixed one-byte synthetic server request, not remote URL/input.
+        if (!TASK.equals(task) || !HOST.equals(host) || port != allowedPort || port <= 0
+                || length != SIZE || expected == null || expected.length != 32
+                || (operation != 'P' && operation != 'C' && operation != 'L')
+                || destination.exists()) throw new IOException("fixture admission denied");
+        byte[] expectedDigest = expected.clone();
+        long deadline = SystemClock.elapsedRealtime() + LIMIT_MS;
+        check(scope, grant, task, deadline);
+        File temporary = File.createTempFile("scope-", ".part", destination.getParentFile());
+        try {
+            MessageDigest actual = sha256();
+            try (WorkspaceNetworkScope.Connection connection = scope.connect(grant, host, port, LIMIT_MS);
+                 FileOutputStream output = new FileOutputStream(temporary)) {
+                Socket socket = connection.socket();
+                check(scope, grant, task, deadline);
+                socket.getOutputStream().write(operation);
+                socket.getOutputStream().flush();
+                check(scope, grant, task, deadline);
+                InputStream input = socket.getInputStream();
+                byte[] buffer = new byte[4096];
+                int count = 0;
+                while (count < length) {
+                    check(scope, grant, task, deadline);
+                    socket.setSoTimeout((int)Math.max(1, deadline - SystemClock.elapsedRealtime()));
+                    int n = input.read(buffer, 0, Math.min(buffer.length, length - count));
+                    check(scope, grant, task, deadline);
+                    if (n <= 0) throw new IOException("fixture truncated");
+                    output.write(buffer, 0, n);
+                    check(scope, grant, task, deadline);
+                    actual.update(buffer, 0, n);
+                    count += n;
+                    if (count == n && checkpoint != null) checkpoint.afterFirstChunk();
+                }
+                // Reject extra data as well as truncation. The controlled source must end.
+                check(scope, grant, task, deadline);
+                socket.setSoTimeout((int)Math.max(1, deadline - SystemClock.elapsedRealtime()));
+                if (input.read() != -1) throw new IOException("fixture excess");
+                check(scope, grant, task, deadline);
+                if (!MessageDigest.isEqual(expectedDigest, actual.digest())) {
+                    throw new IOException("fixture hash mismatch");
+                }
+                output.getFD().sync();
+                // Commit point serialized against the scope's callback invalidation.
+                // link() is an atomic no-replace publish on the same private filesystem.
+                synchronized (scope) {
+                    check(scope, grant, task, deadline);
+                    Files.createLink(destination.toPath(), temporary.toPath());
+                }
+            }
+        } finally {
+            Files.deleteIfExists(temporary.toPath());
+        }
+    }
+}

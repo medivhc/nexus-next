@@ -45,13 +45,29 @@ class DNS(socketserver.BaseRequestHandler):
 class TCP(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(35)
-        if self.request.recv(1) == b"Q":
+        operation = self.request.recv(1)
+        if operation == b"Q":
             print("TCP_FIXTURE_Q", flush=True)
             self.request.sendall(b"R")
             try:
                 self.request.recv(1)
             except OSError:
                 pass
+        elif operation in (b"P", b"C", b"L"):
+            print("TCP_FIXTURE_" + operation.decode("ascii"), flush=True)
+            body = bytes((i * 31 + 7) & 255 for i in range(32768))
+            if operation == b"C":
+                body = bytes([body[0] ^ 1]) + body[1:]
+            if operation == b"L":
+                self.request.sendall(body[:4096])
+                # Stop after the first chunk; the client disables Wi-Fi before continuing.
+                try:
+                    self.request.recv(1)
+                except OSError:
+                    pass
+            else:
+                self.request.sendall(body)
+                self.request.shutdown(socket.SHUT_WR)
 
 with socketserver.ThreadingUDPServer((args.host, 53), DNS) as dns, \
      socketserver.ThreadingTCPServer((args.host, 0), TCP) as tcp:

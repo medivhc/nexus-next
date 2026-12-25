@@ -30,7 +30,7 @@ jobs:
           bt="$ANDROID_HOME/build-tools/34.0.0"
           jar="$ANDROID_HOME/platforms/android-34/android.jar"
           javac -source 8 -target 8 -bootclasspath "$jar" -d target/scope/classes \
-            tools/android-scope-probe/ScopeProbe.java android/src/link/bewith/nexus/WorkspaceNetworkScope.java
+            tools/android-scope-probe/ScopeProbe.java tools/android-scope-probe/PinnedFixtureDelivery.java android/src/link/bewith/nexus/WorkspaceNetworkScope.java
           "$bt/d8" --min-api 26 --lib "$jar" --output target/scope/dex $(find target/scope/classes -name '*.class')
           "$bt/aapt2" link --manifest tools/android-scope-probe/AndroidManifest.xml -I "$jar" -o target/scope/unsigned.apk
           (cd target/scope/dex && zip -q ../unsigned.apk classes.dex)
@@ -79,6 +79,8 @@ jobs:
           "$adb" -s emulator-5554 shell appops set link.bewith.nexus.scopeprobe ACTIVATE_VPN allow
           "$adb" -s emulator-5554 shell am instrument -w -e host scope-fixture.test -e route "$host" -e port "$port" link.bewith.nexus.scopeprobe/link.bewith.nexus.ScopeProbe | tee target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: scope_probe=PASS' target/scope/instrument.log
+          grep -Fxq 'INSTRUMENTATION_RESULT: pinned_delivery=PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish' target/scope/instrument.log
+          for op in P C L; do test "$(grep -c "^TCP_FIXTURE_${op}$" target/scope/fixture.log)" -eq 1; done
           grep -Fxq DNS_FIXTURE_A target/scope/fixture.log
           test "$(grep -c '^TCP_FIXTURE_Q$' target/scope/fixture.log)" -eq 1
       - name: Save non-secret fixture evidence
