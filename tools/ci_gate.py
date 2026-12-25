@@ -8,10 +8,12 @@ import sys
 
 # The exact set of jobs the gate job declares in needs:. Anything else means
 # the workflow changed without updating this gate, which must fail closed.
-EXPECTED_JOBS = {"plan", "sanity", "smoke", "ci", "compat", "web", "platforms"}
+EXPECTED_JOBS = {
+    "plan", "sanity", "smoke", "ci-lint", "ci-build", "ci-test", "compat", "web", "platforms"
+}
 
 
-def check(needs: dict) -> list[str]:
+def check(needs: dict, event_name: str = "") -> list[str]:
     errors: list[str] = []
     if set(needs.keys()) != EXPECTED_JOBS:
         errors.append(
@@ -21,15 +23,21 @@ def check(needs: dict) -> list[str]:
     if needs.get("plan", {}).get("result") != "success":
         return errors + ["CI plan failed; cannot trust selective skips"]
     for job, key in (
-        ("sanity", None), ("smoke", "smoke"), ("ci", "full"),
-        ("compat", "compat"), ("web", "web"), ("platforms", "platforms")
+        ("sanity", None), ("smoke", "smoke"),
+        ("ci-lint", "full"), ("ci-build", "full"), ("ci-test", "full"),
+        ("compat", "compat"), ("web", "web"), ("platforms", "platforms"),
     ):
         actual = needs.get(job, {}).get("result")
         value = needs["plan"].get("outputs", {}).get(key) if key else "true"
         if value not in ("true", "false"):
             errors.append(f"{job}: invalid plan output {key}={value!r}")
             continue
-        expected = "success" if value == "true" else "skipped"
+        if job == "ci-build" and event_name == "pull_request":
+            # PR full CI intentionally skips compile-only coverage; the shards
+            # compile and execute the targets they own.
+            expected = "skipped"
+        else:
+            expected = "success" if value == "true" else "skipped"
         if actual != expected:
             errors.append(f"{job}: expected {expected}, got {actual}")
     return errors
@@ -37,7 +45,7 @@ def check(needs: dict) -> list[str]:
 
 def main() -> None:
     needs = json.loads(os.environ["CI_NEEDS_JSON"])
-    errors = check(needs)
+    errors = check(needs, os.environ.get("CI_EVENT_NAME", ""))
     if errors:
         print("CI gate FAILED: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)
