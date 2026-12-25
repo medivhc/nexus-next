@@ -62,3 +62,86 @@ async fn relay_only_node_reaches_a_daemon_through_a_local_relay() {
     };
     tokio::join!(server, client);
 }
+
+// covers: R291, R295
+#[tokio::test]
+async fn web_node_with_loopback_filter_reaches_daemon_on_its_own_relay() {
+    // 真实浏览器 wasm 的配置是 allow_loopback_relays=false（nexus-web connect）。
+    // hint 里的 loopback 中继与浏览器自己配置的中继是同一个时，它就是可达的：
+    // R295 剥离针对的是「对端的 loopback 不是我的 loopback」，不能把入口
+    // 中继本身也剥掉，否则拨号地址只剩空集、enroll 永久卡住（web e2e）。
+    let (_relay, url) = local_relay().await;
+    let daemon = IrohTransport::bind([3; 32], Config { relay: Relay::Custom(url.clone()), discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: true,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+        .await
+        .unwrap();
+    let web = IrohTransport::bind([4; 32], Config { relay: Relay::Custom(url), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: false,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+        .await
+        .unwrap();
+    web.add_hint(daemon.node_id(), &daemon.local_hint());
+    let server = async {
+        let (conn, proto) = daemon.accept().await.unwrap();
+        assert_eq!(proto, Proto::Rpc);
+        let mut s = conn.accept_bi().await.unwrap().unwrap();
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&buf).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest).await;
+    };
+    let client = async {
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(10), web.connect(daemon.node_id(), Proto::Rpc))
+            .await
+            .expect("10 秒内没有连上：hint 里的自有 loopback 中继被剥掉")
+            .unwrap();
+        let mut s = conn.open_bi().await.unwrap();
+        s.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        assert_eq!(conn.path_kind(), Some(PathKind::Relay));
+        s.shutdown().await.unwrap();
+    };
+    tokio::join!(server, client);
+}
+
+// covers: R291, R295
+#[tokio::test]
+async fn web_node_dials_own_relay_when_hint_has_no_relay() {
+    // anchor-dev 默认配置（无 NEXUS_ALLOW_LOOPBACK_RELAYS）下，通告侧
+    // current_addr 把 localhost 中继从 hint 里剥掉；浏览器只经中继，
+    // 拨号时必须补上自己配置的中继，否则地址为空集、登记卡死。
+    let (_relay, url) = local_relay().await;
+    let daemon = IrohTransport::bind([5; 32], Config { relay: Relay::Custom(url.clone()), discovery: false, bind: Some(([127, 0, 0, 1], 0).into()), direct: true, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: false,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+        .await
+        .unwrap();
+    let web = IrohTransport::bind([6; 32], Config { relay: Relay::Custom(url), discovery: false, bind: None, direct: false, scheduling: true, rendezvous: None, allow_virtual_direct: false, keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: false,  egress_proxy: nexus_fabric_iroh::EgressProxy::Off })
+        .await
+        .unwrap();
+    web.add_hint(daemon.node_id(), &daemon.local_hint());
+    let server = async {
+        let (conn, proto) = daemon.accept().await.unwrap();
+        assert_eq!(proto, Proto::Rpc);
+        let mut s = conn.accept_bi().await.unwrap().unwrap();
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&buf).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest).await;
+    };
+    let client = async {
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(10), web.connect(daemon.node_id(), Proto::Rpc))
+            .await
+            .expect("10 秒内没有连上：hint 无中继时没有补自有中继")
+            .unwrap();
+        let mut s = conn.open_bi().await.unwrap();
+        s.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        assert_eq!(conn.path_kind(), Some(PathKind::Relay));
+        s.shutdown().await.unwrap();
+    };
+    tokio::join!(server, client);
+}

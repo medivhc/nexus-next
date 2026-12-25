@@ -586,7 +586,9 @@ impl World {
             scheduling: true,
             rendezvous: None,
             allow_virtual_direct: false,
-            keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: true,
+            // 与真实浏览器 wasm（nexus-web connect）一致：allow_loopback_relays=false。
+            // 之前这里写 true，掩盖了 hint 里 loopback 入口中继被剥掉的登记卡死。
+            keepalive: None, public_relay_fallback: false, public_relay_urls: None, allow_loopback_relays: false,
             egress_proxy: nexus_fabric_iroh::EgressProxy::Off,
         };
         let t = nexus_fabric_iroh::IrohTransport::bind(seed, config).await.expect("浏览器的传输无法启动");

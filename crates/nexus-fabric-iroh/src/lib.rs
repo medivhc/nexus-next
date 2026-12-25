@@ -915,11 +915,30 @@ impl IrohTransport {
         (Vec::new(), Vec::new())
     }
 
+    /// 本机自己配置的中继（wasm 只有启动时那一个；原生含配置池候选）。
+    fn own_relay_urls(&self) -> Vec<RelayUrl> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.relay.borrow().clone()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out: Vec<RelayUrl> = h.configured.iter().map(|(u, _)| u.clone()).collect();
+            for u in self.relay.borrow().iter() {
+                if !out.contains(u) {
+                    out.push(u.clone());
+                }
+            }
+            out
+        }
+    }
+
     /// 取对端的地址提示，拨号前再剥一次虚拟网段地址（R189）：
     /// hint 入库后隧道才起来时，入库时的过滤看不见新接口。
     fn hint_addr(&self, node: NodeId) -> Option<EndpointAddr> {
         let mut addr = self.hints.borrow().get(&node).cloned()?;
-        strip_unusable_relays(&mut addr, self.allow_loopback_relays);
+        strip_unusable_relays(&mut addr, self.allow_loopback_relays, &self.own_relay_urls());
         strip_virtual_addrs(&mut addr, &self.virtual_filter().1);
         // R291：hint 只通告自有中继，公共后备不进 hint（见 current_addr）；
         // 接收端在拨号时自行补齐——但只在 hint 里的中继本机已确认全部失效
@@ -961,6 +980,15 @@ impl IrohTransport {
                         addr = addr.with_relay_url(url);
                     }
                 }
+            }
+        }
+        // 只经中继的节点（浏览器）拨号地址里一个中继都没有时，补上自己
+        // 配置的中继：对端可能就在同一个中继上，只是 hint 里的 loopback
+        // 中继在通告侧被 R295 剥掉（anchor-dev 默认配置）。不补则拨号
+        // 地址为空集，连接永远建不起来。
+        if self.relay_only && !addr.addrs.iter().any(|a| a.is_relay()) {
+            for url in self.own_relay_urls() {
+                addr = addr.with_relay_url(url);
             }
         }
         Some(addr)
@@ -1019,7 +1047,7 @@ impl IrohTransport {
             }
         }
         // R295：通告侧同样过滤 loopback/unspecified relay URL（与接收侧共用 relay_url_is_loopback）。
-        strip_unusable_relays(&mut addr, self.allow_loopback_relays);
+        strip_unusable_relays(&mut addr, self.allow_loopback_relays, &[]);
         // R189/R295：不通告本机虚拟网卡上的地址（含 EasyTier tun），按本机虚拟地址与虚拟网段兜底过滤。
         let (own, nets) = self.virtual_filter();
         #[cfg(target_arch = "wasm32")]
@@ -1058,11 +1086,15 @@ async fn dial_timeout<F: std::future::Future>(dur: std::time::Duration, fut: F) 
 }
 
 /// R295：去掉 loopback/unspecified relay URL（复用 `nexus_fabric::relay_url_is_loopback`）。
-fn strip_unusable_relays(addr: &mut EndpointAddr, allow_loopback: bool) {
+/// 例外：与本机自己配置的中继相同的 loopback 中继保留——剥离的理由是
+/// 「对端的 loopback 不是我的 loopback」，而这个中继本机正连着、确定可达；
+/// 浏览器经 anchor-dev 的 localhost 中继登记时，hint 里只有它，剥掉就无路可拨。
+fn strip_unusable_relays(addr: &mut EndpointAddr, allow_loopback: bool, keep: &[RelayUrl]) {
     if !allow_loopback {
         addr.addrs.retain(|a| !matches!(
             a,
-            iroh::TransportAddr::Relay(u) if nexus_fabric::relay_url_is_loopback(u.as_str())
+            iroh::TransportAddr::Relay(u)
+                if nexus_fabric::relay_url_is_loopback(u.as_str()) && !keep.contains(u)
         ));
     }
 }
@@ -1110,8 +1142,8 @@ fn should_supplement_fallback(hint_relays: &[RelayUrl], failed: &[RelayUrl]) -> 
 }
 
 /// R295：接收侧一次性过滤（loopback relay + virtual_direct=false 时的虚拟网段 IP），供 add_hint 与单测共用。
-fn filter_hint_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)], allow_loopback: bool) {
-    strip_unusable_relays(addr, allow_loopback);
+fn filter_hint_addrs(addr: &mut EndpointAddr, nets: &[(std::net::IpAddr, u8)], allow_loopback: bool, keep: &[RelayUrl]) {
+    strip_unusable_relays(addr, allow_loopback, keep);
     strip_virtual_addrs(addr, nets);
 }
 
@@ -1244,7 +1276,7 @@ impl Transport for IrohTransport {
         }
         // R295：接收侧一次过滤 loopback/unspecified relay URL 与虚拟网段 IP
         // （virtual_direct=true 时 virtual_filter 为空，行为不变）。
-        filter_hint_addrs(&mut addr, &self.virtual_filter().1, self.allow_loopback_relays);
+        filter_hint_addrs(&mut addr, &self.virtual_filter().1, self.allow_loopback_relays, &self.own_relay_urls());
         if node != self.me {
             self.hints.borrow_mut().insert(node, addr);
         }
@@ -2284,7 +2316,7 @@ mod tests {
             .with_ip_addr("10.144.144.11:4433".parse().unwrap())
             .with_ip_addr("192.168.1.20:4433".parse().unwrap());
         let nets = vec![("10.144.144.0".parse().unwrap(), 24u8)];
-        filter_hint_addrs(&mut addr, &nets, false);
+        filter_hint_addrs(&mut addr, &nets, false, &[]);
         let relays: Vec<String> = addr.addrs.iter().filter_map(|a| match a {
             iroh::TransportAddr::Relay(u) => Some(u.to_string()),
             _ => None,
@@ -2293,11 +2325,24 @@ mod tests {
         let ips: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
         assert_eq!(ips, vec!["192.168.1.20:4433".to_string()], "虚拟网段 IP 必须被剥离");
 
+        // 与本机自己配置的中继相同的 loopback 中继保留（浏览器经
+        // anchor-dev localhost 中继登记的入口），别的 loopback 仍剥离。
+        let mut addr_keep = EndpointAddr::new(id)
+            .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
+            .with_relay_url("http://localhost:9999".parse().unwrap());
+        let keep: Vec<RelayUrl> = vec!["http://127.0.0.1:3341".parse().unwrap()];
+        filter_hint_addrs(&mut addr_keep, &nets, false, &keep);
+        let kept: Vec<String> = addr_keep.addrs.iter().filter_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+            _ => None,
+        }).collect();
+        assert_eq!(kept, vec!["http://127.0.0.1:3341/".to_string()]);
+
         // 显式 local-only（allow_loopback=true）保留 loopback relay，但 virtual_direct=false 仍剥离虚拟 IP。
         let mut addr2 = EndpointAddr::new(id)
             .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
             .with_ip_addr("10.144.144.11:4433".parse().unwrap());
-        filter_hint_addrs(&mut addr2, &nets, true);
+        filter_hint_addrs(&mut addr2, &nets, true, &[]);
         assert!(addr2.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(u) if u.as_str().contains("127.0.0.1"))));
         assert_eq!(addr2.ip_addrs().count(), 0);
 
@@ -2305,7 +2350,7 @@ mod tests {
         let mut addr3 = EndpointAddr::new(id)
             .with_relay_url("http://127.0.0.1:3341".parse().unwrap())
             .with_ip_addr("10.144.144.11:4433".parse().unwrap());
-        filter_hint_addrs(&mut addr3, &[], false);
+        filter_hint_addrs(&mut addr3, &[], false, &[]);
         assert_eq!(addr3.ip_addrs().count(), 1);
         assert!(!addr3.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Relay(_))));
     }
