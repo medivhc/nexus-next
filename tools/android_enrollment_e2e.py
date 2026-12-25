@@ -14,7 +14,7 @@
 
 注：本测试运行于 Android 14 容器（redroid），标注为 PASS(android-container)，不等同于真机实测。
 用法：python3 tools/android_enrollment_e2e.py --serial 127.0.0.1:5555 --relay-host <宿主机可达IP>
-      --apk target/android/nexus.apk --bin /var/tmp/nexus-target/debug/nexus
+      --apk target/android/nexus-debug.apk --bin /var/tmp/nexus-target/debug/nexus
       --android-bin target/android/x86_64/nexus --relay-bin /var/tmp/nexus-target/debug/examples/local_relay
 可加 --delegated-notice 实测委托通知；此脚本会卸载测试设备上的 Nexus，只能运行在专用容器/模拟器。
 """
@@ -351,7 +351,18 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
     if args.delegated_approval:
         open_delegated_inbox()
         print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
-        device.wait_tap_scrolling("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        try:
+            device.wait_tap_scrolling("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+        except RuntimeError:
+            tokens = device.ui_values()
+            print("委托收件箱超时诊断:", {
+                "panel_visible": "受委托审批普通设备" in tokens,
+                "signer_visible": "选择签发设备 admin" in tokens,
+                "applicant_visible": "notice-applicant" in tokens,
+                "approve_visible": "核对并批准" in tokens,
+                "busy_visible": "正在联系签发设备…" in tokens,
+            }, flush=True)
+            raise
         # WebView may omit the DOM id on the accessibility EditText. Limit any
         # fallback to the unique password field in the visible approval form.
         diagnostics = {"tree": False, "confirm": False, "exact_field": False, "password_field": False}
@@ -610,6 +621,29 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
     print("通过  多网络真入网：旧身份不变、已签名才保存、只手动切换并连接真实第二网络")
 
 
+def check_joined_topology_navigation(device):
+    """Topology is available only after a real signed roster has been joined."""
+    def vpn_id():
+        dump = device.shell("dumpsys", "connectivity")
+        agent = next((line for line in dump.splitlines()
+                      if "ni{VPN CONNECTED" in line and "sessionId=Nexus" in line), "")
+        match = re.search(r"network\{(\d+)\}", agent)
+        return match[1] if match else None
+
+    vpn = wait_for("已入网的真实 VPN 会话", vpn_id, timeout=25)
+
+    for case in ("cold", "warm"):
+        device.wait_tap(f"{case} 返回连接首页", lambda v: v == "tab_0", timeout=30)
+        device.wait_tap_scrolling(f"{case} 已入网首页拓扑入口", lambda v: v == "m1_topology", timeout=45)
+        wait_for(f"{case} 实际拓扑面板", lambda: "本机观测拓扑" in device.ui_values(), timeout=35)
+        assert vpn_id() == vpn, "拓扑导航不应重启 VPN"
+        print(f"PASS Android joined {case} home topology", flush=True)
+        if case == "cold":
+            device.wait_tap_scrolling("进入同栏终端", lambda v: v == "终端", timeout=30)
+            wait_for("已离开拓扑页面", lambda: "本机观测拓扑" not in device.ui_values(), timeout=30)
+    device.wait_tap("拓扑验收完成后回连接首页", lambda v: v == "tab_0", timeout=30)
+
+
 def run(args, work):
     proof = "nexus-android-enroll-" + secrets.token_hex(6)
     remote = "/data/local/tmp/" + proof
@@ -753,6 +787,7 @@ def run(args, work):
         if args.delegated_notice or args.delegated_approval:
             check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin, inv["invite"])
         if args.profile_enrollment:
+            check_joined_topology_navigation(device)
             check_profile_enrollment(stack, args, work, device, admin, r_url)
 
         # 7. 宿主机管理员撤销 Android 设备 -> 验证 Android fail-closed
@@ -779,7 +814,7 @@ def main():
     parser.add_argument("--serial", default="127.0.0.1:5555", help="ADB 设备序列号")
     parser.add_argument("--relay-host", required=True, type=IPv4Address, help="宿主机且 Android 容器可达的 IPv4 地址")
     parser.add_argument("--adb", type=Path, help="ADB 路径")
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/nexus")
     parser.add_argument("--android-bin", type=Path, default=ROOT / "target/android/x86_64/nexus")
     parser.add_argument("--relay-bin", type=Path, default=ROOT / "target/debug/examples/local_relay")

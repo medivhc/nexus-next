@@ -1903,6 +1903,8 @@ pub enum CtlRequest {
     /// Local-only renewal of the exact running generation.
     JobRenewV2 { job_id: String, worker: String, attempt: u32, lease_ms: u64 },
     JobListPage { node: Option<String>, capability: Option<String>, limit: u16, cursor: Option<String> },
+    /// 本机所有已发布 http/tcp 服务的登记（19.34，R300）：含非回环目标主机，供管理页显示与安全撤销。
+    LocalServiceRegistrationsV2,
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -1975,6 +1977,16 @@ pub enum DnsRuleChange {
 pub struct LocalServiceRegistration {
     pub name: String,
     pub protocol: String,
+    pub port: u16,
+    pub revision: NodeId,
+}
+
+/// 本机已发布服务的登记（R300）：额外带规范化后的目标主机。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServiceRegistrationV2 {
+    pub name: String,
+    pub protocol: String,
+    pub host: core::net::IpAddr,
     pub port: u16,
     pub revision: NodeId,
 }
@@ -2209,6 +2221,8 @@ pub enum CtlResponse {
     /// 见 [`CtlRequest::EnrollmentApproveProgress`]（R274）。
     EnrollmentApproveStatus(EnrollmentApproveStatus),
     JobListPage(JobPage),
+    /// 见 [`CtlRequest::LocalServiceRegistrationsV2`]（R300）。
+    LocalServiceRegistrationsV2(Vec<LocalServiceRegistrationV2>),
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。

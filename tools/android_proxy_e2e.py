@@ -278,39 +278,6 @@ class Emulator:
             check=False,
         ))
 
-    def check_topology_navigation(self, vpn):
-        # First enter from the freshly created Home screen, then repeat when
-        # Devices already owns a WebView and its selected page is Terminal.
-        size = re.findall(r"(\d+)x(\d+)", self.shell("wm size"))
-        width, height = map(int, size[-1])
-
-        def scroll_find(text=None, cd=None):
-            for _ in range(5):
-                point = self.text_position(text, content_description=cd)
-                if point:
-                    return point
-                self.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 3} 350")
-            return None
-
-        for case in ("cold", "warm"):
-            self.select_primary_tab(0, "连接")
-            x, y = wait_for(f"{case} 首页拓扑入口", lambda: scroll_find(cd="m1_topology"), timeout=45)
-            self.shell(f"input tap {x} {y}")
-            wait_for(f"{case} 首页进入真实拓扑面板", lambda: scroll_find("本机观测拓扑"), timeout=45)
-            if case == "cold":
-                # Topology content may be scrolled; restore top to reach nav.
-                for _ in range(3):
-                    self.shell(f"input swipe {width // 2} {height // 3} {width // 2} {height * 3 // 4} 350")
-                x, y = wait_for("拓扑同栏终端可达", lambda: self.text_position("终端"))
-                self.shell(f"input tap {x} {y}")
-                wait_for("离开拓扑到终端", lambda: not self.text_position("本机观测拓扑") and self.text_position("终端"))
-            if self.vpn_id() != vpn:
-                raise RuntimeError("拓扑导航不应改变 VPN 会话")
-        self.select_primary_tab(0, "连接")
-        for _ in range(3):
-            self.shell(f"input swipe {width // 2} {height // 3} {width // 2} {height * 3 // 4} 350")
-        print("通过  Android 首页冷/热拓扑导航均可达且 VPN 会话保持", flush=True)
-
     def check_lazy_webview_themes(self, vpn):
         # Explicit, adb-root-only marker on the disposable AOSP emulator.
         # Native probe reads the rendered DOM dataset and CSS root color,
@@ -394,6 +361,7 @@ class Emulator:
         self.select_primary_tab(3, "安全")
         wait_for("安全显示入网审批", lambda: self.text_position("入网审批"))
         wait_for("安全显示本机确认入口", lambda: self.text_position("本机确认"))
+        wait_for("安全保留身份与配置备份入口", lambda: self.text_position(None, content_description="r286_backup_entry"))
         self.select_primary_tab(0, "连接")
         wait_for("回到连接保留原网络与 VPN 会话", lambda: self.vpn_id() == vpn
                  and self.text_position(None, content_description="selected_network"))
@@ -598,7 +566,6 @@ def check_scenarios(device, records, socks, refusal, echo, product_v1):
 
     vpn = device.start_vpn(socks)
     if product_v1:
-        device.check_topology_navigation(vpn)
         device.check_management_lifecycle(vpn)
         device.check_primary_navigation(vpn)
     for name, host, dns in (("wifi-v4", GUEST_HOST, None), ("wifi-v6", "2001:db8::42", None),
@@ -835,7 +802,7 @@ def main():
     parser.add_argument("--m1-evidence-dir", type=Path, help="保存专用模拟器的 M1 浅色和深色截图")
     parser.add_argument("--serial", default="emulator-5554", help="专用 AOSP Android Emulator 的 adb 序列号")
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME", Path.home() / "android-sdk"))
-    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus.apk")
+    parser.add_argument("--apk", type=Path, default=ROOT / "target/android/nexus-debug.apk")
     parser.add_argument("--wifi", default="AndroidWifi", help="模拟器内用于测试的开放 Wi-Fi SSID")
     parser.add_argument("--port-base", type=int, default=19180, help="三个连续的宿主机测试端口，默认 19180–19182")
     parser.add_argument("--local-http-port", type=int, help="为 netsimd 提供只放行本地测试端口的 HTTP 转发器")

@@ -331,9 +331,9 @@ pub enum Cmd {
         /// 发布成多端口服务组（R159）：逗号分隔，写成 <端口>/tcp、<端口>/udp 或 <起>-<止>/udp，可以写多次；每组最多 128 个端口
         #[arg(long, value_name = "端口/协议,…", conflicts_with_all = ["proto", "env"])]
         ports: Vec<String>,
-        /// 服务在本机监听的地址
+        /// 目标主机（服务发布：回环或局域网私有 IPv4/::1 字面地址；默认 127.0.0.1）
         #[arg(long, default_value = "127.0.0.1")]
-        host: std::net::IpAddr,
+        host: String,
         /// 协议，告诉使用方怎么用：tcp、http，udp（经完整节点按名字访问，M11.5），远程桌面是 vnc 或 rdp，SSH 服务是 ssh（临时分享后访客可在浏览器里开 SSH 终端，R164）
         #[arg(long)]
         proto: Option<String>,
@@ -2186,8 +2186,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", message),
         },
         Cmd::Publish { name, ports, host, json, .. } if !ports.is_empty() => {
+            let parsed_host = match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => ip,
+                Err(_) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "端口组 --host 须为 IP 地址字面量"),
+            };
             match nexus_net_core::port_group::parse_ports(ports.iter().map(String::as_str)) {
-                Ok(ports) => (CtlRequest::PublishGroup { name: name.clone(), host: *host, ports }, *json),
+                Ok(ports) => (CtlRequest::PublishGroup { name: name.clone(), host: parsed_host, ports }, *json),
                 Err(message) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &message),
             }
         }
@@ -2203,7 +2207,11 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
                     None => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("--env 的格式应为 名字=值：{kv}")),
                 }
             }
-            let addr = std::net::SocketAddr::new(*host, *port);
+            let ip = match nexus_net_core::publish_host::parse_publish_host(host) {
+                Ok(ip) => ip,
+                Err(e) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", e.message()),
+            };
+            let addr = std::net::SocketAddr::new(ip, *port);
             (CtlRequest::Publish { name: name.clone(), addr, proto, env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
@@ -3507,11 +3515,21 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         CtlResponse::LocalServiceRegistrations(rows) => {
             if json {
                 let services: Vec<_> = rows.iter().map(|row| json!({
-                    "name": row.name, "port": row.port, "protocol": row.protocol,
+                    "name": row.name, "host": "127.0.0.1", "port": row.port, "protocol": row.protocol,
                 })).collect();
                 doc(json!({ "schema": JSON_SCHEMA, "services": services }))
             } else {
                 format!("{} 项本机回环服务登记\n", rows.len())
+            }
+        }
+        CtlResponse::LocalServiceRegistrationsV2(rows) => {
+            if json {
+                let services: Vec<_> = rows.iter().map(|row| json!({
+                    "name": row.name, "host": row.host.to_string(), "port": row.port, "protocol": row.protocol,
+                })).collect();
+                doc(json!({ "schema": JSON_SCHEMA, "services": services }))
+            } else {
+                format!("{} 项本机服务登记\n", rows.len())
             }
         }
         CtlResponse::RouteApps(list) => {

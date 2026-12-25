@@ -3,6 +3,15 @@
 Android 上的 Nexus 是一个应用（`link.bewith.nexus`）：系统的 VPN 是入口，核心和命令行的常驻程序是同一份代码，
 在应用进程里运行。功能点和已知限制见 `docs/feature-points/M3.6.md`。
 
+## 连接设置（R298）
+
+新装首次启动时预置本机连接候选（普通可编辑配置，可清空）：
+- 中继候选按序：`https://signal.bewith.link`
+- 碰头候选按序：`https://signal.bewith.link/pkarr`、`http://124.221.50.187:3341/pkarr`
+- 中继公共后备（iroh 公共中继）默认开启，碰头公共后备（`dns.iroh.link`）默认关闭（R291）；开启后核心把 `default` 追加在后备，用户可单独关闭，已保存的显式 `false` 不会被默认值覆盖。
+
+首页「我的网络」卡入口为「中继与碰头：<摘要>（更改）」，打开「中继与碰头」设置页可添加/编辑/删除/清空两类候选、单独开关公共后备并保存（`commit()` 同步写 `nexus_connection` 的 `config_v1`）。设置页提供「恢复预置候选」按钮：点击只把默认中继 `https://signal.bewith.link` 与两条默认碰头地址填入表单（保留公共后备开关），不自动保存，仍需用户点「保存并应用」才落盘生效。候选为空且公共后备关闭时显示「不使用中继（仅能直连）」/「不使用碰头服务（短加入码不可用）」，核心收到 `disabled`，绝不偷偷回退默认。`http://` 候选有非阻断风险提示。既有 `nexus_relay` prefs 或已入网/已有身份文件的 profile 升级时不注入新默认，分别迁移旧行为或保持空候选 + 公共后备，并一次性写 `seeded=true`；之后清空不再重种。损坏的 `config_v1` 不覆写原值、显示损坏横幅并临时以公共后备启动（核心仍拒绝直接传入的非法 JSON）。
+
 ## 构建
 
 需要 JDK 17+（JDK 21 建议使用 `build-tools;35.0.0` 及以上）、Android SDK（`platforms;android-34`、`build-tools`、NDK）、Node.js 22+ / npm（用于构建内嵌的 `apps/nexus-management` 前端）以及 rustup 的 Android 目标：
@@ -13,12 +22,16 @@ ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a          # 真机；
 ANDROID_HOME=~/android-sdk tools/build-android.sh arm64-v8a x86_64   # 同时包含真机与模拟器的通用 APK
 ```
 
-产物：`target/android/nexus.apk`（调试密钥签名），以及 `target/android/<abi>/nexus`（Android 上的命令行，调试用）。
+产物：`target/android/nexus-debug.apk`（调试密钥签名，默认只用于本地调试/测试），以及 `target/android/<abi>/nexus`（Android 上的命令行，调试用）。
+
+发布签名使用 `NEXUS_ANDROID_SIGNING=release`，输出 `target/android/nexus-release.apk`，缺少外部签名材料会硬失败，绝不回退 debug；完整密钥生成、离线备份、GitHub secrets/变量、验证与丢失/泄露处置见 [Android 发布签名交付清单](android-release-signing.md)。
+
+**一次性卸载说明**：0.6.12 及之前是临时 debug 签名；升级到第一个固定 release 签名版本前必须先卸载旧版（会清空身份与配置，且 0.6.12 无法先导出备份）。首个固定签名版发布前必须先递增 `Cargo.toml` 版本号（例如 0.6.13），不得重发 `v0.6.12`；面向用户的卸载/清空数据/无法先备份/之后可覆盖升级说明必须按 [发布公告模板](android-upgrade-announcement.md) 发到下载页或群公告等渠道。此后同一发布密钥签名的版本才可覆盖安装；从包含 R299 的版本起可用应用内“身份与配置备份”加密导出/导入。
 
 ## 装到手机上并加入网络
 
 ```sh
-adb install -r target/android/nexus.apk
+adb install -r target/android/nexus-debug.apk
 adb shell am start -n link.bewith.nexus/.Automation --es name phone   # 第一次会弹出 VPN 授权
 ```
 
@@ -70,6 +83,14 @@ DNS 引流的公网域名同时支持 TCP 和 UDP。设备出口的 UDP 要求�
 按应用接管开启时，VPN 内的普通 TCP/UDP DNS 查询使用本地解析。`.internal` 由 Nexus 处理，公网 A 查询返回临时地址，实际解析由选定出口负责。AAAA 和其他查询类型返回空应答，端口 853 关闭。应用自行通过 HTTPS 发送的 DNS 内容仍是应用流量的一部分。绕过应用使用系统网络及其 DNS。
 
 「代理规则」可查看、添加和删除域名规则，并选择 Nexus 设备出口或 SOCKS5 上游。也可以粘贴 Clash/Mihomo 的 `rules` 或 `payload` 中的 `DOMAIN-SUFFIX` 条目。`DIRECT` 和 `REJECT` 保持原义，一个命名策略及未写策略的条目使用所填出口。导入按原顺序追加，已有规则先匹配。遇到其他规则类型、多个命名策略或无等价行为的内置策略，界面标出原因，整批保留原来的配置。
+
+## 身份与配置加密备份（R299）
+
+安全设置原生卡片中有「身份与配置备份」入口（`BackupActivity`，不导出、不接收外部 Intent 数据）。它只备份**当前选中网络 profile**，导出为单个 `NEXUSBKP` v1 加密文件（Argon2id 19 MiB/2 轮/1 并行 + AES-256-GCM，口令按 UTF-8 字节 12..1024，不 trim/不规范化），建议文件名 `nexus-backup-YYYYMMDD-HHmmss.nxbak`；通过系统 SAF 选择位置，不申请存储权限，不经过分享 Provider，导出/导入都不写明文临时文件（导入的 payload 只在进程内存中处理并清零）。备份口令丢失无法恢复，没有后门。
+
+**备份文件可恢复本机设备身份、网络根材料、代理订阅等秘密，等同于身份私钥**；只应保存在可信离线位置，不要发给不可信的人。不包含 Vault、工作区/下载任务、诊断日志、Android Keystore 签名审批硬件密钥、推送登记、`VPN_ENABLED`、快捷开关标记、测速历史、`proxy-engine/runtime.*`/`controller.secret`/`hits.json`/`engine.log` 以及其他网络 profile。导入不自动启动 VPN，`VPN_ENABLED` 不恢复；其他 profile 不变。代理 `config.json` 中的 `binary_path` 在导入时被丢弃，只使用应用私有 bundled 引擎。
+
+导出要求当前 profile 已有 `device_key.bin`（32 字节）且 VPN/核心完全停止、无待处理入网申请、无未恢复导入事务；这些前置检查在打开系统 SAF 文件选择器之前完成，页面顶部持续显示 VPN 状态与「导出/导入前需先停止 VPN」提示，并提供一键停止 VPN；否则报 `not_initialized`/`vpn_running`/`pending_enrollment` 等固定错误且不生成文件。任何导出失败路径都会 best-effort 删除/截断已创建的 SAF 目标，避免留下 0 字节 `.nxbak`。导出成功提示会明确“口令遗失无法恢复、保存到可信离线位置、建议实际导入验证一次恢复”；导入成功后提示手动重启 VPN，并核对旧设备已停用或清除数据，避免两台设备共用同一身份。导入先完整解密/校验并展示摘要：未入网目标确认一次，已入网目标显示覆盖警告（不会撤销管理员端记录，旧身份未备份无法恢复）并连续确认两次；导入采用 `staging/backup/journal` 事务与原子替换，失败或进程被杀后下次启动自动回滚，损坏 journal 或回滚失败会阻塞 VPN/备份入口并提示保留证据。失败恢复时旧的可选文件（如旧 `root_key.bin`/`connectivity-v1.bin`/代理订阅）必须被删除或恢复，不留下半状态。旧手机应停用或清除 Nexus 数据，避免两台设备共用同一已恢复身份。
 
 ## 信息架构、日夜主题与 UI 美化（2026-12-25）
 

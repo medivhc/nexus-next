@@ -96,7 +96,7 @@ class PlanStepTests(unittest.TestCase):
             wire_test.command,
             (
                 "cargo", "test", "--locked", "--quiet", "-p", "nexus-wire",
-                "--lib", "--test", "class", "--test", "framing_properties",
+                "--lib", "--test", "class", "--test", "framing_properties", "--test", "local_service_v2",
             ),
         )
         protocol = find_step(plan, "protocol:wire-compat-fixtures")

@@ -14,6 +14,7 @@ pub mod path_selector;
 pub mod policy;
 pub mod port_group;
 pub mod power;
+pub mod publish_host;
 pub mod proxy_engine;
 pub mod route_optimizer;
 pub mod rfb;

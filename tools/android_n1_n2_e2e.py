@@ -461,7 +461,7 @@ class Runner:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--serial", default="emulator-5554")
-    p.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus.apk"))
+    p.add_argument("--apk", default=os.path.join(ROOT, "target/android/nexus-debug.apk"))
     p.add_argument("--cli", default=os.path.join(ROOT, "target/android/x86_64/nexus"))
     p.add_argument("--home-bin", default=os.path.join(ROOT, "target/debug/nexus"))
     p.add_argument("--skip-install", action="store_true")

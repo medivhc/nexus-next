@@ -2074,6 +2074,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Publish { name, addr, proto, env } => self.publish(name, addr, proto, env).map(|path| CtlResponse::Published { path }),
             CtlRequest::Unpublish { name } => self.unpublish(&name).map(|()| CtlResponse::Ok),
             CtlRequest::LocalServiceRegistrations => Ok(CtlResponse::LocalServiceRegistrations(self.local_service_registrations())),
+            CtlRequest::LocalServiceRegistrationsV2 => Ok(CtlResponse::LocalServiceRegistrationsV2(self.local_service_registrations_v2())),
             CtlRequest::LocalServiceRemove { name, revision } => self.local_service_remove(&name, revision).map(|()| CtlResponse::Ok),
             CtlRequest::ServiceHealth { node, name, probe } => {
                 let cancelled = server.tx.clone();
@@ -2273,6 +2274,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 | CtlRequest::PublishGroup { .. }
                 | CtlRequest::Unpublish { .. }
                 | CtlRequest::LocalServiceRegistrations
+                | CtlRequest::LocalServiceRegistrationsV2
                 | CtlRequest::LocalServiceRemove { .. }
                 | CtlRequest::ServiceHealthConfigure { .. }
                 | CtlRequest::RouteAdd { .. }
@@ -3506,6 +3508,11 @@ impl<T: Transport, S: System> Node<T, S> {
         if self.port_groups.has(&name) {
             return Err(err(ErrorCode::InvalidInput, format!("已经有叫 {name} 的端口组：服务和端口组不能重名")));
         }
+        if addr.port() == 0 {
+            return Err(err(ErrorCode::InvalidInput, "请确认服务名、TCP/HTTP 及 1–65535 的本机端口"));
+        }
+        nexus_net_core::publish_host::check_publish_ip(addr.ip())
+            .map_err(|e| err(ErrorCode::InvalidInput, e.message()))?;
         let mut services = self.services.borrow_mut();
         if services.iter().any(|s| s.name == name) {
             return Err(err(ErrorCode::InvalidInput, format!("服务 {name} 已经发布了")));
@@ -3545,6 +3552,23 @@ impl<T: Transport, S: System> Node<T, S> {
                 });
                 nexus_wire::LocalServiceRegistration {
                     name: service.name.clone(), protocol: service.proto.clone(), port: service.addr.port(), revision,
+                }
+            }).collect()
+    }
+
+    fn local_service_registrations_v2(&self) -> Vec<nexus_wire::LocalServiceRegistrationV2> {
+        let mut revisions = self.local_service_revisions.borrow_mut();
+        self.services.borrow().iter()
+            .filter(|service| matches!(service.proto.as_str(), "http" | "tcp"))
+            .map(|service| {
+                let revision = *revisions.entry(service.name.clone()).or_insert_with(|| {
+                    let mut random = [0; 32];
+                    self.system.random(&mut random);
+                    NodeId(random)
+                });
+                nexus_wire::LocalServiceRegistrationV2 {
+                    name: service.name.clone(), protocol: service.proto.clone(),
+                    host: service.addr.ip(), port: service.addr.port(), revision,
                 }
             }).collect()
     }

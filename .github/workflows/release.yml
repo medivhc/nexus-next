@@ -212,6 +212,35 @@ jobs:
         with:
           ref: ${{ steps.tag.outputs.tag || github.sha }}
 
+      - name: Tag matches Cargo.toml version
+        if: steps.tag.outputs.tag != ''
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "Cargo.toml: $v, tag: ${{ steps.tag.outputs.tag }}"
+          test "v$v" = "${{ steps.tag.outputs.tag }}"
+
+      - name: Check signing secrets and certificate variable
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_CERT_SHA256; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required signing secrets/variables: ${missing[*]}" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$ANDROID_CERT_SHA256" | tr -d ':' | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "::error::ANDROID_CERT_SHA256 must be 64 hex characters (optional colons)" >&2
+            exit 1
+          fi
+
       - name: Free disk space
         run: |
           df -h /
@@ -253,15 +282,58 @@ jobs:
           rm -rf "$RUNNER_TEMP/clash-rs-src"
           ls -lh target/clash-rs/arm64-v8a/libclashrs.so target/clash-rs/x86_64/libclashrs.so
 
-      - name: Build Android APK
+      - name: Decode release keystore into RUNNER_TEMP
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/nexus-release.p12"
+          chmod 600 "$RUNNER_TEMP/nexus-release.p12"
+          keytool -list -alias "$ANDROID_KEY_ALIAS" -keystore "$RUNNER_TEMP/nexus-release.p12"             -storepass:env ANDROID_KEYSTORE_PASSWORD > /dev/null
+
+      - name: Build release Android APK
+        env:
+          NEXUS_ANDROID_SIGNING: release
+          NEXUS_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/nexus-release.p12
+          NEXUS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NEXUS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NEXUS_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NEXUS_ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
         run: |
           tools/build-android.sh arm64-v8a x86_64
-          unzip -l target/android/nexus.apk | grep -q 'lib/arm64-v8a/libclashrs.so'
-          unzip -l target/android/nexus.apk | grep -q 'lib/x86_64/libclashrs.so'
+
+      - name: Verify release APK signature and versions
+        env:
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          version_json=$(python3 tools/android_release.py version-info --cargo-toml Cargo.toml)
+          version_name=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$version_json")
+          version_code=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version_code"])' "$version_json")
+          python3 tools/android_release.py verify-apk \
+            --apk target/android/nexus-release.apk \
+            --build-tools "$ANDROID_HOME/build-tools/34.0.0" \
+            --expected-sha256 "$ANDROID_CERT_SHA256" \
+            --expected-version-name "$version_name" \
+            --expected-version-code "$version_code"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs target/android/nexus-release.apk
+
+      - name: Package release APK
+        run: |
+          set -euo pipefail
+          unzip -l target/android/nexus-release.apk | grep -q 'lib/arm64-v8a/libclashrs.so'
+          unzip -l target/android/nexus-release.apk | grep -q 'lib/x86_64/libclashrs.so'
           mkdir -p dist
-          cp target/android/nexus.apk "dist/nexus-${{ steps.tag.outputs.version }}-android.apk"
+          cp target/android/nexus-release.apk "dist/nexus-${{ steps.tag.outputs.version }}-android.apk"
           rm -rf target/clash-rs
           ls -lh dist
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nexus-release.p12"
 
       - uses: actions/upload-artifact@v4
         with:

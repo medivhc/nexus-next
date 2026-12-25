@@ -299,7 +299,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default=None)
     ap.add_argument("--docker", default=None, help="直接使用 docker exec/cp 连接 redroid 容器")
-    ap.add_argument("--apk", default="target/android/nexus.apk")
+    ap.add_argument("--apk", default="target/android/nexus-debug.apk")
     ap.add_argument("--nexus-bin", default="target/android/x86_64/nexus")
     args = ap.parse_args()
 

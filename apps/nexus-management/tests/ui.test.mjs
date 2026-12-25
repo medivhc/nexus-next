@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
+import ts from "typescript";
 
 const origin = new URL("../dist/", import.meta.url);
 const contentTypes = {
@@ -117,7 +118,11 @@ test("browses a device, reads only its observed flow, and probes on explicit req
             if (request.name !== "fixture-web" || request.port !== 8081 || request.protocol !== "http" || !request.confirmed || request.device) {
               throw new Error("unexpected publish request");
             }
-            data.local_service_registrations.services = [{ name: "fixture-web", port: 8081, protocol: "http", revision: "a".repeat(64) }];
+            const host = request.host ?? "127.0.0.1";
+            if (request.host !== undefined && request.host !== "192.168.1.20" && request.host !== "::1") {
+              throw new Error("unexpected publish host");
+            }
+            data.local_service_registrations.services = [{ name: "fixture-web", host, port: 8081, protocol: "http", revision: "a".repeat(64) }];
             if (!data.services.services.some((row) => row.name === "fixture-web")) {
               data.services.services.push({ name: "fixture-web", protocol: "http" });
             }
@@ -367,10 +372,21 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     assert.equal(await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /laptop/ }).getAttribute("aria-pressed"), "true");
     const publisher = page.getByRole("region", { name: "发布本机服务" });
     assert.equal(await publisher.count(), 1);
+    await publisher.getByText(/nexus connect phone\/adb-pair --listen 127\.0\.0\.1:15556/).waitFor();
+    await publisher.getByText(/adb pair 127\.0\.0\.1:15556/).waitFor();
     await publisher.getByText(/nexus connect phone\/adb --listen 127\.0\.0\.1:15555/).waitFor();
     await publisher.getByText(/adb connect 127\.0\.0\.1:15555/).waitFor();
+    await publisher.getByText(/配对端口只监听局域网地址/).waitFor();
+    await publisher.getByText(/目标主机填该对话框显示的局域网 IP（只填 IP，不要带 :端口）/).waitFor();
+    await publisher.getByText(/本机端口填对话框里的配对端口/).waitFor();
+    await publisher.getByText(/协议从默认 HTTP 改为 TCP/).waitFor();
+    await publisher.getByText(/目标主机保持 127\.0\.0\.1/).waitFor();
+    await publisher.getByText(/本机端口填「无线调试」主页面显示的端口/).waitFor();
+    await publisher.getByText(/协议同样选 TCP/).waitFor();
+    await publisher.getByText(/配对\/调试完成后，请在下方「已登记的本机服务」取消发布/).waitFor();
     await publisher.getByText(/发布 ADB 端口意味着获授权设备可以调试本机/).waitFor();
     await publisher.getByText(/无线调试端口每次重新开启都会变化，端口变化后需要重新发布/).waitFor();
+    assert.equal(await publisher.getByRole("textbox", { name: "目标主机" }).inputValue(), "127.0.0.1");
     // 面板在设备列表之后、详情区之前（移动端少滚动）。
     assert.equal(await page.evaluate(() => {
       const panel = document.querySelector('[aria-label="发布本机服务"]');
@@ -396,7 +412,49 @@ test("browses a device, reads only its observed flow, and probes on explicit req
     await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
     await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
     await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
-    await publisher.getByText("本机暂无可取消发布的回环 HTTP/TCP 服务。").waitFor();
+    await publisher.getByText("本机暂无可取消发布的 HTTP/TCP 服务。").waitFor();
+    // R300：非法目标主机在预览前被拒绝，不发请求；各类固定文案
+    const publishCount = () => page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish").length);
+    const beforeInvalid = await publishCount();
+    for (const [host, message] of [
+      ["169.254.169.254", /不能发布链路本地或云元数据地址/],
+      ["8.8.8.8", /只能发布本机回环或局域网私有地址/],
+      ["0.0.0.0", /不能发布未指定地址/],
+      ["example.com", /目标主机须为 IPv4 或 IPv6 字面地址/],
+    ]) {
+      await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+      await publisher.getByRole("textbox", { name: "目标主机" }).fill(host);
+      await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+      await publisher.getByRole("button", { name: "预览发布" }).click();
+      await publisher.getByRole("alert").filter({ hasText: message }).waitFor();
+      assert.equal(await publishCount(), beforeInvalid, `非法主机 ${host} 不得发请求`);
+    }
+    // IPv6 回环预览 [::1]:8081
+    await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+    await publisher.getByRole("textbox", { name: "目标主机" }).fill("::1");
+    await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    await publisher.getByText("fixture-web → [::1]:8081（HTTP）").waitFor();
+    await publisher.getByRole("button", { name: "取消发布" }).click();
+    // 非回环目标：预览/完整风险文案/请求带 host/列表与取消确认显示实际地址
+    await publisher.getByRole("textbox", { name: "服务名" }).fill("fixture-web");
+    await publisher.getByRole("textbox", { name: "目标主机" }).fill("192.168.1.20");
+    await publisher.getByRole("spinbutton", { name: "本机端口" }).fill("8081");
+    await publisher.getByRole("button", { name: "预览发布" }).click();
+    const confirmGroup = publisher.getByRole("group", { name: "确认发布本机服务" });
+    await confirmGroup.getByText("fixture-web → 192.168.1.20:8081（HTTP）").waitFor();
+    await confirmGroup.getByText("注意：192.168.1.20:8081 是局域网地址，不是仅本机回环。发布后，获得访问授权的 Nexus 设备可以经 Nexus 连接这个地址；请只确认你信任这些设备访问该服务。").waitFor();
+    await publisher.getByRole("button", { name: "确认发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "未验证应用是否正在监听" }).waitFor();
+    const lastPublish = (await page.evaluate(() => window.testRequests.filter(({ request }) => request?.operation === "local_service_publish")));
+    assert.deepEqual(lastPublish[lastPublish.length - 1].request, {
+      operation: "local_service_publish", name: "fixture-web", host: "192.168.1.20", port: 8081, protocol: "http", confirmed: true,
+    });
+    await publisher.getByText(/192\.168\.1\.20:8081/).waitFor();
+    await publisher.getByRole("button", { name: "取消发布 fixture-web", exact: true }).click();
+    await publisher.getByText("移除 fixture-web → 192.168.1.20:8081 的登记。不会停止应用；已建立的连接不会因此被主动断开。").waitFor();
+    await publisher.getByRole("button", { name: "确认取消发布", exact: true }).click();
+    await publisher.getByRole("status").filter({ hasText: "已取消发布 fixture-web" }).waitFor();
     // 选中本机后发布面板仍只有一个（不与详情区重复渲染）。
     await page.getByRole("region", { name: "设备列表" }).getByRole("button", { name: /phone/ }).click();
     assert.equal(await page.getByRole("region", { name: "发布本机服务" }).count(), 1);
@@ -1037,3 +1095,27 @@ test("toggles light/dark theme with persistence and completes D3 safe rule delet
   }
 });
 
+
+
+test("R300 shared publish host vectors and parser match Rust", async () => {
+  // covers: R300 F300-4 F300-5
+  const source = await readFile(new URL("../src/publishHost.ts", import.meta.url), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
+  const vectors = JSON.parse(await readFile(
+    new URL("../../../crates/nexus-net-core/tests/fixtures/publish_host_vectors.json", import.meta.url), "utf8"));
+  assert.ok(vectors.length >= 50);
+  for (const row of vectors) {
+    const result = mod.parsePublishHost(row.input);
+    if (row.accepted) {
+      assert.equal(result.ok, true, `${row.input} 应被接受`);
+      assert.equal(result.host, row.canonical, `${row.input} 规范值`);
+      assert.equal(result.loopback, row.canonical === "::1" || row.canonical.startsWith("127."), `${row.input} loopback`);
+    } else {
+      assert.equal(result.ok, false, `${row.input} 应被拒绝`);
+      assert.equal(result.message, row.message, `${row.input} 错误文案`);
+    }
+  }
+});

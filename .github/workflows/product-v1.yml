@@ -207,7 +207,7 @@ jobs:
              git diff --name-only HEAD^1 HEAD -- tools/android_remote_management_e2e.py |
                grep -Fxq 'tools/android_remote_management_e2e.py'; then
             python3 -u tools/android_remote_management_e2e.py --confirm-capture --serial emulator-5554 \
-              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-vpn-confirmation.log || capture=$?
@@ -219,7 +219,7 @@ jobs:
              grep -Exq 'tools/android_management_e2e\.py|apps/nexus-management/src/InboxPanel\.tsx|android/src/link/bewith/nexus/(ApprovalNotifier|ManagementActivity)\.java|crates/nexus-runtime/src/inbox\.rs' target/product-v1-inbox-changed.txt; then
             { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
             python3 -u tools/android_management_e2e.py --check-inbox --inbox-only --serial emulator-5554 \
-              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-inbox.log || inbox=$?
@@ -231,7 +231,7 @@ jobs:
              grep -Exq 'tools/android_management_e2e\.py|apps/nexus-management/src/(SensorsPanel|InboxPanel)\.tsx|android/src/link/bewith/nexus/(ApprovalNotifier|ManagementActivity|SensorCaptureActivity|PhoneSensorService|PhoneSensors)\.java|android/AndroidManifest\.xml|crates/nexus-runtime/src/sensor\.rs|crates/nexus-android/src/sensors\.rs' target/product-v1-sensors-changed.txt; then
             { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
             python3 -u tools/android_management_e2e.py --check-sensors --sensors-only --serial emulator-5554 \
-              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-sensors.log || sensors=$?
@@ -243,7 +243,7 @@ jobs:
              grep -Exq 'tools/android_management_e2e\.py|tools/android-management-probe/FakeDistributor\.java|android/src/link/bewith/nexus/(PushWake|PushWakeActivity|UnifiedPushReceiver|ApprovalNotifier)\.java|android/AndroidManifest\.xml|crates/nexus-runtime/src/push_wake\.rs|crates/nexus-android/src/push_wake\.rs' target/product-v1-push-changed.txt; then
             { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
             python3 -u tools/android_management_e2e.py --check-push --push-only --serial emulator-5554 \
-              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+              --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-push-wake.log || push_wake=$?
@@ -278,7 +278,7 @@ jobs:
               WASM_OPT="$RUNNER_TEMP/binaryen-version_123/bin/wasm-opt" bash tools/build-web.sh &&
               { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_share_link_e2e.py --serial emulator-5554 --bin target/release/nexus \
-                --dist web/dist --apk target/android/nexus.apk
+                --dist web/dist --apk target/android/nexus-debug.apk
             } 2>&1 | tee target/product-v1-share-link.log || share_link=$?
           fi
           # R167/R168: per-app routing list shows apps and one-tap modes persist.
@@ -289,7 +289,7 @@ jobs:
             {
               { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_app_routing_e2e.py --serial emulator-5554 --sdk "$ANDROID_HOME" \
-                --apk target/android/nexus.apk
+                --apk target/android/nexus-debug.apk
             } 2>&1 | tee target/product-v1-app-routing.log || app_routing=$?
           fi
           # Pinned Workspace download: real Android UI and independent app-private on-disk hash verification.
@@ -300,7 +300,7 @@ jobs:
             {
               { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_workspace_download_e2e.py --serial emulator-5554 \
-                --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus.apk \
+                --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
                 --bin target/release/nexus --android-bin target/android/x86_64/nexus \
                 --relay-bin target/release/examples/local_relay
             } 2>&1 | tee target/product-v1-workspace-download.log || workspace_download=$?
