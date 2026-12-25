@@ -117,22 +117,28 @@ final class ManagementPane {
             && new java.io.File(host.getFilesDir(), ".nexus-test-theme-probe").isFile();
     }
 
-    private void probeRenderedTheme(WebView web, int generation, int remaining) {
-        web.postDelayed(() -> {
-            if (view != web || generation != themeProbeGeneration || !themeProbeEnabled()) return;
-            web.evaluateJavascript(
-                "document.documentElement.dataset.theme+'|'+getComputedStyle(document.documentElement).backgroundColor",
-                result -> {
-                    if (view != web || generation != themeProbeGeneration || !themeProbeEnabled()) return;
-                    String expected = JSONObject.quote(NexusTheme.resolvedNight(host)
-                        ? "dark|rgb(11, 15, 23)" : "light|rgb(244, 246, 250)");
-                    // Never log an arbitrary script result or page data.
-                    if (expected.equals(result)) {
-                        android.util.Log.d("NexusThemeProbe", themeProbeCase + " " + expected);
-                    } else if (remaining > 1) {
-                        probeRenderedTheme(web, generation, remaining - 1);
-                    }
-                });
+    private void probeRenderedTheme(final WebView web, final int generation, final int remaining) {
+        web.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (view != web || generation != themeProbeGeneration || !themeProbeEnabled()) return;
+                web.evaluateJavascript(
+                    "document.documentElement.dataset.theme+'|'+getComputedStyle(document.documentElement).backgroundColor",
+                    new android.webkit.ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String result) {
+                            if (view != web || generation != themeProbeGeneration || !themeProbeEnabled()) return;
+                            String expected = JSONObject.quote(NexusTheme.resolvedNight(host)
+                                ? "dark|rgb(11, 15, 23)" : "light|rgb(244, 246, 250)");
+                            // Never log an arbitrary script result or page data.
+                            if (expected.equals(result)) {
+                                android.util.Log.d("NexusThemeProbe", themeProbeCase + " " + expected);
+                            } else if (remaining > 1) {
+                                probeRenderedTheme(web, generation, remaining - 1);
+                            }
+                        }
+                    });
+            }
         }, 150);
     }
 
