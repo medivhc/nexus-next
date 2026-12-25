@@ -420,23 +420,31 @@ pub mod android_jni {
         }
     }
 
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    /// Construct both providers before publishing either; each start owns new Service references.
+    pub struct Providers {
+        protector: std::sync::Arc<AndroidJniProtector>,
+        resolver: std::sync::Arc<AndroidJniDnsResolver>,
+    }
 
-    /// 在 nativeStart 中安装一次；安装后中继拨号/proxy/探针 socket 均在 connect 前
-    /// protect，且中继 DNS 解析只走非 VPN 物理网络 DNS。
-    pub fn install(env: &mut jni::JNIEnv, service: &JObject) {
-        INSTALLED.call_once(|| {
-            if let Ok(protector) = AndroidJniProtector::new(env, service) {
-                nexus_fabric_iroh::egress_guard::set_global_protector(Some(
-                    std::sync::Arc::new(protector),
-                ));
-            }
-            if let Ok(resolver) = AndroidJniDnsResolver::new(env, service) {
-                nexus_fabric_iroh::egress_guard::set_global_dns_resolver(Some(
-                    std::sync::Arc::new(resolver),
-                ));
-            }
-        });
+    impl Providers {
+        pub fn new(env: &mut jni::JNIEnv, service: &JObject) -> jni::errors::Result<Self> {
+            Ok(Self {
+                protector: std::sync::Arc::new(AndroidJniProtector::new(env, service)?),
+                resolver: std::sync::Arc::new(AndroidJniDnsResolver::new(env, service)?),
+            })
+        }
+
+        /// Called under the daemon lifecycle lock, before spawning the runtime.
+        pub fn install(self) {
+            nexus_fabric_iroh::egress_guard::set_global_protector(Some(self.protector));
+            nexus_fabric_iroh::egress_guard::set_global_dns_resolver(Some(self.resolver));
+        }
+    }
+
+    /// Called under the same lock, after runtime shutdown or spawn failure.
+    pub fn clear() {
+        nexus_fabric_iroh::egress_guard::set_global_protector(None);
+        nexus_fabric_iroh::egress_guard::set_global_dns_resolver(None);
     }
 }
 
