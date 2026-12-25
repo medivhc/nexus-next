@@ -55,7 +55,7 @@ step "构建运行二进制"          cargo build --quiet -p nexus-cli --bin nex
 if [ "$CI_GROUP" = "build" ] || { [ "$CI_GROUP" = "all" ] && [ "${NEXUS_CI_PR_MODE:-0}" != "1" ]; }; then
   step "编译测试"              cargo test --no-run --quiet
 fi
-step "L1 纯逻辑"               cargo test --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core
+step "L1 纯逻辑"               cargo test --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-proxy-core -p nexus-mobile-core -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core
 step "统一分流预览" cargo test --locked --quiet -p nexus-cli --test unified_route_preview
 step "L1 命令行与运行时单元"   cargo test --quiet -p nexus-cli -p nexus-runtime -p nexus-fabric-iroh --lib --bins
 L2_SIM_A=(--test scenarios --test agent --test anchor --test proxy --test fullnode --test drive_sync --test drive_prefetch --test recover --test mcp --test session_restart --test open --test vault --test web_service --test network_runtime --test n6_http_rewrite --test web_approval --test exit_policy)

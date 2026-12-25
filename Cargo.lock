@@ -3275,6 +3275,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-mobile-core"
+version = "0.6.12"
+dependencies = [
+ "nexus-mesh-core",
+ "serde",
+]
+
+[[package]]
 name = "nexus-net-core"
 version = "0.6.12"
 dependencies = [
@@ -3283,6 +3291,30 @@ dependencies = [
  "serde",
  "sha1",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "nexus-proxy"
+version = "0.6.12"
+dependencies = [
+ "blake3",
+ "getrandom 0.3.4",
+ "nexus-proxy-core",
+ "rcgen",
+ "ring",
+ "rustls",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "nexus-proxy-core"
+version = "0.6.12"
+dependencies = [
+ "aho-corasick",
+ "ring",
+ "serde",
 ]
 
 [[package]]
