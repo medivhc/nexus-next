@@ -161,7 +161,7 @@ Agent 模型默认只拥有管理设备签发时写明的 `能力@资源`，而�
 
 **正式渠道：GitHub Private Vulnerability Reporting**（2026-12-25 维护者拍板）。请通过仓库
 Security 页的「Report a vulnerability」私下提交，不要用公开 Issue/PR 报告漏洞细节。
-启用状态以仓库 Settings → Code security → Private vulnerability reporting 为准；若入口暂不可见，
+截至 2026-12-25 仓库设置尚未开启（实查 enabled=false），待维护者开启后入口可见；开启状态以仓库 Settings → Code security → Private vulnerability reporting 为准；入口暂不可见期间，
 说明维护者尚未在仓库设置中开启该功能，此时先保留脱敏证据、暂缓公开技术细节，或只开一个
 不含漏洞细节的公开 issue 请维护者开启。提交内容包含最小复现、影响版本/提交、环境与脱敏证据。
 
