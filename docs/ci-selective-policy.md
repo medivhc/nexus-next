@@ -92,7 +92,8 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 ### Full CI 构建与缓存说明
 
 - CI 设置 `CARGO_PROFILE_DEV_DEBUG=0`（只应用于 CI job，不改本地 `Cargo.toml` 的 dev profile，保留 debug assertions），减少 test binary 的链接和缓存传输开销。
-- `ci-build` 编译测试和辅助二进制后，通过 `actions/cache/save` 保存以当前 commit + `Cargo.lock` 为 key 的 `target` cache（供同一次运行的 `ci-test` 分片精确恢复）；`ci-lint` 与 `ci-test` 只 restore 不 save。`Swatinem/rust-cache` 仅负责 cargo registry/git，使用固定的 `shared-key`；main/nightly 的受信任 cache 由 main 推送保存。
+- `ci-build` 编译测试和辅助二进制后，通过 `actions/cache/save` 保存仅按实际 checkout commit（PR 为合并提交）、Rust/Cargo 版本、OS/架构、CI profile 与 `Cargo.lock` 标识的 v2 `target` cache；不使用前缀回退或改写 mtime。Cargo 正常验证 fingerprint；`ci-lint` 与 `ci-test` 只 restore 不 save。各 L3 消费者明确重新运行 Cargo build，确保缓存未命中、上传失败或 fork 时不存在旧/缺失的直接执行文件；必需的多路径与满载测试不允许前置条件不足而跳过。`Swatinem/rust-cache` 仅负责 cargo registry/git，使用固定的 `shared-key`；main/nightly 的受信任 cache 由 main 推送保存。
+- 验收待补：同一 PR head 在 base 变化且 lock 不变时不得命中旧 cache；cache 上传失败/fork 冷缓存时，各 L3 仍执行；比较冷/暖 gate 总耗时和 runner-minutes。此处不声称已完成实测。
 - 默认本地入口 `bash tools/ci.sh`（`NEXUS_CI_GROUP=all`）仍按原顺序运行全部步骤，不依赖 GitHub Actions 的权重；如果分片执行有问题，可直接回退 workflow 到单 `ci` job 调用同一脚本，测试覆盖不变。
 - 当前不降低 `opt-level`、不关闭 debug assertions，避免行为变化和时序测试失真；后续优化必须单独以实测前后耗时和测试覆盖证据评估。
 

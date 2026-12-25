@@ -144,13 +144,21 @@ jobs:
           cache-all-crates: true
           save-if: false
 
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          # PR checkout is the synthetic merge, not the PR head.
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+
       - name: Restore cargo target cache
         uses: actions/cache/restore@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ci-full-target-
+          key: ${{ steps.target-key.outputs.key }}
 
       - name: Install compiler object cache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -218,14 +226,22 @@ jobs:
           cache-all-crates: true
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          # PR checkout is the synthetic merge, not the PR head.
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+
       - name: Restore cargo target cache
         id: target-cache
         uses: actions/cache/restore@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ci-full-target-
+          key: ${{ steps.target-key.outputs.key }}
 
       - name: Install compiler object cache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -239,7 +255,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ steps.target-key.outputs.key }}
 
       - name: Compiler cache statistics
         if: always()
@@ -312,20 +328,24 @@ jobs:
           cache-all-crates: true
           save-if: false
 
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          # PR checkout is the synthetic merge, not the PR head.
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+
       - name: Restore cargo target cache from ci-build
         id: target-cache
         uses: actions/cache/restore@v4
         with:
           path: target
-          key: ci-full-target-${{ github.event.pull_request.head.sha || github.sha }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ci-full-target-
+          key: ${{ steps.target-key.outputs.key }}
 
-      - name: Refresh restored target mtimes
-        if: steps.target-cache.outputs.cache-hit == 'true'
-        # Checkout gives source files fresh mtimes; mark same-commit cached
-        # artifacts newer so Cargo reuses the build instead of rebuilding.
-        run: find target -type f -exec touch {} +
+      # Cargo validates restored fingerprints normally; no mtime rewriting.
 
       - name: Install compiler object cache
         uses: mozilla-actions/sccache-action@v0.0.11

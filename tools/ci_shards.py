@@ -40,6 +40,8 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "L2 运行时网络（出口 UDP、DNS）",
     ),
     "l3-core": (
+        "L3 core 运行二进制准备",
+        "L3 core 发布包二进制校验",
         "设备审批入网与发现服务",
         "L3 本机中继",
         "Product V1 服务、流量与本机管理",
@@ -57,11 +59,15 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "分享 SSH 服务：浏览器内终端（R164）",
     ),
     "l3-real": (
+        "L3 real 运行二进制准备",
+        "L3 real worker 二进制校验",
         "L3 真实场景",
         "Workspace 目录增量交付",
         "R261 真实本机 worker 回执",
     ),
     "l3-infra": (
+        "L3 infra 运行二进制准备",
+        "L3 infra 中继二进制校验",
         "L3 用户手册",
         "L3 新旧混跑（自检）",
         "L3 满载测量",

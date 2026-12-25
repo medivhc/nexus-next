@@ -62,7 +62,22 @@ step "L2 仿真场景"             cargo test --quiet --test scenarios --test te
 step "L2 运行时网络（出口 UDP、DNS）" cargo test --quiet -p nexus-testkit --test network_runtime --test n3_dns_runtime
 # 完整节点的场景要建虚拟网卡（CAP_NET_ADMIN）：不是 root 但能免密 sudo 时（例如 GitHub 的 runner），
 # 给测试用的二进制加上这项能力；都不行时跳过这些场景并说明。
+# Revalidate the helper in the consuming runner before using it or assigning capabilities.
+if [ "$CI_GROUP" != "all" ]; then
+  step "L3 core 运行二进制准备" cargo build --locked --quiet -p nexus-cli --bin nexus
+  step "L3 real 运行二进制准备" cargo build --locked --quiet -p nexus-cli --bin nexus
+  step "L3 infra 运行二进制准备" cargo build --locked --quiet -p nexus-cli --bin nexus
+fi
 FULLNODE="--test fullnode"
+REQUIRE_REAL=0
+REQUIRE_ARGS=()
+case "$CI_GROUP" in
+  l3-core|l3-real|l3-infra)
+    REQUIRE_REAL=1
+    REQUIRE_ARGS=(--require)
+    test -x target/debug/nexus || { echo "L3 helper binary missing" >&2; exit 1; }
+    ;;
+esac
 SUDO=""
 if [ "$(id -u)" != 0 ]; then
   if sudo -n true 2>/dev/null; then
@@ -70,10 +85,14 @@ if [ "$(id -u)" != 0 ]; then
     # ci-lint/l1/l2 shards may not have built target/debug/nexus; only grant
     # the capability when the helper binary is present (l3 shards/build job).
     if [ -x target/debug/nexus ]; then
-      sudo -n setcap cap_net_admin+ep target/debug/nexus || true
+      sudo -n setcap cap_net_admin+ep target/debug/nexus
     fi
   else
     echo "跳过完整节点的真实场景：不是 root，也不能免密 sudo（需要 CAP_NET_ADMIN 建虚拟网卡）"
+    if [ "$REQUIRE_REAL" = 1 ]; then
+      echo "Required L3 shard has no CAP_NET_ADMIN setup" >&2
+      exit 1
+    fi
     FULLNODE=""
   fi
 fi
@@ -86,6 +105,9 @@ step "实测第三批：端口组、分享 TCP 服务与恢复分片" cargo test
 step "补齐：此前未进 CI 的场景" cargo test --locked --quiet -p nexus-cli --test app_domain_rules --test app_join --test approval_reason --test autostart --test default_outbound --test desktop --test doctor --test managed_node_enhancements --test node_host_labels --test recovery_readiness --test relay_mesh --test web_live
 step "补齐：连通诊断（iroh 后端）" cargo test --locked --quiet -p nexus-fabric-iroh --test connectivity
 # R158：发布包附带 nexus ui 的页面。这里用本地二进制 + 最小页面拼包，检查查找顺序与服务；真实页面在 release.yml 打包后检查。
+if [ "$CI_GROUP" != "all" ]; then
+  step "L3 core 发布包二进制校验" cargo build --locked --quiet -p nexus-cli --bin nexus
+fi
 step "nexus ui 发布包布局"      python3 tools/check_release_layout.py --bin target/debug/nexus
 step "agent 结构化询问 ask_human（R139）" cargo test --locked --quiet -p nexus-cli --test ask_human
 step "管理界面恢复分片页（R165）" cargo test --locked --quiet -p nexus-cli --test recovery_shares_ui
@@ -97,14 +119,21 @@ step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --qu
 step "L3 真实场景"             cargo test --quiet --test scenarios --test terminal --test agent --test ssh --test web --test anchor --test services --test proxy --test exit $FULLNODE --test drive --test drive_sync --test drive_mount --test drive_prefetch --test join_short --test recover --test root_rotate --test mcp --test versions --test session_restart --test upgrade --test open --test web_drive --test vault --test share --test web_service --test web_hardware --test network_runtime --test n3_dns_diag --test n6_http_rewrite --test approval --test web_approval --test web_desktop --test exit_policy --test adaptive_path -- real
 if [ "$(uname -s)" = Linux ]; then
   step "Workspace 目录增量交付" cargo test --locked --quiet -p nexus-cli --test drive_delivery
+  if [ "$CI_GROUP" != "all" ]; then
+    step "L3 real worker 二进制校验" cargo build --locked --quiet -p nexus-cli --bin nexus
+  fi
   step "R261 真实本机 worker 回执" python3 tools/job_worker_e2e.py --bin target/debug/nexus
 fi
 step "L3 用户手册"             python3 tools/manual_check.py
 step "L3 新旧混跑（自检）"     python3 tools/compat_check.py --old-bin target/debug/nexus
 # 需要 root、ip、tc；不满足时跳过（脚本自己说明原因）。
-step "L3 满载测量"             $SUDO python3 tools/sched_bench.py --only-scheduled --attempts 3
+step "L3 满载测量"             $SUDO python3 tools/sched_bench.py --only-scheduled --attempts 3 "${REQUIRE_ARGS[@]}"
 step "编译测试用中继"           cargo build --quiet -p nexus-fabric-iroh --example local_relay
-step "L3 多路径"               $SUDO python3 tools/multipath_check.py
+if [ "$CI_GROUP" = "l3-infra" ]; then
+  step "L3 infra 中继二进制校验" cargo build --locked --quiet -p nexus-fabric-iroh --example local_relay
+  test -x target/debug/examples/local_relay || { echo "Required relay helper missing" >&2; exit 1; }
+fi
+step "L3 多路径"               $SUDO python3 tools/multipath_check.py "${REQUIRE_ARGS[@]}"
 # Exercise the Python primitive and actual private Rust HTTP collector under
 # the same isolated two-veth topology; build the test binary without sudo.
 if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; } \
@@ -119,5 +148,5 @@ else
   echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"
 fi
 # 有延迟的链路（需要 netem，GitHub 的 runner 上有；没有时跳过）。
-step "L3 多路径（延迟）"       $SUDO python3 tools/multipath_check.py --delay-ms 20 --only failover,redundancy,relay,bulk
+step "L3 多路径（延迟）"       $SUDO python3 tools/multipath_check.py --delay-ms 20 --only failover,redundancy,relay,bulk "${REQUIRE_ARGS[@]}"
 echo "全部通过"
