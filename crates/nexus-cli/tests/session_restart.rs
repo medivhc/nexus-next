@@ -180,7 +180,10 @@ scenario! {
         assert_eq!(queued.job.status, JobStatus::Queued);
         assert_eq!(queued.job.attempts,0);
         std::fs::write(&path, serde_json::to_vec(&config("resume")).unwrap()).unwrap();
-        w.restart("authority", &daemon_args).await;
+        // The fixture has deliberately killed this daemon three times (including
+        // setup), triggering the real 30-second startup crash-loop backoff.
+        // Wait for that guard; do not erase its history or skip a process restart.
+        w.restart_with_ready_timeout("authority", &daemon_args, Duration::from_secs(45)).await;
         w.wait_for_peer_status("owner", "authority", Duration::from_secs(20)).await;
         eprintln!("R261 phase: authority restarted, checking same receipt");
         let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(same)) =
@@ -225,7 +228,8 @@ scenario! {
             authority_ctl(&w,"owner",status(second.job.id)).await else {panic!("expiry receipt")};
         assert_eq!(unknown.job.status,JobStatus::Failed);
         assert_eq!(unknown.job.error.unwrap().code,"outcome_unknown");
-        w.restart("target", &daemon_args).await;
+        // Third deliberate kill of target also activates the startup backoff.
+        w.restart_with_ready_timeout("target", &daemon_args, Duration::from_secs(45)).await;
         w.wait_for_peer_status("target", "authority", Duration::from_secs(20)).await;
         assert!(matches!(authority_ctl(&w,"target",target_ctl(request(30_000))).await,
             CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(None))));
