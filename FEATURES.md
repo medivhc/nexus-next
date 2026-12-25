@@ -1423,61 +1423,61 @@
 - 支持配置合法性校验、运行环境能力探针、同条件对比比率计算（含 `PASS(<env>)` / `FAIL(<env>)` / `NOT_RUN` / `BLOCKED` 严格分级）、Markdown/JSON 报告输出与自检；禁止用仿真（`sim`/`netns`）结果满足标注为 `real-device` 必须的功耗门禁。
 
 ### R401 Noise_IKpsk2 硬件自适应加密会话与多传输底座（Phase 1）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #295 / #299 / #304 合入 `main@1011263`，`nexus-mesh-core` 9/9 与 `nexus-mesh` 14/14 PASS；公网实网与真机验收 `NOT_RUN` / `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 基于 Ed25519 设备身份与 `MembershipGrant` 实现 `Noise_IKpsk2` 1-RTT 会话握手、硬件自适应密码套件协商（AES-NI/ARMv8-CE 优先 `AES-256-GCM`，否则 `ChaCha20-Poly1305`）、2048-bit 无锁重放窗口、熵检测智能 LZ4/Zstd 压缩及管理员显式开启的同机房零加密快路径。
 - 统一 `SessionID` 之下提供 Raw UDP（含 GSO/GRO）、QUIC（RFC 9221 Datagram）、TCP+TLS 1.3 与 WSS（443 伪装）四种传输通道。
 
 ### R402 会话与物理链路解耦及切网无感迁移（Phase 1）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #295 / #299 / #304 合入 `main@1011263`，回环 `m14_direct_udp_to_443_relay_failover_under_300ms` / `f402_1_live_failover_udp_to_wss_under_300ms_zero_drop` PASS；`netns` 双网卡 `mesh_migration_recovery_ms` 实测 `NOT_RUN`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 会话密钥、重放状态与上层 L3/L4 流完全独立于底层物理五元组与传输协议；当手机 Wi-Fi↔5G 切换、运营商限速 UDP 或单跳链路断开时，在 `< 300 ms` 内完成路径校验并无损迁移，活跃 TCP/UDP 会话零断流。
 
 ### R403 全套复杂 NAT 穿透与单二进制 443 复用中继 `nexus-relay`（Phase 1）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #295 / #299 / #304 合入 `main@1011263`，`nexus-relay` 保持 #303 回环隔离与 `OP_REGISTER_SIGNED` 防伪；`netns` 对称 NAT 与 EasyTier 对比 `mesh_nat_punch_rate_delta` 及公网 443 部署 `NOT_RUN`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 内置 STUN NAT 类型识别、锥形 NAT 并发 UDP 打洞、对称 NAT 生日悖论与端口步长预测打洞（受速率预算与移动端功耗档位约束）及 TCP 同时打开打洞；打洞率在同条件测试中不低于 EasyTier。
 - 提供单二进制无状态中继 `nexus-relay`，443 端口复用 UDP / QUIC / WSS 且全程端到端加密不可解密。
 
 ### R404 弱网按跳自适应 RS-FEC 与小包冗余加速（Phase 1）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #295 / #299 / #304 合入 `main@1011263`，GitHub Actions 3 节点 Linux `netns` 对比 EasyTier v2.7.1：[run #51802043205](https://github.com/medivhc/nexus-next/actions/runs/51802043205) 实测 `mesh_loss_throughput_ratio = 7.0244×`、`mesh_loss_p99_ratio = 0.4083×` 均 `PASS(netns)`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 支持 `<= 300B` 控制/DNS/交互小包轻量冗余，以及在单跳持续丢包（如 `> 3%`）时仅对该跳自动启用自适应 Reed-Solomon FEC，在 5%–15% 丢包下达成吞吐 `≥ 1.2×` EasyTier 且交互 echo p99 `≤ 0.8×` EasyTier。
 
 ### R405 真 L3 虚拟网段、去中心化 OSPF 多跳路由与 CIDR 子网代理（Phase 1）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #295 / #299 / #304 合入 `main@1011263`，PR #304 [run #51759818498](https://github.com/medivhc/nexus-next/actions/runs/51759818498) 实测 `mesh_ospf_convergence_ms = 601.0 ms` `PASS(netns)`；`SignedLsa` 与 fail-closed 子网 ACL 单测/E2E PASS。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 为每个授权节点确定性派生无冲突虚拟 IPv4/IPv6（支持静态覆写）与 MagicDNS（`A`/`AAAA`），TUN 原生承载 ICMP/TCP/UDP/任意 IP 协议。
 - 在零信任授权成员间运行 OSPF-like 链路状态多跳路由（合成代价含 RTT、丢包、跳数与计费惩罚，带防抖滞回，收敛 `< 1s`），支持 CIDR 子网代理（`--proxy-subnet` 带角色访问控制）与公网非移动节点自动组成多跳骨干。
 
 ### R406 单进程原生极速规则引擎、Sniffing 与加密分流 DNS（Phase 2）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #307 / #316 合入 `main@5ede84f`，release 实测 10 万条规则 `proxy_rule_match_us = 0.430 µs` p99 `PASS(host)`，`SplitDnsServer` 双栈 FakeIP/MagicDNS/`HTTPS` RR 透传 E2E PASS。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 原生支持 Clash/Mihomo YAML、`proxy-providers`、`rule-providers`（含 `mrs` 二进制格式）、GeoIP/GeoSite（mmap 只读映射）、`DOMAIN-KEYWORD`/`REGEX`/`DST-PORT`/`SRC-IP`/`PROCESS-NAME`/`AND-OR-NOT`，单次匹配延迟 p99 `< 20 µs`。
 - 内置 TLS SNI / HTTP Host / QUIC SNI 嗅探与 DoH/DoT/DoQ 分流 DNS（`nameserver`/`fallback`/`nameserver-policy`、FakeIPv4+FakeIPv6、`fake-ip-filter` 与 `HTTPS`/`SVCB`/`SRV`/`TXT` 全记录转发）。
 
 ### R407 原生现代代理协议栈与策略组（淘汰外部 `clash-rs`）（Phase 2）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：待实现（核心代码已由 PR #307 / #316 合入 `main@5ede84f`，`F407-1`/`F407-2` E2E PASS；`F407-3` 与 `Mihomo + EasyTier` 进程 RSS 对比 `proxy_rss_ratio_vs_combined` 仍为 `NOT_RUN`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 单进程原生实现 `VLESS (Reality/Vision)`、`Trojan`、`Shadowsocks (AEAD + 2022)`、`Hysteria2`、`TUIC v5`、`VMess`、`WireGuard Outbound`、`SOCKS5 (TCP+UDP+Auth)` 与 `HTTP(S)`，支持 `select`/`url-test`/`fallback`/`load-balance`/`relay` 策略组与后台无阻塞 R108 自适应探测（消除真实连接阻塞）。
 - 单进程常驻内存不超过同时运行 `Clash/Mihomo + EasyTier` 之和的 60%。
 
 ### R408 统一单次决策安全管线（App × 域名/SNI × 子网 × R107 硬约束）（Phase 2）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #307 / #316 合入 `main@5ede84f`，`.internal` / `Reject` / R107 fail-closed 与未知 UID 拒绝测试 PASS；Android 真机全链路验收 `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 在单进程热路径内将 TUN/入站流量、App/UID、Sniffing 域名、网内子网代理、Mesh Exit 与第三方代理出站合并为一次可审计决策；`.internal`、`Reject`、未知/冲突 UID 与 R107 硬约束绝对优先，任何异常均 fail-closed 零直连泄露。
 
 ### R409 移动端多档位事件驱动省电架构（Phase 2）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：待实现（核心代码已由 PR #307 合入 `main@681e4f2`，`F409-1`/`F409-2` 单测 PASS；`F409-3` 真机 8h 待机掉电/唤醒率验收仍为 `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 提供 4 档可配置功耗模式：`UltraSave / Leaf`（默认）、`Balanced / Smart`、`AlwaysOn / Mesh`、`OnDemand / Extreme`，支持按充电/息屏/Wi-Fi与蜂窝自动切换。
 - 彻底消除高频轮询定时器（1.5s TLS ping、3s 全名册 JNI 审批轮询、10s 配置同步等），改用单一长连 Push、按需懒打洞与强制禁止手机默认承担 Transit/Gossip；真机 `UltraSave/Leaf` 待机掉电 `≤ 0.5%/h`、后台唤醒 `≤ 1 次/分`、空闲 TLS 握手 `= 0`。
 
 ### R410 跨平台轻量化移动端内核 `nexus-mobile-core`（Android 优先 + iOS 50 MiB 就绪）（Phase 2）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：已实现（代码已由 PR #307 合入 `main@681e4f2`，UID LRU 缓存与 25 MiB 预算守卫单测 PASS；AOSP/真机 RSS 验收 `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 抽离无轮询、低内存的 Rust 移动端公共 FFI 内核 `nexus-mobile-core`，内置 UID→Package LRU 缓存与只读 `mmap` 规则库；常驻 RSS `< 25 MiB`（为 iOS `NEPacketTunnelProvider` 50 MiB 硬上限预留安全余量），先完成 Android 交付验证并为后续 iOS 薄封装做好接口冻结。
 
 ### R411 服务端控制面/数据面分离与多核 `Send+Sync` 无锁数据面（Phase 3）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
-- 拆分异步控制面与 `Send + Sync` 多核数据面 `nexus-dataplane`，彻底取代服务端 `new_current_thread()` 与热路径 `!Send` `RefCell`；采用 `SO_REUSEPORT` per-core worker、每核预分配 Slab 池与 `ArcSwap` 无锁 FIB/会话表，实现热路径 0 次堆分配与 4 核 `≥ 3.5×` 线性扩展。
+- 状态：已实现（代码已由 PR #309 / #317 合入 `main@6af3e39`，4 核 release 实测 `server_hotpath_heap_allocs_per_pkt = 0.000000`、`server_4core_scaling_ratio = 3.760×` `PASS(host)`，按会话隔离 `ReplayWindow` PASS。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 拆分异步控制面与 `Send + Sync` 多核数据面 `nexus-dataplane`，彻底取代服务端 `new_current_thread()` 与热路径 `!Send` `RefCell`；采用 per-core worker、每核预分配 Slab 池与代际快照无锁读 FIB/会话表，实现热路径 0 次堆分配与 4 核 `≥ 3.5×` 线性扩展。
 
 ### R412 服务端内核批量卸载与原生不可靠 UDP 转发（Phase 3）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：待实现（`F412-2` 纯安全多线程不可靠 UDP 转发 `DataPlaneUdpServer` 已由 PR #317 合入 `main@6af3e39`；`F412-1` 的 `SO_REUSEPORT` / `recvmmsg` / `sendmmsg` / `UDP_SEGMENT` (GSO) / `io_uring` 与公网 `real-vps` `server_4core_gbps` 仍为 `NOT_RUN`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 在 `nexus-dataplane` 全链路引入 `recvmmsg`/`sendmmsg`、Linux `UDP_SEGMENT` (GSO)/`UDP_GRO`、TUN `IFF_VNET_HDR` 及 Linux `>= 5.10` 可选 `io_uring` 加速；Exit UDP 转发彻底改走原生不可靠 Datagram（告别可靠 QUIC 流队头阻塞），4 核 Linux 加密转发吞吐达 `≥ 5 Gbps`。
 
 ### R413 `v2` 双轨切换默认、WebNode 边缘桥接与旧热路径退役（Phase 4）
-- 状态：待实现（设计已冻结，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：待实现（依赖全部 `real-vps` / `real-device` / `netns` 剩余 KPI 门禁与全量回归验收通过后切换默认并移除旧热路径，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 将既有 SSH / Drive / Vault / Approval / Desktop / MCP 平滑接入 `v2` 多传输流复用层，保留精简 `iroh`/WS 边缘适配层服务浏览器 WebNode 与旧版过渡；待全部 KPI 红线与全量 CI/真机验收通过后，将 `v2` 切换为默认并安全移除外部 `clash-rs` 托管与旧热路径。
 
 ### R276 一键自建部署与端点自检

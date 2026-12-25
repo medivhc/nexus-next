@@ -93,12 +93,18 @@
 
 ---
 
-## 当前验收状态表（Phase 0 基线）
+## 当前验收状态表（`main@6af3e39`）
 
 | 需求 | 实现状态 | 自动化验证（sim / host / netns） | 真机 / 公网 VPS 验收 |
 | --- | --- | --- | --- |
-| `R400` | 已实现 | `PASS(host)`：`python3 tools/bench_vs_easytier_mihomo.py --validate-gates`（15 项 KPI）、`--self-test`、`--probe-env`、`PYTHONPATH=tools python3 -m unittest -v test_bench_vs_easytier_mihomo`（6/6 PASS）、`python3 tools/check.py`（231/245 需求追溯+许可证 PASS）与 `python3 tools/check.py --self-test`（9/9 违规拦截 PASS）均通过 | `BLOCKED(env)`：本开发容器无 root、`easytier-core`、`mihomo`、`iperf3` 与真机 ADB，实网/真机基线待目标环境采集 |
-| `R401`–`R405` | 待实现（Phase 1） | `NOT_RUN` | `NOT_RUN` |
-| `R406`–`R410` | 待实现（Phase 2） | `NOT_RUN` | `BLOCKED(real-device)`（待 Phase 2 实现后在真机验收功耗与 RSS） |
-| `R411`–`R412` | 待实现（Phase 3） | `NOT_RUN` | `NOT_RUN` |
+| `R400` | 已实现（PR #291） | `PASS(host)`：`--validate-gates`（15 项 KPI）、`--self-test`、`check.py` 通过 | `NOT_RUN`：实网基线待目标环境采集 |
+| `R401`–`R403` | 已实现（PR #295 / #299 / #304） | `PASS(host)`：`nexus-mesh-core` 9/9 + `nexus-mesh` 14/14 PASS；回环迁移 `< 300 ms` PASS | `NOT_RUN`：`mesh_migration_recovery_ms`、`mesh_nat_punch_rate_delta` 与公网 443 中继部署待验 |
+| `R404` | 已实现（PR #295 / #299 / #304） | `PASS(netns)`（[run #51802043205](https://github.com/medivhc/nexus-next/actions/runs/51802043205)）：`mesh_loss_throughput_ratio = 7.0244×`（`>= 1.2×`）、`mesh_loss_p99_ratio = 0.4083×`（`<= 0.8×`） | `NOT_RUN`：公网异网弱网待验 |
+| `R405` | 已实现（PR #295 / #299 / #304） | `PASS(netns)`（[run #51759818498](https://github.com/medivhc/nexus-next/actions/runs/51759818498)）：`mesh_ospf_convergence_ms = 601.0 ms`（`<= 1000 ms`）；`SignedLsa` / fail-closed ACL E2E PASS | `NOT_RUN`：公网多跳骨干待验 |
+| `R406` / `R408` | 已实现（PR #307 / #316） | `PASS(host)`：10 万规则 `proxy_rule_match_us = 0.430 µs` p99（`<= 20 µs`）；`SplitDnsServer`、Fail-closed 安全管线 E2E PASS | `BLOCKED(real-device)`：真机全链路待验 |
+| `R407` | 待实现（核心已合入 PR #307 / #316） | `PASS(host)`：`F407-1`/`F407-2` 原生协议栈与非阻塞策略组 E2E PASS | `NOT_RUN`：`F407-3`（与 `Mihomo + EasyTier` 进程 RSS 对比 `proxy_rss_ratio_vs_combined`）待测 |
+| `R409` | 待实现（核心已合入 PR #307） | `PASS(host)`：`F409-1`/`F409-2` 4 档功耗与单长连 Push 单测 PASS | `BLOCKED(real-device)`：`F409-3` 真机 8h 待机掉电/唤醒率待验 |
+| `R410` | 已实现（PR #307） | `PASS(host)`：`F410-1` UID LRU 与 25 MiB 预算守卫单测 PASS | `BLOCKED(real-device)`：AOSP/真机 RSS 待验 |
+| `R411` | 已实现（PR #309 / #317） | `PASS(host)`：`server_hotpath_heap_allocs_per_pkt = 0.000000`、`server_4core_scaling_ratio = 3.760×`（`>= 3.5×`）；按会话 `ReplayWindow` 隔离 PASS | `NOT_RUN`：公网 VPS 压测待验 |
+| `R412` | 待实现（`F412-2` 已合入 PR #317） | `PASS(host)`：`f412_2_udp_server_forwards_unreliable_encrypted_datagrams` PASS | `NOT_RUN`：`F412-1` 的 `SO_REUSEPORT` / `recvmmsg` / `UDP_SEGMENT` / `io_uring` 与 `real-vps` `server_4core_gbps` 待验 |
 | `R413` | 待实现（Phase 4） | `NOT_RUN` | `NOT_RUN` |
