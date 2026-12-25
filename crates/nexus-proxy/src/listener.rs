@@ -39,6 +39,14 @@ impl NativeProxyEngine {
         exits: Vec<ExitCandidate>,
         health: HealthCache,
     ) -> io::Result<Self> {
+        // This experimental listener has no client authentication. Never expose it
+        // on a LAN/public interface, including wildcard addresses.
+        if !bind_addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "experimental native proxy is loopback-only",
+            ));
+        }
         let listener = TcpListener::bind(bind_addr).await?;
         let listen_addr = listener.local_addr()?;
         let policy = Arc::new(RwLock::new(policy));
@@ -51,9 +59,12 @@ impl NativeProxyEngine {
         let h = health.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((client, _peer)) = listener.accept().await else {
+                let Ok((client, peer)) = listener.accept().await else {
                     break;
                 };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
                 let _ = client.set_nodelay(true);
                 let p = Arc::clone(&p);
                 let o = Arc::clone(&o);
