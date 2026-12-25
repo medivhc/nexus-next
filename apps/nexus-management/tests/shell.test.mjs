@@ -75,6 +75,18 @@ async function withPage(viewport, failDoctor, run, hash = "", hasForwarding = fa
             { name: "pixel-9", online: false, active_path: null, path_count: 1, rtt_ms: null, verdict: "unknown", evidence: "" },
           ], events: [],
         },
+        flows: { source: "observed", flows: [
+          { flow_id: 201, observed_at: now, ingress: "tun", target: "ip#fixture:19182", protocol: "tcp",
+            app_id: "fixture.direct", matched_rule_id: null, matched_rule_kind: null, policy_version: 7,
+            decision: "direct", decision_reason: "no_matching_rule", decision_detail: null, fallback_reason: null,
+            exit_identity: null, exit_device: null, path_kind: "direct", path_id: null, path_scope: "target",
+            path_observed_at: now, outcome: "established", error_code: null },
+          { flow_id: 202, observed_at: now, ingress: "tun", target: "ip#fixture:19182", protocol: "tcp",
+            app_id: "fixture.proxy", matched_rule_id: null, matched_rule_kind: null, policy_version: 7,
+            decision: "socks5_upstream", decision_reason: "android_application_policy", decision_detail: null,
+            fallback_reason: null, exit_identity: null, exit_device: null, path_kind: null, path_id: null,
+            path_scope: null, path_observed_at: null, outcome: "established", error_code: null },
+        ] },
         local_recovery_readiness: { readiness: failDoctor ? null : {
           state: "unconfirmed", generated_at: now, checked_at: null,
         } },
@@ -235,12 +247,13 @@ test("shows an observed local transit session in the narrow topology", async () 
 });
 
 test("Android embedded sections show real child destinations without a second primary menu", async () => {
+  // 阶段 2 新 IA：连接/设备/路由/安全/诊断，跨节点管理归设备、连通性归诊断、规则/DNS 归路由。
   const cases = [
-    ["#mobile-topology", "总览与拓扑", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
-    ["#mobile-devices", "设备与服务", ["设备与服务", "终端", "总览与拓扑"], "终端", "终端"],
-    ["#mobile-routes", "代理订阅", ["代理订阅", "DNS 规则", "规则诊断"], "DNS 规则", "DNS 规则"],
+    ["#mobile-topology", "总览与拓扑", ["设备与服务", "终端", "跨节点管理", "总览与拓扑"], "终端", "终端"],
+    ["#mobile-devices", "设备与服务", ["设备与服务", "终端", "跨节点管理", "总览与拓扑"], "终端", "终端"],
+    ["#mobile-routes", "应用分流", ["应用分流", "规则诊断", "DNS 规则", "代理订阅"], "DNS 规则", "DNS 规则"],
     ["#mobile-diagnostics", "实际连接", ["实际连接", "连通韧性"], "连通韧性", "连通韧性"],
-    ["#mobile-security", "入网审批", ["入网审批", "收件箱", "跨节点管理", "连通韧性", "恢复分片", "本机确认"], "本机确认", "跨节点管理"],
+    ["#mobile-security", "入网审批", ["入网审批", "收件箱", "agent 提问", "签名审批", "Vault", "恢复分片", "本机确认"], "本机确认", "跨节点管理"],
   ];
   // Reuse one page and process; distinct navigations still remount the packaged app.
   await withPage({ width: 320, height: 640 }, false, async (page, errors) => {
@@ -260,8 +273,72 @@ test("Android embedded sections show real child destinations without a second pr
       await page.getByRole("heading", {
         name: hash === "#mobile-security" ? "入网审批" : next, exact: true, level: 1,
       }).waitFor();
+      if (hash === "#mobile-devices" || hash === "#mobile-topology") {
+        await page.evaluate(() => window.dispatchEvent(new Event("nexus-show-topology")));
+        await page.getByRole("region", { name: "本机观测拓扑" }).waitFor();
+      }
 
     }
     assert.deepEqual(errors, []);
   });
+});
+
+test("Android 代理订阅二级面板只渲染代理订阅且不绘制二级导航", async () => {
+  await withPage({ width: 360, height: 640 }, false, async (page, errors) => {
+    const url = new URL(page.url());
+    url.searchParams.set("case", "mobile-proxy");
+    url.hash = "#mobile-proxy";
+    await page.goto(url.href);
+    await page.getByRole("heading", { name: "代理订阅", exact: true, level: 1 }).waitFor();
+    await page.getByRole("region", { name: "统一分流预检" }).waitFor();
+    assert.equal(await page.getByRole("navigation", { name: "本栏功能" }).count(), 0);
+    assert.equal(await page.getByRole("navigation", { name: "管理导航" }).count(), 0);
+    assert.equal(await page.getByRole("heading", { name: "应用分流", exact: true, level: 1 }).count(), 0);
+    assert.deepEqual(errors, []);
+  });
+});
+
+
+test("native theme snapshot on cold page and subsequent theme changes do not persist a forced web preference", async () => {
+  await withPage({ width: 360, height: 640 }, false, async (page) => {
+    await page.addInitScript(() => {
+      window.localStorage.setItem("nexus-management-theme", "light");
+      window.__nexusNativeTheme = { mode: "dark", resolved: "dark" };
+    });
+    for (const hash of ["#mobile-proxy", "#mobile-diagnostics", "#mobile-devices"]) {
+      const url = new URL(page.url());
+      url.searchParams.set("theme", hash.slice(1));
+      url.hash = hash;
+      await page.goto(url.href);
+      await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+      await page.evaluate(() => {
+        window.__nexusNativeTheme = { mode: "system", resolved: "light" };
+        window.dispatchEvent(new CustomEvent("nexus-native-theme"));
+      });
+      await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+      await page.evaluate(() => {
+        window.__nexusNativeTheme = { mode: "system", resolved: "dark" };
+        window.dispatchEvent(new CustomEvent("nexus-native-theme"));
+      });
+      await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+      assert.equal(await page.evaluate(() => localStorage.getItem("nexus-management-theme")), "light");
+    }
+  });
+});
+
+
+test("mobile diagnostics selects exact flow ID even when target protocol and result are identical", async () => {
+  await withPage({ width: 320, height: 640 }, false, async (page) => {
+    await page.getByRole("button", { name: "暂停自动刷新", exact: true }).click();
+    const proxy = page.getByRole("button", { name: "连接 #202 · ip#fixture:19182 · tcp · established", exact: true });
+    const direct = page.getByRole("button", { name: "连接 #201 · ip#fixture:19182 · tcp · established", exact: true });
+    await proxy.click();
+    assert.equal(await proxy.getAttribute("aria-pressed"), "true");
+    assert.equal(await direct.getAttribute("aria-pressed"), "false");
+    const detail = page.getByRole("region", { name: "所选连接归因 · 连接 #202 · 经上游 SOCKS5 代理 · fixture.proxy", exact: true });
+    await detail.getByRole("heading", { name: "连接 #202", exact: true }).waitFor();
+    await detail.getByText("经上游 SOCKS5 代理", { exact: true }).waitFor();
+    await detail.getByText("fixture.proxy", { exact: true }).waitFor();
+    assert.equal(await detail.getByRole("heading", { name: "连接 #201", exact: true }).count(), 0);
+  }, "#mobile-diagnostics");
 });

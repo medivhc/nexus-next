@@ -13,6 +13,7 @@ public final class ManagementActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        NexusTheme.apply(this);
         super.onCreate(state);
         try {
             String dir = new NetworkProfiles(getFilesDir().toPath()).activeSelection().dataDir.toString();
@@ -63,6 +64,12 @@ public final class ManagementActivity extends Activity {
             pane.view().evaluateJavascript(
                 "if (location.hash === '#enrollment') { location.reload(); } else { location.hash = 'enrollment'; }", null);
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (pane != null) pane.syncTheme();
     }
 
     @Override
