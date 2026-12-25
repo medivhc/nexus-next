@@ -13,6 +13,8 @@ pub mod desktop;
 pub mod discovery_check;
 pub mod doctor;
 pub mod drive;
+#[doc(hidden)]
+pub mod android_delivery_path;
 pub mod enrollment;
 pub mod enrollment_diagnosis;
 pub mod launch;

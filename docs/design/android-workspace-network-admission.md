@@ -1,0 +1,9 @@
+# Experimental Android Workspace path admission
+
+This is a synthetic contract, not a delivered Android network feature. No current private Workspace download, Android UI toggle, or global Iroh endpoint changes. No real socket, JNI Network.bindSocket, VpnService.protect or Network.getAllByName implementation in this change.
+
+An immutable task grant names one opaque Network handle and generation. The adapter must derive observations from trusted Android callbacks, invalidate generations when the Network is lost or facts change, treat unknown capabilities as unknown, and revalidate at every boundary. Cellular and metered permission are distinct: temporarily unmetered cellular still requires explicit cellular permission, and metered Wi-Fi requires metered permission. No default-network fallback. Source URLs may not select or authorize a path.
+
+A future task-local transport must create an unconnected socket, protect it from VPN capture where required and bind to the exact Network before connect, resolve using that Network only, preserve TLS peer verification and enforce job-scoped identity, and cancel owned sockets on loss/reclassification. Callback races must be handled by the adapter, not merely by preflight checks. A physical traffic budget would need transport-owned accounting (headers, handshakes, retransmits and loser traffic); this API does not implement one. Shared Iroh stats and device counters are not job-specific evidence.
+
+Synthetic Rust tests cover unknown, stale generation, missing, unvalidated, VPN, metered and cellular denial, explicit independent permissions, scoped operation ordering, failure and loss at each boundary. Real Android Wi-Fi/5G routing, DNS/protect correctness, mid-transfer cancellation, cellular budget and no packets on denied interfaces remain NOT_RUN. No changes to production selection or current downloader.
