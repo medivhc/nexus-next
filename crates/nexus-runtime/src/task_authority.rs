@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use nexus_core_proto::{NodeId, PublicKey, Timestamp};
 use nexus_core_proto::authz::Principal;
 use nexus_core_proto::roster::SignedRoster;
-use nexus_core_proto::task_authority::{Grant, View};
+use nexus_core_proto::task_authority::{Claim, Fence, Grant, View};
+use nexus_core_proto::job::JobError;
 use nexus_sys::System;
 use sha2_webpush::{Digest, Sha256};
 use crate::task_authority_store::{AuthorityStore, StoreError};
@@ -52,6 +53,34 @@ impl From<StoreError> for AuthorityError {
 }
 
 pub use nexus_core_proto::task_authority::{OwnerRequest, OwnerReply};
+
+/// This is a typed library boundary only: no wire, IPC, or scheduler yet.
+/// Only the transport adapter may supply the authenticated target identity.
+/// Neither fence nor request implement Debug to avoid accidental token logging.
+pub struct TargetFence {
+    pub job_id: String,
+    pub worker: String,
+    pub attempt: u32,
+    pub token: [u8; 32],
+}
+
+impl TargetFence {
+    fn borrowed(&self) -> Fence<'_> {
+        Fence { job_id: &self.job_id, worker: &self.worker, attempt: self.attempt, token: self.token }
+    }
+}
+
+pub enum TargetRequest {
+    ClaimNext { capability: String, worker: String, lease_ms: u64 },
+    Renew { fence: TargetFence, lease_ms: u64 },
+    Complete { fence: TargetFence, result: Vec<u8> },
+    Fail { fence: TargetFence, error: JobError },
+}
+
+pub enum TargetReply {
+    Claimed(Option<Box<Claim>>),
+    Accepted,
+}
 
 /// No generic closure invocation from callers. Exactly one such adapter may
 /// own a data directory. Daemon startup/disable lifecycle is still to be wired.
@@ -138,6 +167,39 @@ impl AuthorityService {
             }
             OwnerRequest::Status { id } => state.status(&view, peer, &id, now).map(Box::new).map(OwnerReply::Receipt),
             OwnerRequest::Cancel { id } => state.cancel(&view, peer, &id, now).map(|()| OwnerReply::Canceled),
+        })?;
+        Ok(response)
+    }
+
+    /// Target-side operations. Use only with trusted transport identity and
+    /// current signed roster; no identity or time in the request payload.
+    /// A failed/ambiguous claim is never an instruction to execute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn target<S: System>(&mut self, system: &S, local_root: PublicKey, local_id: NodeId,
+        signed: &SignedRoster, peer: NodeId, principal: &Principal,
+        request: TargetRequest) -> Result<TargetReply, AuthorityError> {
+        if !matches!(principal, Principal::Device) {
+            return Err(AuthorityError::Denied);
+        }
+        let mut members = BTreeSet::new();
+        let view = self.policy.verified_view(local_root, local_id, signed, &mut members)?;
+        if !view.members.contains(&peer) {
+            return Err(AuthorityError::Denied);
+        }
+        let now = system.now();
+        let response = self.store.apply(system, &view, now, |state| match request {
+            TargetRequest::ClaimNext { capability, worker, lease_ms } => {
+                let mut token = [0u8; 32];
+                system.random(&mut token);
+                state.claim_next(&view, peer, &capability, worker, token, now, lease_ms)
+                    .map(|claim| TargetReply::Claimed(claim.map(Box::new)))
+            }
+            TargetRequest::Renew { fence, lease_ms } =>
+                state.renew(&view, peer, &fence.borrowed(), now, lease_ms).map(|()| TargetReply::Accepted),
+            TargetRequest::Complete { fence, result } =>
+                state.complete(&view, peer, &fence.borrowed(), result, now).map(|()| TargetReply::Accepted),
+            TargetRequest::Fail { fence, error } =>
+                state.fail(&view, peer, &fence.borrowed(), error, now).map(|()| TargetReply::Accepted),
         })?;
         Ok(response)
     }

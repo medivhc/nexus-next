@@ -284,6 +284,31 @@ impl AuthorityState {
         Ok(Claim { receipt: Self::receipt(self.authority, record), token })
     }
 
+
+    /// Target-only dequeue: no owner or task ID from the caller. The exact
+    /// capability is selected by the local worker, not by an arbitrary command.
+    /// Oldest queued matching record wins, with ID as a deterministic tie-breaker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_next(&mut self, view: &View<'_>, target: NodeId, capability: &str,
+        worker: String, token: [u8; 32], now: Timestamp, lease_ms: u64) -> Result<Option<Claim>, String> {
+        use crate::job::{MAX_NAME_CHARS, MIN_LEASE_MS, MAX_LEASE_MS};
+        self.refresh(view, now)?;
+        if !valid_capability(capability) || worker.is_empty() || worker.chars().count() > MAX_NAME_CHARS
+            || !(MIN_LEASE_MS..=MAX_LEASE_MS).contains(&lease_ms) || token == [0; 32]
+            || !view.grants.iter().any(|g| g.target == target && g.capability == capability && Self::live(view, g)) {
+            return Err("target capability denied or invalid claim".into());
+        }
+        let next = self.records.iter().filter(|(_, r)| r.grant.target == target
+            && r.grant.capability == capability && r.job.status == JobStatus::Queued
+            && Self::live(view, &r.grant))
+            .min_by(|(id_a, a), (id_b, b)| (a.job.created_at, *id_a).cmp(&(b.job.created_at, *id_b)))
+            .map(|(id, _)| id.clone());
+        match next {
+            Some(id) => self.claim(view, target, &id, worker, token, now, lease_ms).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn fenced(&mut self, target: NodeId, view: &View<'_>, fence: &Fence<'_>) -> Result<&mut Record, String> {
         let record = self.records.get_mut(fence.job_id).ok_or("task unavailable")?;
         if record.grant.target != target || !Self::live(view, &record.grant)
@@ -451,4 +476,40 @@ mod tests {
         assert!(corrupt.validate_decoded_state(v.root, A).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod target_dequeue_tests {
+    use super::*;
+
+    // covers: R261
+    #[test]
+    fn claim_next_filters_target_capability_and_orders_oldest() {
+        let a = NodeId([1;32]);
+        let s = NodeId([2;32]);
+        let t = NodeId([3;32]);
+        let x = NodeId([4;32]);
+        let members = BTreeSet::from([a,s,t,x]);
+        let grants = BTreeSet::from([
+            Grant { submitter: s, target: t, capability: "echo".into() },
+            Grant { submitter: s, target: x, capability: "echo".into() },
+            Grant { submitter: s, target: t, capability: "other".into() },
+        ]);
+        let v = View { root: PublicKey([9;32]), authority: a, members: &members, grants: &grants,
+            policy_revision: 1, roster_version: 1, roster_digest: [1;32] };
+        let mut state = AuthorityState::new(&v).unwrap();
+        for (target, cap, id, time) in [(x,"echo","x",1), (t,"other","other",2), (t,"echo","z",3), (t,"echo","a",4)] {
+            state.submit(&v, s, target, cap.into(), vec![], id.into(), id.into(), 0, Timestamp(time)).unwrap();
+        }
+        assert!(state.claim_next(&v, s, "echo", "w".into(), [7;32], Timestamp(5), 1000).is_err());
+        for (id, token) in [("z",[7;32]), ("a",[8;32])] {
+            let claim = state.claim_next(&v,t,"echo","w".into(),token,Timestamp(5),1000).unwrap().unwrap();
+            assert_eq!(claim.receipt.job.id,id);
+        }
+        assert!(state.claim_next(&v,t,"echo","w".into(),[9;32],Timestamp(6),1000).unwrap().is_none());
+        assert_eq!(state.status(&v,s,"x",Timestamp(6)).unwrap().job.status,JobStatus::Queued);
+        assert_eq!(state.status(&v,s,"other",Timestamp(6)).unwrap().job.status,JobStatus::Queued);
+        assert!(state.claim_next(&v,t,"echo","w".into(),[9;32],Timestamp(1005),1000).unwrap().is_none());
+        assert_eq!(state.status(&v,s,"z",Timestamp(1005)).unwrap().job.error.unwrap().code,"outcome_unknown");
+    }
 }

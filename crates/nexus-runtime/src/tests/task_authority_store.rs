@@ -248,3 +248,53 @@ fn node_owner_rpc_startup_disable_and_reenable_fence_old_queue() {
     assert_eq!(rejected.job.status, JobStatus::Failed);
     assert_eq!(rejected.job.error.unwrap().code, "grant_unverified");
 }
+
+// covers: R261
+#[test]
+fn typed_target_claim_next_restart_and_echo_settlement() {
+    use crate::task_authority::{AuthorityError, AuthorityPolicy, AuthorityService, OpenMode,
+        OwnerRequest, OwnerReply, TargetFence, TargetReply, TargetRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([29; 32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A, S, T, X].into_iter().enumerate().map(|(i, node_id)|
+            Device { node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0) }).collect(),
+        revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    let policy = || AuthorityPolicy { root: root.public(), authority: A, revision: 1,
+        grants: BTreeSet::from([grant()]) };
+    let next = || TargetRequest::ClaimNext { capability: "echo".into(), worker: "local-echo".into(), lease_ms: 1000 };
+    let mut service = AuthorityService::open(&sys, policy(), root.public(), A, &signed, OpenMode::Initialize).unwrap();
+    let submit = OwnerRequest::Submit { target: T, capability: "echo".into(), input: b"payload".to_vec(), key: "key".into(), ttl_ms: 0 };
+    let OwnerReply::Receipt(receipt) = service.owner(&sys, root.public(), A, &signed, S, &Principal::Device, submit).unwrap() else { panic!("receipt") };
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, X, &Principal::Device, next()), Err(AuthorityError::Rejected)));
+    let web = Principal::Web { session: WebSession { credential_id: vec![1], browser: T, label: "browser".into(),
+        issuer: A, issued_at: Timestamp(0), not_after: Timestamp(1000) }.sign(&root) };
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &web, next()), Err(AuthorityError::Denied)));
+    sys.0.now_ms.set(1);
+    let TargetReply::Claimed(Some(claim)) = service.target(&sys, root.public(), A, &signed, T, &Principal::Device, next()).unwrap() else { panic!("claim") };
+    assert_eq!(claim.receipt.target, T);
+    assert_eq!(claim.receipt.job.id, receipt.job.id);
+    assert_eq!(claim.receipt.job.attempts, 1);
+    assert_eq!(claim.receipt.job.capability, "echo");
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, next()), Ok(TargetReply::Claimed(None))));
+    drop(service);
+    sys.0.now_ms.set(2);
+    let mut service = AuthorityService::open(&sys, policy(), root.public(), A, &signed, OpenMode::Resume).unwrap();
+    let fence = |token, attempt| TargetFence { job_id: receipt.job.id.clone(), worker: "local-echo".into(), attempt, token };
+    let complete = |token, attempt| TargetRequest::Complete { fence: fence(token, attempt), result: claim.receipt.job.input.clone() };
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, X, &Principal::Device, complete(claim.token, 1)), Err(AuthorityError::Rejected)));
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, complete([7;32], 1)), Err(AuthorityError::Rejected)));
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, complete(claim.token, 2)), Err(AuthorityError::Rejected)));
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device,
+        TargetRequest::Renew { fence: fence(claim.token, 1), lease_ms: 1000 }), Ok(TargetReply::Accepted)));
+    // Pure echo: no filesystem or command execution; only the fixed capability.
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, complete(claim.token, 1)), Ok(TargetReply::Accepted)));
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, complete(claim.token, 1)), Err(AuthorityError::Rejected)));
+    let OwnerReply::Receipt(done) = service.owner(&sys, root.public(), A, &signed, S, &Principal::Device,
+        OwnerRequest::Status { id: receipt.job.id.clone() }).unwrap() else { panic!("receipt") };
+    assert_eq!(done.job.result, Some(b"payload".to_vec()));
+    assert_eq!(done.job.attempts, 1);
+    assert!(matches!(service.target(&sys, root.public(), A, &signed, T, &Principal::Device, next()), Ok(TargetReply::Claimed(None))));
+}
