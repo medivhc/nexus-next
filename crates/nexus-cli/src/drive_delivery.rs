@@ -518,15 +518,77 @@ async fn hedge_two(
     race_two(first, second).await
 }
 
+// Test-only numeric endpoint and trusted interface allowlist. No public
+// setting, DNS resolution, fallback or global transport changes.
+#[cfg(all(test, target_os = "linux"))]
+async fn bound_http_test_connect(
+    host: String, port: u16, iface: &str, endpoint: std::net::SocketAddr,
+    allowed: &[(&str, std::net::SocketAddr)],
+) -> Result<tokio::net::TcpStream, String> {
+    if !allowed.contains(&(iface, endpoint)) ||
+        host.parse::<std::net::IpAddr>().ok() != Some(endpoint.ip()) || port != endpoint.port() {
+        return Err("test path not allowed".into());
+    }
+    if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
+        return Err("invalid test interface name".into());
+    }
+    let sock = if endpoint.is_ipv4() { tokio::net::TcpSocket::new_v4() }
+               else { tokio::net::TcpSocket::new_v6() }.map_err(|e| e.to_string())?;
+    // Tokio's safe SO_BINDTODEVICE interface preserves forbid(unsafe_code)
+    // and permits reading back the kernel's actual binding before connect.
+    sock.bind_device(Some(iface.as_bytes())).map_err(|e| format!("bind failed: {e}"))?;
+    let actual = sock.device().map_err(|e| format!("bind readback failed: {e}"))?;
+    if actual.as_deref() != Some(iface.as_bytes()) {
+        return Err("test interface bind readback differs".into());
+    }
+    tokio::time::timeout(Duration::from_secs(4), sock.connect(endpoint)).await
+        .map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+
+#[cfg(target_os = "linux")]
+enum DeliveryHttp {
+    Default,
+    // The policy is test-owned, never constructed from a source manifest.
+    #[cfg(test)]
+    Bound(Vec<(&'static str, std::net::SocketAddr)>),
+}
+
+#[cfg(target_os = "linux")]
+impl DeliveryHttp {
+    async fn get(&self, source: &Source, file: &File,
+                 progress: Option<&tokio::sync::watch::Sender<usize>>) -> Result<Vec<u8>, AttemptFailure> {
+        match self {
+            Self::Default => http(&source.locator, file.size, progress).await.map_err(|_| AttemptFailure::Transport),
+            #[cfg(test)]
+            Self::Bound(allowed) => {
+                let url = url::Url::parse(&source.locator).map_err(|_| AttemptFailure::Rejected)?;
+                let ip = url.host_str().ok_or(AttemptFailure::Rejected)?.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>().map_err(|_| AttemptFailure::Rejected)?;
+                let port = url.port_or_known_default().ok_or(AttemptFailure::Rejected)?;
+                let endpoint = std::net::SocketAddr::new(ip, port);
+                let &(iface, _) = allowed.iter().find(|(_, addr)| *addr == endpoint).ok_or(AttemptFailure::Rejected)?;
+                http_with_connector(&source.locator, file.size, progress, |host, port|
+                    bound_http_test_connect(host, port, iface, endpoint, allowed)).await.map_err(|_| AttemptFailure::Transport)
+            }
+        }
+    }
+}
 #[cfg(target_os = "linux")]
 async fn attempt_source<C: Ctl>(
     ctl: &C, file: &File, source: &Source,
-    progress: Option<&tokio::sync::watch::Sender<usize>>,
+    progress: Option<&tokio::sync::watch::Sender<usize>>, http_mode: &DeliveryHttp,
 ) -> Result<Vec<u8>, AttemptFailure> {
     let attempt = async {
         match source.kind {
-            SourceKind::Http => http(&source.locator, file.size, progress).await.map_err(|_| AttemptFailure::Transport),
-            SourceKind::Workspace => workspace(ctl, &source.locator, file.size).await,
+            SourceKind::Http => http_mode.get(source, file, progress).await,
+            SourceKind::Workspace => {
+                // Test mode must not mask a failed bound HTTP path by falling
+                // back to local CAS or an unbound network.
+                #[cfg(test)]
+                if matches!(http_mode, DeliveryHttp::Bound(_)) { return Err(AttemptFailure::Rejected); }
+                workspace(ctl, &source.locator, file.size).await
+            }
         }
     };
     checked_attempt(file, source_deadline(file.size), attempt).await
@@ -542,6 +604,15 @@ fn source_failure(index: usize, source: &Source, failure: AttemptFailure) -> Str
 pub(super) async fn deliver<C: Ctl>(
     ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>, race: bool,
 ) -> Result<Report, Failure> {
+    deliver_with_http(ctl, path, dest, at, from, sources, (race, &DeliveryHttp::Default)).await
+}
+
+#[cfg(target_os = "linux")]
+async fn deliver_with_http<C: Ctl>(
+    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
+    mode: (bool, &DeliveryHttp),
+) -> Result<Report, Failure> {
+    let (race, http_mode) = mode;
     let base: DrivePath = path.parse().map_err(invalid)?;
     let dest = destination(dest)?;
     let original = dir_identity(&dest)?;
@@ -614,8 +685,8 @@ pub(super) async fn deliver<C: Ctl>(
             if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
                 let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
                 match hedge_two(
-                    attempt_source(ctl, file, source, Some(&progress_tx)),
-                    attempt_source(ctl, file, second, None),
+                    attempt_source(ctl, file, source, Some(&progress_tx), http_mode),
+                    attempt_source(ctl, file, second, None, http_mode),
                     progress_rx, HTTP_HEDGE_IDLE,
                 ).await {
                     Ok(bytes) => {
@@ -629,7 +700,7 @@ pub(super) async fn deliver<C: Ctl>(
                 }
                 index += 2;
             } else {
-                match attempt_source(ctl, file, source, None).await {
+                match attempt_source(ctl, file, source, None, http_mode).await {
                     Ok(bytes) => {
                         accepted = Some(bytes);
                         break;
@@ -878,33 +949,6 @@ pub(super) async fn private_download<C: Ctl>(
 mod tests {
     use super::*;
 
-    // Test-only numeric endpoint and trusted interface allowlist. No public
-    // setting, DNS resolution, fallback or global transport changes.
-    #[cfg(target_os = "linux")]
-    async fn bound_http_test_connect(
-        host: String, port: u16, iface: &str, endpoint: std::net::SocketAddr,
-        allowed: &[(&str, std::net::SocketAddr)],
-    ) -> Result<tokio::net::TcpStream, String> {
-        if !allowed.contains(&(iface, endpoint)) ||
-            host.parse::<std::net::IpAddr>().ok() != Some(endpoint.ip()) || port != endpoint.port() {
-            return Err("test path not allowed".into());
-        }
-        if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
-            return Err("invalid test interface name".into());
-        }
-        let sock = if endpoint.is_ipv4() { tokio::net::TcpSocket::new_v4() }
-                   else { tokio::net::TcpSocket::new_v6() }.map_err(|e| e.to_string())?;
-        // Tokio's safe SO_BINDTODEVICE interface preserves forbid(unsafe_code)
-        // and permits reading back the kernel's actual binding before connect.
-        sock.bind_device(Some(iface.as_bytes())).map_err(|e| format!("bind failed: {e}"))?;
-        let actual = sock.device().map_err(|e| format!("bind readback failed: {e}"))?;
-        if actual.as_deref() != Some(iface.as_bytes()) {
-            return Err("test interface bind readback differs".into());
-        }
-        tokio::time::timeout(Duration::from_secs(4), sock.connect(endpoint)).await
-            .map_err(|e| e.to_string())?.map_err(|e| e.to_string())
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires the isolated root-owned two-veth namespace fixture"]
@@ -956,6 +1000,51 @@ mod tests {
             _ => panic!("unknown test mode"),
         }
         println!("PASS Rust HTTP bound connector {mode}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires isolated two-veth fixture and local Nexus daemon"]
+    async fn bound_directory_delivery_fixture() {
+        let mode = std::env::var("NEXUS_DIRECTORY_BOUND_CASE").unwrap();
+        let data = std::path::PathBuf::from(std::env::var_os("NEXUS_DIRECTORY_DATA").unwrap());
+        let dest = std::path::PathBuf::from(std::env::var_os("NEXUS_DIRECTORY_DEST").unwrap());
+        let pin1 = std::env::var("NEXUS_DIRECTORY_PIN1").unwrap();
+        let pin2 = std::env::var("NEXUS_DIRECTORY_PIN2").unwrap();
+        let content = std::env::var("NEXUS_DIRECTORY_CONTENT").unwrap();
+        let expected = fs::read(std::env::var_os("NEXUS_HTTP_BOUND_EXPECTED").unwrap()).unwrap();
+        let ctl = crate::UnixCtl::new(&data, None);
+        let baseline = deliver(&ctl, "bound-dir:/", &dest, &pin1, None, None, false).await
+            .unwrap_or_else(|_| panic!("baseline delivery failed"));
+        assert_eq!(baseline.transferred_bytes, 7);
+        let a = ("nx-a", "192.0.2.2:18881".parse::<std::net::SocketAddr>().unwrap());
+        let b = ("nx-b", "198.51.100.2:18881".parse::<std::net::SocketAddr>().unwrap());
+        let sources = dest.parent().unwrap().join("sources.json");
+        let route = if mode == "healthy" { "content" } else { "stalled" };
+        let manifest = serde_json::json!({"change": [
+            {"kind":"http", "locator":format!("http://{}/{route}", a.1), "content":content},
+            {"kind":"http", "locator":format!("http://{}/content", b.1), "content":content}
+        ]});
+        fs::write(&sources, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let policy = DeliveryHttp::Bound(if mode == "deny" { vec![] } else { vec![a,b] });
+        let start = std::time::Instant::now();
+        let result = deliver_with_http(&ctl, "bound-dir:/", &dest, &pin2, Some(&pin1), Some(&sources),
+            (mode != "serial", &policy)).await;
+        let elapsed = start.elapsed().as_secs_f64();
+        if mode == "deny" {
+            assert!(result.is_err());
+            assert_eq!(fs::read(dest.join("change")).unwrap(), b"old");
+        } else {
+            let report = result.unwrap_or_else(|_| panic!("bound directory delivery failed"));
+            assert_eq!(report.snapshot, pin2);
+            assert_eq!(report.transferred, ["change"]);
+            assert_eq!(report.reused, ["nested/keep"]);
+            assert_eq!(report.transferred_bytes, expected.len() as u64);
+            assert_eq!(fs::read(dest.join("change")).unwrap(), expected);
+        }
+        assert_eq!(fs::read(dest.join("nested/keep")).unwrap(), b"keep");
+        assert!(dest.join("empty").is_dir());
+        println!("PASS Rust pinned directory {mode} elapsed={elapsed:.6}");
     }
 
     #[cfg(target_os = "linux")]
