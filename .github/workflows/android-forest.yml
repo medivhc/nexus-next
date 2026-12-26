@@ -76,3 +76,87 @@ jobs:
           name: nexus-forest-debug-apk
           path: android-forest/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  emulator-verify:
+    needs: build-debug-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Download debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-forest-debug-apk
+          path: apk
+
+      - name: Set up Android SDK & emulator (API 34 x86_64)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 emulator system-images;android-34;google_apis;x86_64'
+
+      - name: Create AVD, boot, install, verify core loaded & capture screenshots
+        run: |
+          set -euo pipefail
+          mkdir -p out "$RUNNER_TEMP/avd"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" \
+            create avd -n Forest_API34 -p "$ANDROID_AVD_HOME/Forest_API34.avd" \
+            -k 'system-images;android-34;google_apis;x86_64'
+
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Forest_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > out/emulator.log 2>&1 &
+          emu_pid=$!
+          trap 'kill "$emu_pid" 2>/dev/null || true' EXIT
+
+          deadline=$((SECONDS + 360))
+          while true; do
+            if ! kill -0 "$emu_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+              tail -80 out/emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+               test "${boot//$'\r'/}" = "1"; then break; fi
+            sleep 3
+          done
+          sleep 5
+
+          adb -s emulator-5554 logcat -c
+          adb -s emulator-5554 install -r -t apk/app-debug.apk
+          adb -s emulator-5554 shell am start -W -n link.bewith.nexus.forest/.MainActivity || true
+          adb -s emulator-5554 shell am start -W -n link.bewith.nexus.forest/.MainActivity
+          sleep 5
+
+          adb -s emulator-5554 shell pidof link.bewith.nexus.forest > out/pid.txt
+          adb -s emulator-5554 shell screencap -p /sdcard/emu_u001.png
+          adb -s emulator-5554 pull /sdcard/emu_u001.png out/emu_u001_home.png
+          adb -s emulator-5554 shell uiautomator dump /sdcard/emu_ui.xml
+          adb -s emulator-5554 pull /sdcard/emu_ui.xml out/emu_u001_ui.xml
+          adb -s emulator-5554 logcat -d -s AndroidRuntime:E NexusForestVpn:* nexus:* > out/logcat.txt
+
+          cat out/pid.txt
+          cat out/logcat.txt
+          if grep -q "核心未加载" out/emu_u001_ui.xml; then
+            echo "ERROR: libnexus_android.so did NOT load (UI still shows 核心未加载)" >&2
+            exit 1
+          fi
+          if grep -q "FATAL EXCEPTION" out/logcat.txt; then
+            echo "ERROR: App crashed on launch" >&2
+            exit 1
+          fi
+          echo "EMULATOR_VERIFY_OK: libnexus_android.so loaded and MainActivity running cleanly!"
+
+      - name: Upload emulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-forest-emulator-evidence
+          path: out/
+          if-no-files-found: warn
