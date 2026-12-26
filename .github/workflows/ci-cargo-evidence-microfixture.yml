@@ -1,0 +1,43 @@
+name: Cargo evidence real microfixture
+on:
+  push:
+    branches: [test/ci-cargo-evidence-microfixture]
+    paths:
+      - '.github/workflows/ci-cargo-evidence-microfixture.yml'
+      - 'tools/ci_cargo_evidence.py'
+      - 'tools/test_ci_cargo_evidence.py'
+      - 'tools/ci_cargo_evidence_fixture.py'
+      - 'tools/test_ci_cargo_evidence_fixture.py'
+permissions:
+  contents: read
+concurrency:
+  group: cargo-evidence-microfixture-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  fixture:
+    if: github.ref == 'refs/heads/test/ci-cargo-evidence-microfixture'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Offline contracts
+        run: |
+          set -euo pipefail
+          python3 -B tools/test_ci_cargo_evidence.py
+          python3 -B tools/test_ci_cargo_evidence_fixture.py
+      - name: Actual Cargo dependency-free fixture
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci_cargo_evidence_fixture.py --report "$RUNNER_TEMP/cargo-evidence-microfixture.json"
+      - name: Upload sanitized comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-evidence-microfixture
+          path: ${{ runner.temp }}/cargo-evidence-microfixture.json
+          retention-days: 7
+          if-no-files-found: error
