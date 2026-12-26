@@ -118,6 +118,22 @@ def cargo_run(flags, report):
         raise RuntimeError("cargo command failed; no PASS recorded")
     return items, output
 
+def validate_artifact_paths(test, helper):
+    """Accept only the two known Cargo compiler-artifact layouts.
+
+    Cargo 1.101 placed this integration executable in the package build
+    directory. Require its directory and binary hashes to match; never infer
+    an alternate path or search the target tree for executables.
+    """
+    if not isinstance(test, str) or not isinstance(helper, str):
+        raise RuntimeError("invalid artifact path type")
+    deps = re.fullmatch(r"target/debug/deps/drive_sync-[0-9a-f]{16}", test)
+    build = re.fullmatch(
+        r"target/debug/build/nexus-cli/([0-9a-f]{16})/out/drive_sync-\1", test)
+    if not (deps or build) or helper != "target/debug/nexus":
+        raise RuntimeError(f"invalid artifact path: {test}, {helper}")
+
+
 def artifact_paths(items):
     def find(name, kind):
         hits = [Path(e["executable"]) for e in items if e.get("executable")
@@ -132,8 +148,7 @@ def artifact_paths(items):
         return rel
     test = find(TARGET, "test")
     helper = find("nexus", "bin")
-    if not re.fullmatch(r"target/debug/deps/drive_sync-[0-9a-f]+", test) or helper != "target/debug/nexus":
-        raise RuntimeError(f"unexpected executable paths: {test}, {helper}")
+    validate_artifact_paths(test, helper)
     return test, helper
 
 def runtime_libraries(paths):
@@ -200,8 +215,7 @@ def unpack(bundle, ident):
         if m.get("schema")!=1 or m.get("identity")!=ident:
             raise RuntimeError("artifact input identity mismatch (no cache fallback)")
         test,helper=m["test"],m["helper"]
-        if not re.fullmatch(r"target/debug/deps/drive_sync-[0-9a-f]+",test) or helper!="target/debug/nexus":
-            raise RuntimeError("invalid artifact path")
+        validate_artifact_paths(test, helper)
         if set(names)!={"manifest.json",test,helper} or set(m["files"])!={test,helper}:
             raise RuntimeError("unexpected artifact inventory")
         if m["inventory"]!={mode: expected_names(mode) for mode in ("sim","real")}:
@@ -211,6 +225,8 @@ def unpack(bundle, ident):
             if item.size!=expected["size"] or not 0<item.size<=1024**3:
                 raise RuntimeError("invalid member size")
             dest=ROOT/rel
+            if dest.parent.resolve()!=dest.parent or dest.exists() or dest.is_symlink():
+                raise RuntimeError("consumer target not fresh or path unsafe")
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.parent.resolve()!=dest.parent or dest.exists() or dest.is_symlink():
                 raise RuntimeError("consumer target not fresh or path unsafe")

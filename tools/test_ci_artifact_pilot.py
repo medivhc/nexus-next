@@ -9,7 +9,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 import ci_artifact_pilot as pilot
-from ci_artifact_pilot import expected_names, parse_inventory, parse_results, compare, job_metrics
+from ci_artifact_pilot import expected_names, parse_inventory, parse_results, compare, job_metrics, validate_artifact_paths
 
 class ContractTests(unittest.TestCase):
     def test_exact_inventory_and_execution(self):
@@ -79,10 +79,32 @@ class ContractTests(unittest.TestCase):
         jobs[2]["steps"].pop()
         with self.assertRaises(ValueError):job_metrics(jobs)
 
+    def test_cargo_artifact_layouts_are_exact(self):
+        helper="target/debug/nexus"
+        legacy="target/debug/deps/drive_sync-0737843caaf007dc"
+        current="target/debug/build/nexus-cli/0737843caaf007dc/out/drive_sync-0737843caaf007dc"
+        for path in (legacy,current):
+            validate_artifact_paths(path,helper)
+        for path in (
+            "/"+current,
+            current.replace("nexus-cli","other-package"),
+            current.replace("/out/","/../out/"),
+            current.replace("/out/","/out//"),
+            current.replace("drive_sync-0737843caaf007dc","drive_sync-1111111111111111"),
+            current+"/suffix",
+            "target/debug/deps/drive_sync-abc",
+            "target/release/deps/drive_sync-0737843caaf007dc",
+        ):
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                validate_artifact_paths(path,helper)
+        for path in ("target/debug/../nexus","target/release/nexus","/target/debug/nexus"):
+            with self.subTest(helper=path), self.assertRaises(RuntimeError):
+                validate_artifact_paths(current,path)
+
     def test_archive_fresh_restore_hash_and_extra_member_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve();bundle=root/"bundle.tar.gz"
-            test="target/debug/deps/drive_sync-abc";helper="target/debug/nexus"
+            test="target/debug/build/nexus-cli/0737843caaf007dc/out/drive_sync-0737843caaf007dc";helper="target/debug/nexus"
             data={test:b"test binary",helper:b"helper binary"}
             m={"schema":1,"identity":{"fixture":True},"test":test,"helper":helper,
                "files":{p:{"size":len(v),"sha256":__import__("hashlib").sha256(v).hexdigest()} for p,v in data.items()},
@@ -99,6 +121,12 @@ class ContractTests(unittest.TestCase):
                 archive(extra=True)
                 with self.assertRaises(RuntimeError):pilot.unpack(bundle,m["identity"])
                 archive()
+                outside=root/"outside-target"
+                outside.mkdir()
+                (root/"target").symlink_to(outside, target_is_directory=True)
+                with self.assertRaises(RuntimeError):pilot.unpack(bundle,m["identity"])
+                self.assertEqual(list(outside.iterdir()),[])
+                (root/"target").unlink()
                 restored,_=pilot.unpack(bundle,m["identity"])
                 self.assertEqual(restored,m)
                 self.assertEqual((root/test).read_bytes(),data[test])
