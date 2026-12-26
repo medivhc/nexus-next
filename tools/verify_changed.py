@@ -33,13 +33,11 @@ import tomllib
 
 from change_plan import (
     EXECUTED_DOCS,
-    NON_NATIVE_APP_DIRS,
     WEB_DIRS,
     WIRE_CRATES,
     Plan,
     classify,
     is_document,
-    is_non_product_workflow,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -181,8 +179,6 @@ def affected_crates(paths: list[str], root: Path) -> tuple[set[str], set[str]]:
     for path in paths:
         if is_document(path) or path in EXECUTED_DOCS:
             continue
-        if path.startswith(NON_NATIVE_APP_DIRS) or is_non_product_workflow(path):
-            continue
         parts = PurePosixPath(path).parts
         if parts[0] == "crates" and len(parts) >= 3 and parts[1] in workspace:
             direct.add(parts[1])
@@ -205,6 +201,27 @@ def affected_crates(paths: list[str], root: Path) -> tuple[set[str], set[str]]:
     if global_change:
         affected = set(workspace)
     return direct, affected
+
+
+def widen_plan(plan: Plan, direct: set[str], affected: set[str]) -> Plan:
+    """Promote lane flags for transitive consumers, including dev/build edges.
+
+    Treat each newly affected crate like a changed source path. Unknown crates
+    fall back to every lane through the shared path classifier.
+    """
+    dependent = classify([f"crates/{crate}/Cargo.toml" for crate in sorted(affected - direct)],
+                         "pull_request")
+    return Plan(smoke=plan.smoke or dependent.smoke, full=plan.full or dependent.full,
+                compat=plan.compat or dependent.compat, web=plan.web or dependent.web,
+                platforms=plan.platforms or dependent.platforms)
+
+
+def classify_with_dependencies(paths: list[str], event: str, root: Path = ROOT) -> Plan:
+    plan = classify(paths, event)
+    if event != "pull_request":
+        return plan
+    direct, affected = affected_crates(paths, root)
+    return widen_plan(plan, direct, affected)
 
 
 def dependency_closure(targets: set[str], root: Path) -> set[str]:
@@ -378,8 +395,8 @@ def _protocol_steps(plan: Plan, affected: set[str], root: Path) -> list[Step]:
 
 
 def build_plan(paths: list[str], root: Path = ROOT) -> VerifyPlan:
-    plan = classify(paths, "pull_request")
     direct, affected = affected_crates(paths, root)
+    plan = widen_plan(classify(paths, "pull_request"), direct, affected)
     steps: list[Step] = [
         Step("l0:structure-trace-license", ("python3", "tools/check.py"), "l0"),
         Step("l0:check-self-test", ("python3", "tools/check.py", "--self-test"), "l0"),
@@ -474,7 +491,7 @@ def git_changed_paths(base: str, root: Path = ROOT) -> list[str]:
     if rev.returncode != 0:
         raise ValueError(f"无法解析基线 {base!r}，请确认本地存在该引用（例如先 git fetch origin）")
     base_sha = os.fsdecode(rev.stdout.strip())
-    diff = _git(["diff", "--name-only", "-z", base_sha, "--"], root)
+    diff = _git(["diff", "--no-renames", "--name-only", "-z", base_sha, "--"], root)
     if diff.returncode != 0:
         raise ValueError(f"git diff 失败：{os.fsdecode(diff.stderr).strip()[:300]}")
     untracked = _git(["ls-files", "--others", "--exclude-standard", "-z"], root)

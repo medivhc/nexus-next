@@ -13,9 +13,12 @@ nexus-mesh-core.workspace = true
 ring = "0.17"
 socket2 = { version = "0.6.5", features = ["all"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["net", "socket", "uio"], optional = true }
+
 # Lab-only: the current per-worker counters/replay state are not safe across workers or restarts.
 [features]
-insecure-dataplane-lab = ["dep:socket2"]
+insecure-dataplane-lab = ["dep:socket2", "dep:nix"]
 
 [[bin]]
 name = "dataplane_bench"

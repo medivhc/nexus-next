@@ -31,12 +31,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut listen_udp: SocketAddr = "0.0.0.0:34400".parse()?;
     let mut relay_udp: Option<SocketAddr> = None;
     let mut relay_wss: Option<SocketAddr> = None;
+    let mut relay_wss_sni: Option<String> = None;
+    let mut relay_wss_path: Option<String> = None;
     let mut role = NodeRole::Router;
     let mut public_backbone = false;
     let mut tun_name: Option<String> = Some("nm0".to_string());
     let mut fec_mode = FecMode::Auto;
     let mut status_file: Option<PathBuf> = None;
     let mut peer_specs: Vec<String> = Vec::new();
+    let mut introducer_names: Vec<String> = Vec::new();
     let mut member_names: Vec<String> = Vec::new();
     let mut proxy_subnets: Vec<Ipv4Cidr> = Vec::new();
 
@@ -62,6 +65,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--relay-wss" => {
                 i += 1;
                 relay_wss = Some(args[i].parse()?);
+            }
+            "--relay-wss-sni" => {
+                i += 1;
+                relay_wss_sni = Some(args[i].clone());
+            }
+            "--relay-wss-path" => {
+                i += 1;
+                relay_wss_path = Some(args[i].clone());
             }
             "--role" => {
                 i += 1;
@@ -91,6 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--peer" => {
                 i += 1;
                 peer_specs.push(args[i].clone());
+            }
+            "--trusted-endpoint-introducer" => {
+                i += 1;
+                introducer_names.push(args.get(i).ok_or("missing endpoint introducer name")?.clone());
             }
             "--members" => {
                 i += 1;
@@ -161,6 +176,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             direct_addr,
         });
     }
+    let mut trusted_endpoint_introducers = std::collections::BTreeSet::new();
+    for name in introducer_names {
+        let mut matches = peers.iter().filter(|peer| peer.name == name);
+        let peer = matches.next().ok_or("endpoint introducer is not a configured peer")?;
+        if matches.next().is_some() || peer.node_id == local_kp.node_id() {
+            return Err("ambiguous or local endpoint introducer".into());
+        }
+        trusted_endpoint_introducers.insert(peer.node_id);
+    }
     all_member_ids.sort();
     all_member_ids.dedup();
 
@@ -194,7 +218,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status_file,
     };
 
-    let daemon = MeshDaemon::start(cfg, tun).await?;
+    let daemon =
+        MeshDaemon::start_with_endpoint_introducers(
+            cfg, tun, relay_wss_sni, relay_wss_path, trusted_endpoint_introducers,
+        ).await?;
     let st = daemon.status().await;
     eprintln!(
         "nexus-mesh node={} vip4={} vip6={} udp={}",
