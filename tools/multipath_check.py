@@ -176,10 +176,10 @@ class Net:
             time.sleep(0.2)
         return self.direct_links()
 
-    def report_recovery_paths(self, restored_paths):
+    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery"):
         """Failure-only bounded diagnostics from this disposable netns fixture."""
-        print("R86 recovery path snapshot: " + json.dumps([
-            {k: p[k] for k in ("kind", "local", "remote", "rx_bytes", "tx_bytes", "rtt_ms", "selected")
+        print(f"{label} {snapshot} path snapshot: " + json.dumps([
+            {k: p[k] for k in ("kind", "local", "remote", "rx_bytes", "tx_bytes", "rtt_ms", "selected", "validated")
              if k in p}
             for p in restored_paths[:16]
         ], ensure_ascii=False))
@@ -202,7 +202,7 @@ class Net:
                                 events = events[-48:]
                 except OSError:
                     continue
-            print(f"R86 {node} final path events: " + json.dumps(events, ensure_ascii=False))
+            print(f"{label} {node} final path events: " + json.dumps(events, ensure_ascii=False))
 
     def bytes(self, link):
         _, va, _ = self.links[link]
@@ -354,21 +354,37 @@ def main():
             for round_ in range(2):
                 if round_ == 1:
                     n.cut(cut_before, False)
-                    links, _ = n.wait_links(2, 15)
+                    links, paths = n.wait_links(2, 15)
                     if len(links) < 2:
                         failures.append(f"{cut_before} 恢复 15 秒后还没有重新用上")
                         break
-                busy, _ = n.busy(1.0)
+                busy, before_use = n.busy(1.0)
                 if round_ == 1 and busy == cut_before:
                     busy = "link2" if cut_before == "link1" else "link1"
+                cut_wall_ms = int(time.time() * 1000)
                 t_cut = time.monotonic()
                 n.cut(busy, True)
+                cut_setup_s = time.monotonic() - t_cut
                 time.sleep(args.hold)
-                gaps = exec_tick.gaps(t_cut, time.monotonic())
+                measured_end = time.monotonic()
+                gaps = exec_tick.gaps(t_cut, measured_end)
                 pause = gaps[-1]
                 alive = ex.poll() is None
                 print(f"故障转移 {round_ + 1}：断开 {busy}，最长停顿 {pause:.3f} 秒，会话{'还在' if alive else '已结束'}")
                 result["failover"].append({"cut": busy, "max_pause_s": round(pause, 3), "alive": alive})
+                if not alive or pause > args.max_pause:
+                    # No path/status probe during the timed cut. Reuse the previous wait_links
+                    # snapshot and the existing one-second link byte sample; the former is
+                    # not necessarily the selected path at the instant of the cut.
+                    label = f"R57 round {round_ + 1}"
+                    print(f"{label} failover timing: " + json.dumps({
+                        "cut": busy, "cut_wall_ms": cut_wall_ms,
+                        "cut_setup_s": round(cut_setup_s, 6),
+                        "measured_s": round(measured_end - t_cut, 6),
+                        "max_pause_s": round(pause, 6), "alive": alive,
+                        "pre_cut_link_bytes_1s": before_use,
+                    }))
+                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links")
                 if not alive:
                     failures.append(f"断开 {busy} 后命令结束了：{ex.stderr.read()}")
                     break
