@@ -135,33 +135,53 @@ fn f412_2_udp_server_forwards_unreliable_encrypted_datagrams() {
         FibSnapshot::new(sessions, routes).with_peer_addrs(peer_addrs),
     ));
     let server =
-        DataPlaneUdpServer::bind("127.0.0.1:0".parse().unwrap(), relay_id, fib, 2, 16).unwrap();
+        DataPlaneUdpServer::bind("127.0.0.1:0".parse().unwrap(), relay_id, fib, 4, 16).unwrap();
     let server_addr = server.local_addr();
 
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-    // 发送 20 个加密不可靠 UDP 数据报，验证无队头阻塞全部透传重封至 receiver
+    // 发送 20 个加密不可靠 UDP 数据报，验证无队头阻塞全部透传重封至 receiver 且 nonce 严格唯一
+    let mut first_pkt = Vec::new();
     for seq in 1..=20u64 {
         let payload = format!("pkt-{seq}");
         let pkt = seal_frame(&key_in, sid_in, seq, dst_id, 4, payload.as_bytes());
+        if seq == 1 {
+            first_pkt = pkt.clone();
+        }
         sender.send_to(&pkt, server_addr).unwrap();
     }
 
     let out_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_out).unwrap());
-    let mut got = 0usize;
+    let mut seen_nonces = std::collections::HashSet::new();
     let mut buf = [0u8; 2048];
     for _ in 0..20 {
         let (n, _) = receiver.recv_from(&mut buf).unwrap();
         let hdr = FrameHeader::decode(&buf[..HEADER_LEN]).unwrap();
         assert_eq!(hdr.session_id, sid_out);
         assert_eq!(hdr.hop.unwrap().ttl, 3);
+        assert!(
+            seen_nonces.insert(hdr.counter),
+            "AEAD nonce reused across workers: {}",
+            hdr.counter
+        );
         let (h, rest) = buf[..n].split_at_mut(HEADER_LEN);
         let plain = out_key
             .open_in_place(make_nonce(hdr.counter), Aad::from(&h[..]), rest)
             .unwrap();
         assert!(plain.starts_with(b"pkt-"));
-        got += 1;
     }
-    assert_eq!(got, 20);
+    assert_eq!(seen_nonces.len(), 20);
     assert_eq!(server.stats().forwarded, 20);
+
+    // 负向验证：跨 4 个 worker 重放同一帧 10 次，必须全部被防重放窗口拦截
+    for _ in 0..10 {
+        sender.send_to(&first_pkt, server_addr).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let stats = server.stats();
+    assert_eq!(
+        stats.forwarded, 20,
+        "replayed packets must never be forwarded"
+    );
+    assert_eq!(stats.dropped, 10, "all 10 replayed packets must be dropped");
     server.shutdown();
 }

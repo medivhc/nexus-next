@@ -80,19 +80,22 @@ impl PolicyGroup {
                 .or_else(|| self.members.first())
                 .map(String::as_str),
             PolicyGroupKind::LoadBalance => {
-                let healthy: Vec<&str> = self
+                let healthy_count = self
                     .members
                     .iter()
                     .filter(|m| health.get(m.as_str()).is_none_or(|h| h.alive))
-                    .map(String::as_str)
-                    .collect();
-                let pool: Vec<&str> = if healthy.is_empty() {
-                    self.members.iter().map(String::as_str).collect()
+                    .count();
+                if healthy_count == 0 {
+                    let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.members.len();
+                    Some(self.members[idx].as_str())
                 } else {
-                    healthy
-                };
-                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % pool.len();
-                Some(pool[idx])
+                    let target = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % healthy_count;
+                    self.members
+                        .iter()
+                        .filter(|m| health.get(m.as_str()).is_none_or(|h| h.alive))
+                        .nth(target)
+                        .map(String::as_str)
+                }
             }
             PolicyGroupKind::Relay => self.members.first().map(String::as_str),
         }

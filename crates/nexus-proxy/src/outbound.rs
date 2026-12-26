@@ -428,6 +428,8 @@ pub struct SsAeadStream {
     master_key: [u8; 32],
     enc_key: LessSafeKey,
     enc_nonce: [u8; SS_NONCE_LEN],
+    enc_buf: Vec<u8>,
+    enc_pos: usize,
     dec_key: Option<LessSafeKey>,
     dec_nonce: [u8; SS_NONCE_LEN],
     dec_buf: Vec<u8>,
@@ -453,6 +455,8 @@ impl SsAeadStream {
             master_key,
             enc_key,
             enc_nonce: [0u8; SS_NONCE_LEN],
+            enc_buf: Vec::new(),
+            enc_pos: 0,
             dec_key: None,
             dec_nonce: [0u8; SS_NONCE_LEN],
             dec_buf: Vec::new(),
@@ -484,6 +488,8 @@ impl SsAeadStream {
             master_key,
             enc_key,
             enc_nonce: [0u8; SS_NONCE_LEN],
+            enc_buf: Vec::new(),
+            enc_pos: 0,
             dec_key: Some(dec_key),
             dec_nonce: [0u8; SS_NONCE_LEN],
             dec_buf: Vec::new(),
@@ -599,6 +605,27 @@ impl AsyncRead for SsAeadStream {
     }
 }
 
+impl SsAeadStream {
+    fn poll_drain_enc(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.enc_pos < self.enc_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.enc_buf[self.enc_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ss write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.enc_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.enc_buf.clear();
+        self.enc_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl AsyncWrite for SsAeadStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -606,32 +633,39 @@ impl AsyncWrite for SsAeadStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        // 先排空上一次尚未写完的密文分帧，绝不丢弃尾部或重复推进 nonce。
+        match this.poll_drain_enc(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let take = buf.len().min(SS_MAX_CHUNK);
-        let chunk = this.seal_chunk(&buf[..take])?;
-        let mut written = 0;
-        while written < chunk.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &chunk[written..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "ss write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => written += n,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending if written == 0 => return Poll::Pending,
-                Poll::Pending => break,
-            }
+        this.enc_buf = this.seal_chunk(&buf[..take])?;
+        this.enc_pos = 0;
+        // 尽量立即写出；即使底层返回 Pending，剩余密文也已安全保存在 enc_buf 中。
+        if let Poll::Ready(Err(e)) = this.poll_drain_enc(cx) {
+            return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        match this.poll_drain_enc(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+            other => other,
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        match this.poll_drain_enc(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
+            other => other,
+        }
     }
 }
 
@@ -687,7 +721,9 @@ fn make_tls_client_config(allow_insecure: bool) -> io::Result<Arc<ClientConfig>>
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
             .with_no_client_auth()
     } else {
-        let roots = rustls::RootCertStore::empty();
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
         ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth()

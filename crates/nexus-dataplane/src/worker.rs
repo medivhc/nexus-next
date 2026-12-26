@@ -42,6 +42,10 @@ fn nonce_from_counter(counter: u64) -> Nonce {
     Nonce::assume_unique_for_key(n)
 }
 
+/// 跨 worker 共享的按会话防重放窗口表（仅在 `try_clone()` 共享同一 UDP socket 时使用）。
+pub type SharedReplayTable =
+    Arc<std::sync::Mutex<std::collections::HashMap<SessionId, ReplayWindow>>>;
+
 /// 单个 CPU 核绑定的无锁数据面转发 Worker。
 pub struct DataPlaneWorker {
     local_short: NodeShortId,
@@ -49,7 +53,9 @@ pub struct DataPlaneWorker {
     cached_gen: u64,
     cached_fib: Arc<FibSnapshot>,
     replay_windows: std::collections::HashMap<SessionId, ReplayWindow>,
+    shared_replay: Option<SharedReplayTable>,
     tx_counter: u64,
+    shared_tx_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl DataPlaneWorker {
@@ -66,7 +72,39 @@ impl DataPlaneWorker {
             cached_gen,
             cached_fib,
             replay_windows,
+            shared_replay: None,
             tx_counter: 1,
+            shared_tx_counter: None,
+        }
+    }
+
+    /// 多 worker 共享同一 UDP socket（无 `SO_REUSEPORT` 流哈希）时使用：
+    /// - `shared_tx_counter` 保证不同 worker 发出到同一会话的 AEAD nonce 严格唯一且相邻（不触发对端滑动窗口误丢包）；
+    /// - `shared_replay` 保证跨 worker 到达的重放包仍被严格拦截。
+    pub fn with_shared_state(
+        local_short: NodeShortId,
+        fib_store: Arc<FibStore>,
+        shared_tx_counter: Arc<std::sync::atomic::AtomicU64>,
+        shared_replay: SharedReplayTable,
+    ) -> Self {
+        let mut w = Self::new(local_short, fib_store);
+        w.shared_tx_counter = Some(shared_tx_counter);
+        w.shared_replay = Some(shared_replay);
+        w
+    }
+
+    #[inline]
+    fn next_tx_counter(&mut self) -> Option<u64> {
+        if let Some(ref shared) = self.shared_tx_counter {
+            let c = shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (c != 0 && c != u64::MAX).then_some(c)
+        } else {
+            let c = self.tx_counter;
+            if c == u64::MAX {
+                return None;
+            }
+            self.tx_counter = c + 1;
+            Some(c)
         }
     }
 
@@ -79,11 +117,20 @@ impl DataPlaneWorker {
     pub fn refresh_fib_if_needed(&mut self) {
         if let Some((new_gen, new_fib)) = self.fib_store.load_if_newer(self.cached_gen) {
             self.cached_gen = new_gen;
-            for &sid in new_fib.session_ids() {
-                self.replay_windows.entry(sid).or_default();
+            if let Some(ref shared) = self.shared_replay {
+                if let Ok(mut map) = shared.lock() {
+                    for &sid in new_fib.session_ids() {
+                        map.entry(sid).or_default();
+                    }
+                    map.retain(|sid, _| new_fib.get_session(sid).is_some());
+                }
+            } else {
+                for &sid in new_fib.session_ids() {
+                    self.replay_windows.entry(sid).or_default();
+                }
+                self.replay_windows
+                    .retain(|sid, _| new_fib.get_session(sid).is_some());
             }
-            self.replay_windows
-                .retain(|sid, _| new_fib.get_session(sid).is_some());
             self.cached_fib = new_fib;
         }
     }
@@ -102,9 +149,8 @@ impl DataPlaneWorker {
         if buf.len() < total {
             return None;
         }
+        let counter = self.next_tx_counter()?;
         let entry = self.cached_fib.get_session(&session_id)?;
-        let counter = self.tx_counter;
-        self.tx_counter = self.tx_counter.wrapping_add(1);
 
         let mut flags = FLAG_ENCRYPTED;
         if hop.is_some() {
@@ -171,11 +217,23 @@ impl DataPlaneWorker {
         }
 
         // 2048-bit 按会话隔离防重放窗口检查（认证通过后再推进窗口，零热路径堆分配）
-        let Some(replay) = self.replay_windows.get_mut(&hdr.session_id) else {
-            return ForwardResult::Dropped(DropReason::UnknownSession);
-        };
-        if replay.accept(hdr.counter).is_err() {
-            return ForwardResult::Dropped(DropReason::Replay);
+        if let Some(ref shared) = self.shared_replay {
+            let Ok(mut map) = shared.lock() else {
+                return ForwardResult::Dropped(DropReason::AuthFailed);
+            };
+            let Some(replay) = map.get_mut(&hdr.session_id) else {
+                return ForwardResult::Dropped(DropReason::UnknownSession);
+            };
+            if replay.accept(hdr.counter).is_err() {
+                return ForwardResult::Dropped(DropReason::Replay);
+            }
+        } else {
+            let Some(replay) = self.replay_windows.get_mut(&hdr.session_id) else {
+                return ForwardResult::Dropped(DropReason::UnknownSession);
+            };
+            if replay.accept(hdr.counter).is_err() {
+                return ForwardResult::Dropped(DropReason::Replay);
+            }
         }
 
         let Some(hop) = hdr.hop else {
@@ -189,12 +247,13 @@ impl DataPlaneWorker {
         }
 
         // FIB 查下一跳并原地重封发出
+        let Some(next_counter) = self.next_tx_counter() else {
+            return ForwardResult::Dropped(DropReason::AuthFailed);
+        };
         let Some(tx_entry) = self.cached_fib.next_hop_session(&hop.dst) else {
             return ForwardResult::Dropped(DropReason::NoRoute);
         };
         let next_sid = tx_entry.session_id;
-        let next_counter = self.tx_counter;
-        self.tx_counter = self.tx_counter.wrapping_add(1);
 
         let next_hdr = FrameHeader {
             frame_type: hdr.frame_type,
