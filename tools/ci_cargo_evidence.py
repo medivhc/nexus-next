@@ -21,7 +21,14 @@ from urllib.parse import unquote, urlsplit
 BOOL_FLAGS = {"--quiet", "--locked", "--no-run", "--lib", "--bins"}
 VALUE_FLAGS = {"-p", "--package", "--test", "--bin", "--features"}
 KNOWN_EVENTS = {"compiler-artifact", "compiler-message", "build-script-executed", "build-finished"}
-SAFE_TOKEN = re.compile(r"[A-Za-z0-9_.+/?-]{1,200}\Z")
+# Metadata grammars are intentionally narrower than arbitrary Cargo display
+# strings: unrecognized forms make this diagnostic observation incomplete.
+IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}\Z")
+TARGET_KINDS = {"lib","rlib","dylib","cdylib","staticlib","proc-macro","bin",
+                "test","bench","example","custom-build"}
+CRATE_TYPES = {"lib","rlib","dylib","cdylib","staticlib","proc-macro","bin"}
+PROTOCOL_LOOKING = re.compile(rb'"reason"\s*:\s*"(?:compiler-artifact|build-finished)(?:"|\s|$)')
+
 MAX_ROWS = 20000
 
 
@@ -35,15 +42,53 @@ def file_digest(path: Path) -> str:
 
 
 def token(value):
-    if type(value) is not str or not SAFE_TOKEN.fullmatch(value):
+    if type(value) is not str or not IDENTIFIER.fullmatch(value) or ".." in value:
         raise ValueError("invalid_normalized_token")
     return value
 
 
-def tokens(values):
+def feature(value):
+    if type(value) is not str or len(value)>200:
+        raise ValueError("invalid_feature")
+    if value.startswith("dep:"):
+        token(value[4:])
+    elif "/" in value:
+        parts=value.split("/")
+        if len(parts)!=2:
+            raise ValueError("invalid_feature")
+        dependency, enabled=parts
+        token(dependency.removesuffix("?"))
+        token(enabled)
+    else:
+        token(value)
+    return value
+
+
+def tokens(values, validator=token):
     if type(values) is not list or len(values)>256:
         raise ValueError("invalid_token_list")
-    return sorted(token(v) for v in values)
+    return sorted(validator(v) for v in values)
+
+
+def enum_token(value, allowed):
+    value=token(value)
+    if value not in allowed:
+        raise ValueError("unknown_artifact_enum")
+    return value
+
+
+def unique_json_object(pairs):
+    obj={}
+    for key,value in pairs:
+        if key in obj:
+            raise ValueError("duplicate_json_key")
+        obj[key]=value
+    return obj
+
+
+def protocol_looking(line):
+    raw=line.encode("utf8",errors="replace") if isinstance(line,str) else line
+    return raw.lstrip().startswith(b"{") and PROTOCOL_LOOKING.search(raw) is not None
 
 
 def instrument(argv):
@@ -68,7 +113,7 @@ def instrument(argv):
                 raise ValueError("unsupported_selector")
             if arg=="--features":
                 for item in value.split(","):
-                    token(item)
+                    feature(item)
             else:
                 token(value)
                 if "/" in value or ".." in value:
@@ -91,6 +136,8 @@ def package_identity(raw, root):
             if u.netloc not in ("","localhost") or u.query:
                 raise ValueError()
             local=Path(unquote(u.path)).relative_to(root)
+            if ".." in local.parts:
+                raise ValueError()
             return "workspace:"+digest((local.as_posix()+"#"+frag).encode())
         except (ValueError, TypeError):
             pass
@@ -103,6 +150,8 @@ def package_label(raw, root):
         try:
             path=Path(unquote(urlsplit(raw.split("#",1)[0][5:]).path))
             rel=path.relative_to(root)
+            if ".." in rel.parts:
+                return None
             value=rel.name if rel.parts else "workspace-root"
             return token(value) if "/" not in value else None
         except (ValueError,TypeError):
@@ -111,7 +160,7 @@ def package_label(raw, root):
     # expose any remote URL or opaque fragment if it is a different form.
     frag=raw.rsplit("#",1)[-1]
     match=re.fullmatch(r"([A-Za-z0-9_-]{1,128})@[0-9][A-Za-z0-9.+-]{0,100}",frag)
-    return match[1] if match else None
+    return token(match[1]) if match else None
 
 
 def executable_digest(raw, root):
@@ -152,11 +201,11 @@ def artifact(event, root):
         raise ValueError("invalid_profile")
     return {"package_key":package_identity(event["package_id"],root),
             "package_label":package_label(event["package_id"],root),
-            "target":{"name":token(target["name"]),"kind":tokens(target["kind"]),
-                      "crate_types":tokens(target["crate_types"]),
-                      "required_features":tokens(target.get("required-features",[]))},
+            "target":{"name":token(target["name"]),"kind":tokens(target["kind"],lambda v:enum_token(v,TARGET_KINDS)),
+                      "crate_types":tokens(target["crate_types"],lambda v:enum_token(v,CRATE_TYPES)),
+                      "required_features":tokens(target.get("required-features",[]),feature)},
             "profile":{k:profile[k] for k in ("opt_level","debuginfo","debug_assertions","overflow_checks","test")},
-            "features":tokens(event["features"]),"fresh":event["fresh"],
+            "features":tokens(event["features"],feature),"fresh":event["fresh"],
             "executable":executable_digest(event.get("executable"),root)}
 
 
@@ -177,8 +226,10 @@ class Capture:
         if self.finished is not None:
             return False
         try:
-            event=json.loads(line)
+            event=json.loads(line,object_pairs_hook=unique_json_object)
         except (ValueError,UnicodeError,RecursionError):
+            if protocol_looking(line):
+                self.errors.add("malformed_protocol_frame")
             return False
         if type(event) is not dict or type(event.get("reason")) is not str:
             return False
@@ -189,6 +240,7 @@ class Capture:
             if type(event.get("success")) is not bool:
                 self.errors.add("invalid_build_finished")
                 self.finished=False
+                return False
             else:
                 self.finished=event["success"]
         elif reason=="compiler-artifact":
@@ -200,6 +252,7 @@ class Capture:
                     self.rows.append(artifact(event,self.root))
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError):
                     self.errors.add("invalid_artifact")
+                    return False
                 finally:
                     self.artifact_capture_s+=time.monotonic()-start
         elif reason=="compiler-message":
@@ -226,21 +279,36 @@ class Capture:
                 "artifacts":self.rows}
 
 
-def identity(root,argv):
-    def command(*args):
-        return subprocess.check_output(args,cwd=root,stderr=subprocess.DEVNULL,timeout=10).strip()
-    checkout=command("git","rev-parse","HEAD").decode()
-    tree=command("git","rev-parse","HEAD^{tree}").decode()
+def command(root,*args):
+    return subprocess.check_output(args,cwd=root,stderr=subprocess.DEVNULL,timeout=10).strip()
+
+
+def clean_status(raw):
+    # NUL-delimited porcelain records. Only the known ignored Cargo target
+    # output is excluded. Tracked changes, untracked and other ignored files
+    # make the source observation incomplete; never emit their paths.
+    return all(not row or row==b"!! target/" or row.startswith(b"!! target/")
+               for row in raw.split(b"\x00"))
+
+
+def source_state(root):
+    checkout=command(root,"git","rev-parse","HEAD").decode()
+    tree=command(root,"git","rev-parse","HEAD^{tree}").decode()
     if not all(re.fullmatch(r"[0-9a-f]{40}",x) for x in (checkout,tree)):
         raise ValueError("invalid_git_identity")
+    status=command(root,"git","status","--porcelain=v1","-z","--untracked-files=all","--ignored=matching")
+    return {"checkout":checkout,"tree":tree,"lock_sha256":file_digest(root/"Cargo.lock"),
+            "source_clean":clean_status(status)}
+
+
+def identity(root,argv):
+    source=source_state(root)
     env={k:v for k,v in os.environ.items() if k.startswith(("CARGO_PROFILE_","CARGO_TARGET_")) or k in
          ("RUSTFLAGS","CARGO_ENCODED_RUSTFLAGS","RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER","CARGO_BUILD_TARGET","CARGO_INCREMENTAL","CARGO_TARGET_DIR")}
-    return {"checkout":checkout,
-            "tree":tree,
+    return {**source,
             "compiler_environment_sha256":digest(json.dumps(env,sort_keys=True).encode()),
-            "lock_sha256":file_digest(root/"Cargo.lock"),
-            "cargo_version_sha256":digest(command("cargo","-V")),
-            "rustc_version_sha256":digest(command("rustc","-vV")),
+            "cargo_version_sha256":digest(command(root,"cargo","-V")),
+            "rustc_version_sha256":digest(command(root,"rustc","-vV")),
             "command_sha256":digest(json.dumps(argv,separators=(",",":")).encode())}
 
 
@@ -251,6 +319,8 @@ def run(argv, output):
     capture=Capture(root)
     try:
         ident=identity(root,argv)
+        if ident["source_clean"] is not True:
+            capture.errors.add("source_dirty_before")
     except (OSError,subprocess.SubprocessError,UnicodeError,ValueError):
         ident=None
         capture.errors.add("input_identity_unavailable")
@@ -262,9 +332,22 @@ def run(argv, output):
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
         rc=proc.wait()
+    command_wall=round(time.monotonic()-command_start,3)
+    after=None
+    unchanged=False
+    try:
+        after=source_state(root)
+        if after["source_clean"] is not True:
+            capture.errors.add("source_dirty_after")
+        unchanged=ident is not None and all(ident.get(k)==after[k] for k in ("checkout","tree","lock_sha256"))
+        if not unchanged:
+            capture.errors.add("source_identity_changed_or_unavailable")
+    except (OSError,subprocess.SubprocessError,UnicodeError,ValueError):
+        capture.errors.add("post_source_identity_unavailable")
     report=capture.report(rc)
-    report.update(identity=ident,elapsed_s=round(time.monotonic()-begin,3),
-                  instrumented_command_wall_s=round(time.monotonic()-command_start,3))
+    report.update(identity=ident,source_clean_after=after["source_clean"] if after else None,
+                  source_identity_unchanged=unchanged,elapsed_s=round(time.monotonic()-begin,3),
+                  instrumented_command_wall_s=command_wall)
     # Optional diagnostics must not mask or replace Cargo's exit status.
     # Exclusive create prevents accidentally overwriting a prior receipt.
     try:

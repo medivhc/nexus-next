@@ -7,6 +7,10 @@ from unittest.mock import patch,MagicMock
 import ci_cargo_evidence as c
 
 
+def state(clean=True):
+    return {"checkout":"a"*40,"tree":"b"*40,"lock_sha256":"c"*64,"source_clean":clean}
+
+
 def row():
     return {"reason":"compiler-artifact","package_id":"path+file:///checkout/crates/demo#1.0.0",
             "target":{"name":"drive_sync","kind":["test"],"crate_types":["bin"],"src_path":"/private/source"},
@@ -82,7 +86,7 @@ class Contract(unittest.TestCase):
         output.open.return_value.__enter__.return_value=writer
         stdout=MagicMock()
         args=["cargo","test","--quiet","--test","drive_sync","--","real"]
-        with patch.object(c.subprocess,"Popen",return_value=proc) as popen,patch.object(c,"identity",return_value={"fixture":True}),patch.object(c.sys,"stdout",stdout):
+        with patch.object(c.subprocess,"Popen",return_value=proc) as popen,patch.object(c,"identity",return_value=state()),patch.object(c,"source_state",return_value=state()),patch.object(c.sys,"stdout",stdout):
             code=c.run(args,output)
         self.assertEqual(code,101)
         self.assertEqual(popen.call_args.args[0],c.instrument(args))
@@ -97,8 +101,84 @@ class Contract(unittest.TestCase):
         proc.__enter__.return_value=proc;proc.stdout=[];proc.wait.return_value=101
         out=MagicMock()
         out.open.side_effect=OSError("fixture")
-        with patch.object(c.subprocess,"Popen",return_value=proc),patch.object(c,"identity",return_value={}):
+        with patch.object(c.subprocess,"Popen",return_value=proc),patch.object(c,"identity",return_value=state()),patch.object(c,"source_state",return_value=state()):
             self.assertEqual(c.run(["cargo","test","--no-run"],out),101)
+
+    def test_hostile_metadata_never_serialized(self):
+        cases=[("target","name","/private/path"),("target","name","../secret"),
+               ("target","kind",["test","/private/path"]),("target","kind",["invented"]),
+               ("target","crate_types",["../secret"]),("target","crate_types",["test"]),
+               ("target","required-features",["dep:/private/path"]),
+               ("target","required-features",["a/../secret"]),
+               ("features",None,["/private/path"]),("features",None,["a/../secret"]),
+               ("features",None,["a/b/c"]),("features",None,["a?/b/c"]),
+               ("features",None,["dep:../secret"]),("features",None,["a?"])]
+        for key,sub,value in cases:
+            r=row()
+            if sub:r[key][sub]=value
+            else:r[key]=value
+            capture=c.Capture(Path("/checkout"))
+            with self.subTest(key=key,sub=sub,value=value):
+                self.assertFalse(capture.consume(json.dumps(r).encode()))
+                capture.consume(b'{"reason":"build-finished","success":true}')
+                receipt=capture.report(0)
+                self.assertFalse(receipt["complete_observation"])
+                self.assertEqual(receipt["artifact_count"],0)
+                self.assertNotIn("/private",json.dumps(receipt))
+                self.assertNotIn("../secret",json.dumps(receipt))
+        self.assertIsNone(c.package_label("path+file:///checkout/../secret#1.0.0",Path("/checkout")))
+        r=row();r["features"]=["default","dep:serde","serde?/derive","foo/bar","rustls-webpki"]
+        self.assertEqual(c.artifact(r,Path("/checkout"))["features"],sorted(r["features"]))
+
+    def test_malformed_protocol_frame_forwarded_but_incomplete(self):
+        for bad in (b'{"reason":"compiler-artifact","target":',
+                    b'{"reason":"build-finished","success":',
+                    b'{"reason":"compiler-artifact","reason":"unknown"}',
+                    b'{"reason":"compiler-artifact',
+                    b'{"reason":"compiler-artifact","target":"\xff"'):
+            with self.subTest(bad=bad):
+                cap=c.Capture(Path("/checkout"))
+                self.assertTrue(cap.consume(json.dumps(row()).encode()))
+                self.assertFalse(cap.consume(bad))
+                self.assertTrue(cap.consume(b'{"reason":"build-finished","success":true}'))
+                receipt=cap.report(0)
+                self.assertFalse(receipt["complete_observation"])
+                self.assertIn("malformed_protocol_frame",receipt["errors"])
+        cap=c.Capture(Path("/checkout"))
+        self.assertFalse(cap.consume(b"ordinary malformed {"))
+        self.assertFalse(cap.consume(b'{"message":broken'))
+        cap.consume(json.dumps(row()).encode())
+        cap.consume(b'{"reason":"build-finished","success":true}')
+        self.assertTrue(cap.report(0)["complete_observation"])
+
+    def test_source_status_only_known_ignored_target_excluded(self):
+        self.assertTrue(c.clean_status(b""))
+        self.assertTrue(c.clean_status(b"!! target/\x00"))
+        self.assertTrue(c.clean_status(b"!! target/debug/fixture\x00"))
+        for data in (b" M private.rs\x00",b"?? untracked.rs\x00",b"!! .env\x00",
+                     b"?? target/unknown\x00",b"R  target/old\x00target/new\x00",b"!! target-other/\x00"):
+            self.assertFalse(c.clean_status(data))
+
+    def test_dirty_or_changed_source_marks_receipt_incomplete_without_exit_change(self):
+        for before,after,expected in ((state(False),state(),"source_dirty_before"),
+                                      (state(),state(False),"source_dirty_after"),
+                                      (state(),{**state(),"lock_sha256":"d"*64},"source_identity_changed_or_unavailable"),
+                                      (state(),state(),None)):
+            proc=MagicMock()
+            proc.__enter__.return_value=proc
+            proc.stdout=[json.dumps(row()).encode()+b"\n",b'{"reason":"build-finished","success":true}\n']
+            proc.wait.return_value=0
+            writer=MagicMock();output=MagicMock()
+            output.open.return_value.__enter__.return_value=writer
+            with patch.object(c.subprocess,"Popen",return_value=proc),patch.object(c,"identity",return_value=before),patch.object(c,"source_state",return_value=after):
+                self.assertEqual(c.run(["cargo","test","--no-run"],output),0)
+            report=json.loads("".join(x.args[0] for x in writer.write.call_args_list))
+            if expected:
+                self.assertIn(expected,report["errors"])
+                self.assertFalse(report["complete_observation"])
+            else:
+                self.assertTrue(report["complete_observation"])
+            self.assertFalse(report["reuse_authorized"])
 
 
 if __name__=="__main__":
