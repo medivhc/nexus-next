@@ -43,8 +43,42 @@ fn nonce_from_counter(counter: u64) -> Nonce {
 }
 
 /// 跨 worker 共享的按会话防重放窗口表（仅在 `try_clone()` 共享同一 UDP socket 时使用）。
-pub type SharedReplayTable =
-    Arc<std::sync::Mutex<std::collections::HashMap<SessionId, ReplayWindow>>>;
+pub type SharedReplayTable = Arc<std::sync::Mutex<SharedReplayState>>;
+
+/// Replay table revision follows the newest FIB observed by any worker.
+/// A delayed worker must never mutate a newer revision's replay state.
+pub struct SharedReplayState {
+    generation: u64,
+    windows: std::collections::HashMap<SessionId, ReplayWindow>,
+}
+
+impl SharedReplayState {
+    pub(crate) fn new(generation: u64, fib: &FibSnapshot) -> Self {
+        Self {
+            generation,
+            windows: fib.session_ids().map(|&sid| (sid, ReplayWindow::new())).collect(),
+        }
+    }
+
+    fn advance(&mut self, generation: u64, fib: &FibSnapshot) {
+        if generation <= self.generation {
+            return;
+        }
+        for &sid in fib.session_ids() {
+            self.windows.entry(sid).or_default();
+        }
+        self.windows.retain(|sid, _| fib.get_session(sid).is_some());
+        self.generation = generation;
+    }
+
+    fn accept(&mut self, generation: u64, sid: &SessionId, counter: u64) -> Result<(), DropReason> {
+        if generation != self.generation {
+            return Err(DropReason::UnknownSession);
+        }
+        self.windows.get_mut(sid).ok_or(DropReason::UnknownSession)?
+            .accept(counter).map_err(|_| DropReason::Replay)
+    }
+}
 
 /// 单个 CPU 核绑定的无锁数据面转发 Worker。
 pub struct DataPlaneWorker {
@@ -88,6 +122,12 @@ impl DataPlaneWorker {
         shared_replay: SharedReplayTable,
     ) -> Self {
         let mut w = Self::new(local_short, fib_store);
+        // The FIB may advance between server initialization and worker startup.
+        // Align the shared replay table with this snapshot before the worker starts.
+        // A newer generation already seen by another worker is never rolled back.
+        if let Ok(mut state) = shared_replay.lock() {
+            state.advance(w.cached_gen, &w.cached_fib);
+        }
         w.shared_tx_counter = Some(shared_tx_counter);
         w.shared_replay = Some(shared_replay);
         w
@@ -96,8 +136,11 @@ impl DataPlaneWorker {
     #[inline]
     fn next_tx_counter(&mut self) -> Option<u64> {
         if let Some(ref shared) = self.shared_tx_counter {
-            let c = shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            (c != 0 && c != u64::MAX).then_some(c)
+            use std::sync::atomic::Ordering::Relaxed;
+            // MAX is a permanent exhausted sentinel; never roll over to 0 or 1.
+            shared.fetch_update(Relaxed, Relaxed, |c| {
+                if c == 0 || c == u64::MAX { None } else { Some(c + 1) }
+            }).ok()
         } else {
             let c = self.tx_counter;
             if c == u64::MAX {
@@ -118,11 +161,8 @@ impl DataPlaneWorker {
         if let Some((new_gen, new_fib)) = self.fib_store.load_if_newer(self.cached_gen) {
             self.cached_gen = new_gen;
             if let Some(ref shared) = self.shared_replay {
-                if let Ok(mut map) = shared.lock() {
-                    for &sid in new_fib.session_ids() {
-                        map.entry(sid).or_default();
-                    }
-                    map.retain(|sid, _| new_fib.get_session(sid).is_some());
+                if let Ok(mut state) = shared.lock() {
+                    state.advance(new_gen, &new_fib);
                 }
             } else {
                 for &sid in new_fib.session_ids() {
@@ -218,14 +258,11 @@ impl DataPlaneWorker {
 
         // 2048-bit 按会话隔离防重放窗口检查（认证通过后再推进窗口，零热路径堆分配）
         if let Some(ref shared) = self.shared_replay {
-            let Ok(mut map) = shared.lock() else {
+            let Ok(mut state) = shared.lock() else {
                 return ForwardResult::Dropped(DropReason::AuthFailed);
             };
-            let Some(replay) = map.get_mut(&hdr.session_id) else {
-                return ForwardResult::Dropped(DropReason::UnknownSession);
-            };
-            if replay.accept(hdr.counter).is_err() {
-                return ForwardResult::Dropped(DropReason::Replay);
+            if let Err(reason) = state.accept(self.cached_gen, &hdr.session_id, hdr.counter) {
+                return ForwardResult::Dropped(reason);
             }
         } else {
             let Some(replay) = self.replay_windows.get_mut(&hdr.session_id) else {
@@ -283,5 +320,65 @@ impl DataPlaneWorker {
             next_session: next_sid,
             frame_len: expected_len,
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_state_tests {
+    use super::*;
+    use crate::fib::SessionKeyEntry;
+    use nexus_mesh_core::types::CipherSuite;
+    use std::{collections::HashMap, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
+
+    #[test]
+    fn shared_counter_exhaustion_is_permanent_across_workers() {
+        let fib = Arc::new(FibStore::new(FibSnapshot::default()));
+        let counter = Arc::new(AtomicU64::new(u64::MAX - 1));
+        let replay = Arc::new(Mutex::new(SharedReplayState::new(1, &FibSnapshot::default())));
+        let mut a = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib.clone(), counter.clone(), replay.clone());
+        let mut b = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib, counter.clone(), replay);
+        assert_eq!(a.next_tx_counter(), Some(u64::MAX - 1));
+        for _ in 0..4 {
+            assert_eq!(b.next_tx_counter(), None);
+            assert_eq!(a.next_tx_counter(), None);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn worker_start_aligns_shared_replay_after_fib_publish() {
+        let fib = Arc::new(FibStore::new(FibSnapshot::default()));
+        let (gen, initial) = fib.load();
+        let shared = Arc::new(Mutex::new(SharedReplayState::new(gen, &initial)));
+        let counter = Arc::new(AtomicU64::new(1));
+        let sid = SessionId(7);
+        let entry = SessionKeyEntry::new(sid, NodeShortId([1; 3]), CipherSuite::Aes256Gcm, &[1; 32], &[2; 32]).unwrap();
+        // Reproduce a publication between the server snapshot and worker construction.
+        let next = fib.publish(FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new()));
+        let a = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib.clone(), counter.clone(), shared.clone());
+        assert_eq!(a.cached_gen, next);
+        assert_eq!(shared.lock().unwrap().accept(next, &sid, 9), Ok(()));
+        // Another worker joining the same revision must preserve that accepted counter.
+        let b = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib, counter, shared.clone());
+        assert_eq!(b.cached_gen, next);
+        assert_eq!(shared.lock().unwrap().accept(next, &sid, 9), Err(DropReason::Replay));
+    }
+
+    #[test]
+    fn delayed_fib_refresh_cannot_reset_newer_replay_window() {
+        let sid = SessionId(7);
+        let entry = SessionKeyEntry::new(sid, NodeShortId([1; 3]), CipherSuite::Aes256Gcm, &[1; 32], &[2; 32]).unwrap();
+        let newest = FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new());
+        let empty = FibSnapshot::default();
+        let mut shared = SharedReplayState::new(1, &empty);
+        // Worker B observes G3 and accepts a counter before delayed worker A
+        // finishes applying G2 (where the SID did not exist).
+        shared.advance(3, &newest);
+        assert_eq!(shared.accept(3, &sid, 9), Ok(()));
+        shared.advance(2, &empty);
+        assert_eq!(shared.accept(2, &sid, 10), Err(DropReason::UnknownSession));
+        shared.advance(3, &newest);
+        assert_eq!(shared.accept(3, &sid, 9), Err(DropReason::Replay));
+        assert_eq!(shared.accept(3, &sid, 10), Ok(()));
     }
 }
