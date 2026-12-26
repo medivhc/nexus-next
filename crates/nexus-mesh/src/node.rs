@@ -1,13 +1,13 @@
 //! 可运行多线程 `MeshDaemon`：整合 Noise_IKpsk2、多传输/443 中继迁移、实时丢包自适应 RS-FEC、
 //! 零信任 OSPF 多跳路由与真实 OS L3 TUN 网卡转发（Phase 1 M1.4 闭环，R401–R405）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use nexus_mesh_core::fec::AdaptiveFecPolicy;
@@ -96,6 +96,8 @@ pub struct DaemonStatusSnapshot {
     pub rx_l3_packets: u64,
     pub forwarded_hops: u64,
     pub fec_recovered_packets: u64,
+    #[serde(default)]
+    pub rejected_endpoint_announcements: u64,
 }
 
 #[derive(Default)]
@@ -104,6 +106,7 @@ struct DaemonMetrics {
     rx_l3: AtomicU64,
     forwarded_hops: AtomicU64,
     fec_recovered: AtomicU64,
+    rejected_endpoint_announcements: AtomicU64,
     ospf_converged_ms: AtomicU64,
 }
 
@@ -120,6 +123,7 @@ struct PeerRuntime {
     direct_addr: Option<SocketAddr>,
     active_path: Option<ActivePath>,
     last_direct_rx_ms: u64,
+    verified_direct_rx: Option<(SocketAddr, Instant)>,
     last_any_rx_ms: u64,
     last_link_up: bool,
     rtt_ms: f32,
@@ -147,6 +151,7 @@ impl PeerRuntime {
             direct_addr,
             active_path,
             last_direct_rx_ms: 0,
+            verified_direct_rx: None,
             last_any_rx_ms: 0,
             last_link_up: true,
             rtt_ms: 20.0,
@@ -193,6 +198,7 @@ impl PeerRuntime {
 
 struct SharedState {
     cfg: MeshDaemonConfig,
+    trusted_endpoint_introducers: BTreeSet<NodeId>,
     policy: HandshakePolicy,
     keypair: StaticKeypair,
     local_proof: MembershipProof,
@@ -237,6 +243,20 @@ impl MeshDaemon {
         relay_wss_sni: Option<String>,
         relay_wss_path: Option<String>,
     ) -> io::Result<Self> {
+        Self::start_with_endpoint_introducers(
+            cfg, tun, relay_wss_sni, relay_wss_path, BTreeSet::new(),
+        ).await
+    }
+
+    /// Isolated-lab endpoint introduction is opt-in per authenticated peer identity.
+    /// A self-declared public_backbone flag is not introduction authority.
+    pub async fn start_with_endpoint_introducers(
+        cfg: MeshDaemonConfig,
+        tun: L3TunInterface,
+        relay_wss_sni: Option<String>,
+        relay_wss_path: Option<String>,
+        trusted_endpoint_introducers: BTreeSet<NodeId>,
+    ) -> io::Result<Self> {
         let wss_sni = relay_wss_sni.unwrap_or_else(|| DEFAULT_RELAY_WSS_SNI.to_string());
         let wss_path = relay_wss_path.unwrap_or_else(|| DEFAULT_RELAY_WSS_PATH.to_string());
         crate::wss::validate_wss_sni(&wss_sni)?;
@@ -260,6 +280,12 @@ impl MeshDaemon {
             ));
         }
         let keypair = StaticKeypair::from_ed25519_seed(cfg.node_seed);
+        if trusted_endpoint_introducers.iter().any(|id| {
+            *id == keypair.node_id() || !cfg.peers.iter().any(|p| p.node_id == *id)
+        }) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                                      "endpoint introducer must be a configured remote peer"));
+        }
         let root_pub = SigningKey::from_bytes(&cfg.root_seed)
             .verifying_key()
             .to_bytes();
@@ -324,6 +350,7 @@ impl MeshDaemon {
 
         let shared = Arc::new(SharedState {
             cfg,
+            trusted_endpoint_introducers,
             policy,
             keypair,
             local_proof,
@@ -512,6 +539,7 @@ impl MeshDaemon {
         if let Some(p) = self.shared.peers.read().await.get(&peer_id).cloned() {
             let mut guard = p.lock().await;
             guard.direct_addr = None;
+            guard.verified_direct_rx = None;
             if self.shared.cfg.relay_udp.is_some() {
                 guard.active_path = Some(ActivePath::Relay);
             }
@@ -548,6 +576,7 @@ impl MeshDaemon {
             rx_l3_packets: self.shared.metrics.rx_l3.load(Ordering::Relaxed),
             forwarded_hops: self.shared.metrics.forwarded_hops.load(Ordering::Relaxed),
             fec_recovered_packets: self.shared.metrics.fec_recovered.load(Ordering::Relaxed),
+            rejected_endpoint_announcements: self.shared.metrics.rejected_endpoint_announcements.load(Ordering::Relaxed),
         }
     }
 
@@ -845,6 +874,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                 rx_l3_packets: st.metrics.rx_l3.load(Ordering::Relaxed),
                 forwarded_hops: st.metrics.forwarded_hops.load(Ordering::Relaxed),
                 fec_recovered_packets: st.metrics.fec_recovered.load(Ordering::Relaxed),
+                rejected_endpoint_announcements: st.metrics.rejected_endpoint_announcements.load(Ordering::Relaxed),
             };
             if let Ok(json) = serde_json::to_string_pretty(&snap) {
                 let _ = std::fs::write(path, json);
@@ -902,8 +932,12 @@ async fn broadcast_peer_endpoints(st: &SharedState) {
     for (id, p) in &peers {
         let g = p.lock().await;
         if g.session.is_some() {
-            if let Some(addr) = g.direct_addr {
-                observed.push((*id, addr));
+            if let Some((addr, verified_at)) = g.verified_direct_rx {
+                if verified_at.elapsed() <= Duration::from_secs(2)
+                    && g.direct_addr == Some(addr)
+                {
+                    observed.push((*id, addr));
+                }
             }
         }
     }
@@ -1093,6 +1127,9 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             g.direct_addr = Some(src);
             g.active_path = Some(ActivePath::Direct(src));
             g.last_direct_rx_ms = now;
+            // Only a successfully decrypted direct network packet proves
+            // this observation; bootstrap/introduction addresses do not.
+            g.verified_direct_rx = Some((src, Instant::now()));
         }
         g.note_rx_counter(hdr.counter, st.cfg.fec_mode, now);
 
@@ -1165,7 +1202,16 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                     peer: target_peer,
                     addr,
                 }) => {
-                    if target_peer == st.keypair.node_id() || addr.port() == 0 {
+                    // peer_id comes from the successfully authenticated
+                    // session above, never from the advertised target or LSA.
+                    if !st.trusted_endpoint_introducers.contains(&peer_id) {
+                        st.metrics.rejected_endpoint_announcements.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    if target_peer == st.keypair.node_id() || target_peer == peer_id
+                        || addr.port() == 0 || addr.ip().is_unspecified()
+                        || addr.ip().is_multicast() || addr.ip() == std::net::IpAddr::V4(Ipv4Addr::BROADCAST)
+                    {
                         return;
                     }
                     if !cfg!(feature = "insecure-mesh-lab") && !addr.ip().is_loopback() {

@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fec_mode = FecMode::Auto;
     let mut status_file: Option<PathBuf> = None;
     let mut peer_specs: Vec<String> = Vec::new();
+    let mut introducer_names: Vec<String> = Vec::new();
     let mut member_names: Vec<String> = Vec::new();
     let mut proxy_subnets: Vec<Ipv4Cidr> = Vec::new();
 
@@ -101,6 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--peer" => {
                 i += 1;
                 peer_specs.push(args[i].clone());
+            }
+            "--trusted-endpoint-introducer" => {
+                i += 1;
+                introducer_names.push(args.get(i).ok_or("missing endpoint introducer name")?.clone());
             }
             "--members" => {
                 i += 1;
@@ -171,6 +176,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             direct_addr,
         });
     }
+    let mut trusted_endpoint_introducers = std::collections::BTreeSet::new();
+    for name in introducer_names {
+        let mut matches = peers.iter().filter(|peer| peer.name == name);
+        let peer = matches.next().ok_or("endpoint introducer is not a configured peer")?;
+        if matches.next().is_some() || peer.node_id == local_kp.node_id() {
+            return Err("ambiguous or local endpoint introducer".into());
+        }
+        trusted_endpoint_introducers.insert(peer.node_id);
+    }
     all_member_ids.sort();
     all_member_ids.dedup();
 
@@ -205,7 +219,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let daemon =
-        MeshDaemon::start_with_wss_options(cfg, tun, relay_wss_sni, relay_wss_path).await?;
+        MeshDaemon::start_with_endpoint_introducers(
+            cfg, tun, relay_wss_sni, relay_wss_path, trusted_endpoint_introducers,
+        ).await?;
     let st = daemon.status().await;
     eprintln!(
         "nexus-mesh node={} vip4={} vip6={} udp={}",
