@@ -427,11 +427,17 @@ impl MeshDaemon {
         }
 
         // 3. 握手重试 / 中继保活 / RTT 探活 / OSPF LSA 周期同步循环
+        // Router 节点使用 50ms 细粒度 tick 实现 < 300ms 快速切链故障检测；Leaf 保持 200ms 以节省移动端电量。
         {
             let st = Arc::clone(&shared);
             let mut rx = shutdown_rx.clone();
+            let tick_ms = if st.cfg.role == NodeRole::Leaf {
+                200
+            } else {
+                50
+            };
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
                 let mut round: u64 = 0;
                 loop {
                     tokio::select! {
@@ -706,7 +712,13 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             guard.active_path = Some(ActivePath::Relay);
         }
 
-        let link_up = guard.last_any_rx_ms == 0 || now.saturating_sub(guard.last_any_rx_ms) <= 900;
+        let dead_ms = if st.cfg.role == NodeRole::Leaf {
+            900
+        } else {
+            220
+        };
+        let link_up =
+            guard.last_any_rx_ms == 0 || now.saturating_sub(guard.last_any_rx_ms) <= dead_ms;
         if link_up != guard.last_link_up {
             guard.last_link_up = link_up;
             topology_changed = true;
@@ -719,7 +731,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             up: link_up,
         });
 
-        // 每 400ms 发一次加密 Keepalive Ping（附带本端观测到的对端下行丢包千分比，驱动双向按跳 FEC）
+        // 加密 Keepalive Ping（Router 每 100ms、Leaf 每 400ms；附带下行丢包千分比驱动双向按跳 FEC）
         if round.is_multiple_of(2) {
             let mut ping = [0u8; 11];
             ping[0] = PING_KIND;
@@ -737,8 +749,9 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
         }
     }
 
-    // 每 600ms 周期同步一次 OSPF LSA；一旦检测到邻居链路 Up/Down 跳变立即发布并泛洪以消除黑洞
-    if any_established && (topology_changed || round % 3 == 1) {
+    // 每 ~600ms 周期同步一次 OSPF LSA；一旦检测到邻居链路 Up/Down 跳变立即发布并泛洪以消除黑洞
+    let lsa_period = if st.cfg.role == NodeRole::Leaf { 3 } else { 12 };
+    if any_established && (topology_changed || round % lsa_period == 1) {
         let seq = st.lsa_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let proxy_subnets: Vec<SubnetAnnouncement> = st
             .cfg
