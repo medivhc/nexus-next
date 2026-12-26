@@ -4547,626 +4547,761 @@
     "nexus-cli::adaptive_path": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/adaptive_path.rs",
+      "required_features": [],
       "target": "adaptive_path"
     },
     "nexus-cli::agent": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/agent.rs",
+      "required_features": [],
       "target": "agent"
     },
     "nexus-cli::agent_inbox": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/agent_inbox.rs",
+      "required_features": [],
       "target": "agent_inbox"
     },
     "nexus-cli::anchor": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/anchor.rs",
+      "required_features": [],
       "target": "anchor"
     },
     "nexus-cli::app_domain_rules": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/app_domain_rules.rs",
+      "required_features": [],
       "target": "app_domain_rules"
     },
     "nexus-cli::app_join": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/app_join.rs",
+      "required_features": [],
       "target": "app_join"
     },
     "nexus-cli::approval": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/approval.rs",
+      "required_features": [],
       "target": "approval"
     },
     "nexus-cli::approval_reason": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/approval_reason.rs",
+      "required_features": [],
       "target": "approval_reason"
     },
     "nexus-cli::ask_human": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/ask_human.rs",
+      "required_features": [],
       "target": "ask_human"
     },
     "nexus-cli::autostart": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/autostart.rs",
+      "required_features": [],
       "target": "autostart"
     },
     "nexus-cli::ci_l2_sim": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/ci/l2_sim.rs",
+      "required_features": [
+        "ci-l2-bundle"
+      ],
       "target": "ci_l2_sim"
     },
     "nexus-cli::default_outbound": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/default_outbound.rs",
+      "required_features": [],
       "target": "default_outbound"
     },
     "nexus-cli::desktop": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/desktop.rs",
+      "required_features": [],
       "target": "desktop"
     },
     "nexus-cli::device_port_groups": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/device_port_groups.rs",
+      "required_features": [],
       "target": "device_port_groups"
     },
     "nexus-cli::doctor": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/doctor.rs",
+      "required_features": [],
       "target": "doctor"
     },
     "nexus-cli::drive": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive.rs",
+      "required_features": [],
       "target": "drive"
     },
     "nexus-cli::drive_delete": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive_delete.rs",
+      "required_features": [],
       "target": "drive_delete"
     },
     "nexus-cli::drive_delivery": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive_delivery.rs",
+      "required_features": [],
       "target": "drive_delivery"
     },
     "nexus-cli::drive_file_ops": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive_file_ops.rs",
+      "required_features": [],
       "target": "drive_file_ops"
     },
     "nexus-cli::drive_mount": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive_mount.rs",
+      "required_features": [],
       "target": "drive_mount"
     },
     "nexus-cli::drive_prefetch": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive_prefetch.rs",
+      "required_features": [],
       "target": "drive_prefetch"
     },
     "nexus-cli::drive_sync": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/drive_sync.rs",
+      "required_features": [],
       "target": "drive_sync"
     },
     "nexus-cli::enrollment": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/enrollment.rs",
+      "required_features": [],
       "target": "enrollment"
     },
     "nexus-cli::exit": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/exit.rs",
+      "required_features": [],
       "target": "exit"
     },
     "nexus-cli::exit_policy": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/exit_policy.rs",
+      "required_features": [],
       "target": "exit_policy"
     },
     "nexus-cli::flow_diagnostics": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/flow_diagnostics.rs",
+      "required_features": [],
       "target": "flow_diagnostics"
     },
     "nexus-cli::fullnode": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/fullnode.rs",
+      "required_features": [],
       "target": "fullnode"
     },
     "nexus-cli::join_short": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/join_short.rs",
+      "required_features": [],
       "target": "join_short"
     },
     "nexus-cli::local_forward": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/local_forward.rs",
+      "required_features": [],
       "target": "local_forward"
     },
     "nexus-cli::managed_node_enhancements": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/managed_node_enhancements.rs",
+      "required_features": [],
       "target": "managed_node_enhancements"
     },
     "nexus-cli::management": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/management.rs",
+      "required_features": [],
       "target": "management"
     },
     "nexus-cli::management_settings": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/management_settings.rs",
+      "required_features": [],
       "target": "management_settings"
     },
     "nexus-cli::mcp": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/mcp.rs",
+      "required_features": [],
       "target": "mcp"
     },
     "nexus-cli::n3_dns_diag": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/n3_dns_diag.rs",
+      "required_features": [],
       "target": "n3_dns_diag"
     },
     "nexus-cli::n6_http_rewrite": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/n6_http_rewrite.rs",
+      "required_features": [],
       "target": "n6_http_rewrite"
     },
     "nexus-cli::network_runtime": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/network_runtime.rs",
+      "required_features": [],
       "target": "network_runtime"
     },
     "nexus-cli::node_host_labels": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/node_host_labels.rs",
+      "required_features": [],
       "target": "node_host_labels"
     },
     "nexus-cli::open": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/open.rs",
+      "required_features": [],
       "target": "open"
     },
     "nexus-cli::phone_sensors": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/phone_sensors.rs",
+      "required_features": [],
       "target": "phone_sensors"
     },
     "nexus-cli::proxy": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/proxy.rs",
+      "required_features": [],
       "target": "proxy"
     },
     "nexus-cli::push_wake": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/push_wake.rs",
+      "required_features": [],
       "target": "push_wake"
     },
     "nexus-cli::recover": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/recover.rs",
+      "required_features": [],
       "target": "recover"
     },
     "nexus-cli::recovery_readiness": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/recovery_readiness.rs",
+      "required_features": [],
       "target": "recovery_readiness"
     },
     "nexus-cli::recovery_shares": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/recovery_shares.rs",
+      "required_features": [],
       "target": "recovery_shares"
     },
     "nexus-cli::recovery_shares_ui": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/recovery_shares_ui.rs",
+      "required_features": [],
       "target": "recovery_shares_ui"
     },
     "nexus-cli::relay_mesh": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/relay_mesh.rs",
+      "required_features": [],
       "target": "relay_mesh"
     },
     "nexus-cli::remote_node_management": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/remote_node_management.rs",
+      "required_features": [],
       "target": "remote_node_management"
     },
     "nexus-cli::root_rotate": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/root_rotate.rs",
+      "required_features": [],
       "target": "root_rotate"
     },
     "nexus-cli::scenarios": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/scenarios.rs",
+      "required_features": [],
       "target": "scenarios"
     },
     "nexus-cli::service_health": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/service_health.rs",
+      "required_features": [],
       "target": "service_health"
     },
     "nexus-cli::services": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/services.rs",
+      "required_features": [],
       "target": "services"
     },
     "nexus-cli::session_restart": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/session_restart.rs",
+      "required_features": [],
       "target": "session_restart"
     },
     "nexus-cli::share": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/share.rs",
+      "required_features": [],
       "target": "share"
     },
     "nexus-cli::share_ssh": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/share_ssh.rs",
+      "required_features": [],
       "target": "share_ssh"
     },
     "nexus-cli::share_tcp": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/share_tcp.rs",
+      "required_features": [],
       "target": "share_tcp"
     },
     "nexus-cli::signed_approval": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/signed_approval.rs",
+      "required_features": [],
       "target": "signed_approval"
     },
     "nexus-cli::speedtest": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/speedtest.rs",
+      "required_features": [],
       "target": "speedtest"
     },
     "nexus-cli::ssh": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/ssh.rs",
+      "required_features": [],
       "target": "ssh"
     },
     "nexus-cli::status_revisions": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/status_revisions.rs",
+      "required_features": [],
       "target": "status_revisions"
     },
     "nexus-cli::terminal": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/terminal.rs",
+      "required_features": [],
       "target": "terminal"
     },
     "nexus-cli::unified_route_preview": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/unified_route_preview.rs",
+      "required_features": [],
       "target": "unified_route_preview"
     },
     "nexus-cli::upgrade": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/upgrade.rs",
+      "required_features": [],
       "target": "upgrade"
     },
     "nexus-cli::vault": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/vault.rs",
+      "required_features": [],
       "target": "vault"
     },
     "nexus-cli::versions": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/versions.rs",
+      "required_features": [],
       "target": "versions"
     },
     "nexus-cli::web": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web.rs",
+      "required_features": [],
       "target": "web"
     },
     "nexus-cli::web_approval": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_approval.rs",
+      "required_features": [],
       "target": "web_approval"
     },
     "nexus-cli::web_desktop": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_desktop.rs",
+      "required_features": [],
       "target": "web_desktop"
     },
     "nexus-cli::web_drive": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_drive.rs",
+      "required_features": [],
       "target": "web_drive"
     },
     "nexus-cli::web_hardware": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_hardware.rs",
+      "required_features": [],
       "target": "web_hardware"
     },
     "nexus-cli::web_inbox": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_inbox.rs",
+      "required_features": [],
       "target": "web_inbox"
     },
     "nexus-cli::web_live": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_live.rs",
+      "required_features": [],
       "target": "web_live"
     },
     "nexus-cli::web_push": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_push.rs",
+      "required_features": [],
       "target": "web_push"
     },
     "nexus-cli::web_service": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_service.rs",
+      "required_features": [],
       "target": "web_service"
     },
     "nexus-cli::web_signed_approval": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_signed_approval.rs",
+      "required_features": [],
       "target": "web_signed_approval"
     },
     "nexus-cli::web_upload": {
       "package": "nexus-cli",
       "path": "crates/nexus-cli/tests/web_upload.rs",
+      "required_features": [],
       "target": "web_upload"
     },
     "nexus-core-proto::anchor": {
       "package": "nexus-core-proto",
       "path": "crates/nexus-core-proto/tests/anchor.rs",
+      "required_features": [],
       "target": "anchor"
     },
     "nexus-core-proto::authz_matrix": {
       "package": "nexus-core-proto",
       "path": "crates/nexus-core-proto/tests/authz_matrix.rs",
+      "required_features": [],
       "target": "authz_matrix"
     },
     "nexus-core-proto::properties": {
       "package": "nexus-core-proto",
       "path": "crates/nexus-core-proto/tests/properties.rs",
+      "required_features": [],
       "target": "properties"
     },
     "nexus-core-proto::web_principal": {
       "package": "nexus-core-proto",
       "path": "crates/nexus-core-proto/tests/web_principal.rs",
+      "required_features": [],
       "target": "web_principal"
     },
     "nexus-core-proto::webauthn": {
       "package": "nexus-core-proto",
       "path": "crates/nexus-core-proto/tests/webauthn.rs",
+      "required_features": [],
       "target": "webauthn"
     },
     "nexus-dataplane::dataplane_spec": {
       "package": "nexus-dataplane",
       "path": "crates/nexus-dataplane/tests/dataplane_spec.rs",
+      "required_features": [
+        "insecure-dataplane-lab"
+      ],
       "target": "dataplane_spec"
     },
     "nexus-dataplane::m32_udp_e2e": {
       "package": "nexus-dataplane",
       "path": "crates/nexus-dataplane/tests/m32_udp_e2e.rs",
+      "required_features": [
+        "insecure-dataplane-lab"
+      ],
       "target": "m32_udp_e2e"
     },
     "nexus-drive-core::history": {
       "package": "nexus-drive-core",
       "path": "crates/nexus-drive-core/tests/history.rs",
+      "required_features": [],
       "target": "history"
     },
     "nexus-drive-core::merge_model": {
       "package": "nexus-drive-core",
       "path": "crates/nexus-drive-core/tests/merge_model.rs",
+      "required_features": [],
       "target": "merge_model"
     },
     "nexus-drive-core::model": {
       "package": "nexus-drive-core",
       "path": "crates/nexus-drive-core/tests/model.rs",
+      "required_features": [],
       "target": "model"
     },
     "nexus-fabric-iroh::connectivity": {
       "package": "nexus-fabric-iroh",
       "path": "crates/nexus-fabric-iroh/tests/connectivity.rs",
+      "required_features": [],
       "target": "connectivity"
     },
     "nexus-fabric-iroh::egress_dial": {
       "package": "nexus-fabric-iroh",
       "path": "crates/nexus-fabric-iroh/tests/egress_dial.rs",
+      "required_features": [],
       "target": "egress_dial"
     },
     "nexus-fabric-iroh::egress_proxy": {
       "package": "nexus-fabric-iroh",
       "path": "crates/nexus-fabric-iroh/tests/egress_proxy.rs",
+      "required_features": [],
       "target": "egress_proxy"
     },
     "nexus-fabric-iroh::public_rendezvous": {
       "package": "nexus-fabric-iroh",
       "path": "crates/nexus-fabric-iroh/tests/public_rendezvous.rs",
+      "required_features": [],
       "target": "public_rendezvous"
     },
     "nexus-fabric-iroh::relay": {
       "package": "nexus-fabric-iroh",
       "path": "crates/nexus-fabric-iroh/tests/relay.rs",
+      "required_features": [],
       "target": "relay"
     },
     "nexus-mesh-core::core_spec": {
       "package": "nexus-mesh-core",
       "path": "crates/nexus-mesh-core/tests/core_spec.rs",
+      "required_features": [],
       "target": "core_spec"
     },
     "nexus-mesh::experimental_quarantine": {
       "package": "nexus-mesh",
       "path": "crates/nexus-mesh/tests/experimental_quarantine.rs",
+      "required_features": [],
       "target": "experimental_quarantine"
     },
     "nexus-mesh::m13_runtime_e2e": {
       "package": "nexus-mesh",
       "path": "crates/nexus-mesh/tests/m13_runtime_e2e.rs",
+      "required_features": [],
       "target": "m13_runtime_e2e"
     },
     "nexus-mesh::m14_daemon_e2e": {
       "package": "nexus-mesh",
       "path": "crates/nexus-mesh/tests/m14_daemon_e2e.rs",
+      "required_features": [],
       "target": "m14_daemon_e2e"
     },
     "nexus-mesh::transport_e2e": {
       "package": "nexus-mesh",
       "path": "crates/nexus-mesh/tests/transport_e2e.rs",
+      "required_features": [],
       "target": "transport_e2e"
     },
     "nexus-mobile-core::mobile_core_spec": {
       "package": "nexus-mobile-core",
       "path": "crates/nexus-mobile-core/tests/mobile_core_spec.rs",
+      "required_features": [],
       "target": "mobile_core_spec"
     },
     "nexus-net-core::n3_policy_dns_diag": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/n3_policy_dns_diag.rs",
+      "required_features": [],
       "target": "n3_policy_dns_diag"
     },
     "nexus-net-core::n5_adaptive_path": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/n5_adaptive_path.rs",
+      "required_features": [],
       "target": "n5_adaptive_path"
     },
     "nexus-net-core::n6_http_rewrite": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/n6_http_rewrite.rs",
+      "required_features": [],
       "target": "n6_http_rewrite"
     },
     "nexus-net-core::names": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/names.rs",
+      "required_features": [],
       "target": "names"
     },
     "nexus-net-core::network_runtime": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/network_runtime.rs",
+      "required_features": [],
       "target": "network_runtime"
     },
     "nexus-net-core::proxy": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/proxy.rs",
+      "required_features": [],
       "target": "proxy"
     },
     "nexus-net-core::proxy_engine": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/proxy_engine.rs",
+      "required_features": [],
       "target": "proxy_engine"
     },
     "nexus-net-core::publish_host": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/publish_host.rs",
+      "required_features": [],
       "target": "publish_host"
     },
     "nexus-net-core::upstream": {
       "package": "nexus-net-core",
       "path": "crates/nexus-net-core/tests/upstream.rs",
+      "required_features": [],
       "target": "upstream"
     },
     "nexus-proxy-core::path_planner_spec": {
       "package": "nexus-proxy-core",
       "path": "crates/nexus-proxy-core/tests/path_planner_spec.rs",
+      "required_features": [],
       "target": "path_planner_spec"
     },
     "nexus-proxy-core::policy_sync_spec": {
       "package": "nexus-proxy-core",
       "path": "crates/nexus-proxy-core/tests/policy_sync_spec.rs",
+      "required_features": [],
       "target": "policy_sync_spec"
     },
     "nexus-proxy-core::proxy_core_spec": {
       "package": "nexus-proxy-core",
       "path": "crates/nexus-proxy-core/tests/proxy_core_spec.rs",
+      "required_features": [],
       "target": "proxy_core_spec"
     },
     "nexus-proxy::dns_upstreams_e2e": {
       "package": "nexus-proxy",
       "path": "crates/nexus-proxy/tests/dns_upstreams_e2e.rs",
+      "required_features": [
+        "insecure-dns-lab"
+      ],
       "target": "dns_upstreams_e2e"
     },
     "nexus-proxy::m24_dns_groups_e2e": {
       "package": "nexus-proxy",
       "path": "crates/nexus-proxy/tests/m24_dns_groups_e2e.rs",
+      "required_features": [
+        "insecure-dns-lab"
+      ],
       "target": "m24_dns_groups_e2e"
     },
     "nexus-proxy::mesh_bridge_e2e": {
       "package": "nexus-proxy",
       "path": "crates/nexus-proxy/tests/mesh_bridge_e2e.rs",
+      "required_features": [],
       "target": "mesh_bridge_e2e"
     },
     "nexus-proxy::path_planner_wiring_e2e": {
       "package": "nexus-proxy",
       "path": "crates/nexus-proxy/tests/path_planner_wiring_e2e.rs",
+      "required_features": [],
       "target": "path_planner_wiring_e2e"
     },
     "nexus-proxy::proxy_e2e": {
       "package": "nexus-proxy",
       "path": "crates/nexus-proxy/tests/proxy_e2e.rs",
+      "required_features": [],
       "target": "proxy_e2e"
     },
     "nexus-proxy::standalone_quarantine": {
       "package": "nexus-proxy",
       "path": "crates/nexus-proxy/tests/standalone_quarantine.rs",
+      "required_features": [],
       "target": "standalone_quarantine"
     },
     "nexus-sys-real::holder_compat": {
       "package": "nexus-sys-real",
       "path": "crates/nexus-sys-real/tests/holder_compat.rs",
+      "required_features": [],
       "target": "holder_compat"
     },
     "nexus-sys-real::holder_transport": {
       "package": "nexus-sys-real",
       "path": "crates/nexus-sys-real/tests/holder_transport.rs",
+      "required_features": [],
       "target": "holder_transport"
     },
     "nexus-term-proto::session": {
       "package": "nexus-term-proto",
       "path": "crates/nexus-term-proto/tests/session.rs",
+      "required_features": [],
       "target": "session"
     },
     "nexus-testkit::enrollment_runtime": {
       "package": "nexus-testkit",
       "path": "crates/nexus-testkit/tests/enrollment_runtime.rs",
+      "required_features": [],
       "target": "enrollment_runtime"
     },
     "nexus-testkit::n3_dns_runtime": {
       "package": "nexus-testkit",
       "path": "crates/nexus-testkit/tests/n3_dns_runtime.rs",
+      "required_features": [],
       "target": "n3_dns_runtime"
     },
     "nexus-testkit::network_runtime": {
       "package": "nexus-testkit",
       "path": "crates/nexus-testkit/tests/network_runtime.rs",
+      "required_features": [],
       "target": "network_runtime"
     },
     "nexus-web-ssh::client": {
       "package": "nexus-web-ssh",
       "path": "crates/nexus-web-ssh/tests/client.rs",
+      "required_features": [],
       "target": "client"
     },
     "nexus-wire::class": {
       "package": "nexus-wire",
       "path": "crates/nexus-wire/tests/class.rs",
+      "required_features": [],
       "target": "class"
     },
     "nexus-wire::compat": {
       "package": "nexus-wire",
       "path": "crates/nexus-wire/tests/compat.rs",
+      "required_features": [],
       "target": "compat"
     },
     "nexus-wire::framing_properties": {
       "package": "nexus-wire",
       "path": "crates/nexus-wire/tests/framing_properties.rs",
+      "required_features": [],
       "target": "framing_properties"
     },
     "nexus-wire::local_service_v2": {
       "package": "nexus-wire",
       "path": "crates/nexus-wire/tests/local_service_v2.rs",
+      "required_features": [],
       "target": "local_service_v2"
     }
   }

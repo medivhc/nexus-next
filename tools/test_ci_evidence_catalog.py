@@ -47,6 +47,29 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(ci_change=ci[:80]), self.assertRaises(ValueError):
                 c.catalog(ci,self.shards,self.cargo,self.manifests,self.paths,"a"*40,"b"*40)
 
+    def test_duplicate_shard_key_before_literal_eval(self):
+        changed=self.shards.replace('    "build": (','    "build": ("discarded",),\n    "build": (',1)
+        with self.assertRaisesRegex(ValueError,"duplicate shard key"):
+            c.parse_shards(changed)
+
+    def test_unsupported_shell_step_placement_and_dynamic_execution_deny(self):
+        for changed in (self.ci+"\nif true; then step \"hidden\" true; fi\n",
+                        self.ci+"\ncommand step \"hidden\" true\n",
+                        self.ci.replace("echo \"全部通过\"","eval 'step \"hidden\" true'"),
+                        self.ci.replace("python3 tools/check.py --self-test","python3 tools/check.py --self-test; step \"hidden\" true",1),
+                        self.ci.replace("python3 tools/check.py --self-test","python3 tools/check.py $(step hidden true)",1),
+                        self.ci.replace("python3 tools/check.py --self-test","python3 tools/check.py # ignored",1),
+                        self.ci.replace('step "L0 clippy"','step "$TASK"',1)):
+            with self.subTest(changed=changed[-100:]), self.assertRaises(ValueError):
+                c.parse_steps(changed)
+
+    def test_required_features_are_static_not_execution_parity(self):
+        targets=self.cat["test_targets"]
+        self.assertEqual(targets["nexus-cli::ci_l2_sim"]["required_features"],["ci-l2-bundle"])
+        self.assertEqual(targets["nexus-cli::drive_sync"]["required_features"],[])
+        self.assertEqual(targets["nexus-dataplane::dataplane_spec"]["required_features"],["insecure-dataplane-lab"])
+        self.assertTrue(all(t["execution_reuse"]=="fresh_required" for t in self.cat["tasks"]))
+
     def test_duplicate_name_across_packages_distinct_not_collapsed(self):
         task=next(t for t in self.cat["tasks"] if t["name"]=="L2 仿真场景 A")
         self.assertEqual(len([x for x in task["cargo"]["targets"] if x.endswith("::network_runtime")]),3)
@@ -82,7 +105,7 @@ class ActionEvidenceTests(unittest.TestCase):
     def test_risk_and_provenance_reuse_default_fresh(self):
         b,e,r=self.fixture()
         self.assertFalse(c.reuse_eligible(b,e,r))
-        self.assertTrue(c.reuse_eligible(b,e,r,externally_verified_provenance=True))
+        self.assertFalse(c.reuse_eligible(b,e,r,externally_verified_provenance=True))
         for risk in ("network","performance","device","simulation","opaque"):
             b,e,r=self.fixture(risk)
             self.assertFalse(c.reuse_eligible(b,e,r,externally_verified_provenance=True))

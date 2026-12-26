@@ -22,7 +22,12 @@ HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 ARRAYS = ("L2_SIM_A", "L2_SIM_B", "L3_REAL_A", "L3_REAL_B")
 RISK_CLASSES = {"pure_deterministic", "simulation", "network", "performance", "device", "opaque"}
-NEVER_REUSE = RISK_CLASSES - {"pure_deterministic"}
+# v1 supports only reviewed non-step shell control; changes require explicit review.
+SHELL_CONTROL_SHA256 = "0a9efbdc8c3dc80f4086ac11b54c7179bc98054994902be312b545b9af24f012"
+STEP_LINE = re.compile(r'^(\s*)step\s+"([^"]+)"\s+(.+)$')
+ARRAY_LINE = re.compile(r"^(L2_SIM_[AB]|L3_REAL_[AB])(\+?=)\((.*)\)$")
+DYNAMIC_WORDS = {"$SUDO", '"$NX_HTTP_TEST_BIN"', '"${REQUIRE_ARGS[@]}"'} | {'"${'+a+'[@]}"' for a in ARRAYS}
+LITERAL_WORD = re.compile(r"[A-Za-z0-9_./:=,+%-]+\Z")
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -60,11 +65,19 @@ def text_map(obj, label):
 def parse_shards(source):
     """Use the literal SHARD_STEPS assignment; never import/execute Python source."""
     found=[]
+    def literal_mapping(node):
+        require(isinstance(node,ast.Dict),"expected literal shard dict")
+        keys=[]
+        for key in node.keys:
+            require(isinstance(key,ast.Constant) and isinstance(key.value,str),"nonliteral shard key")
+            keys.append(key.value)
+        unique(keys,"shard key")
+        return ast.literal_eval(node)
     for node in ast.parse(source).body:
         if isinstance(node,ast.AnnAssign) and isinstance(node.target,ast.Name) and node.target.id=="SHARD_STEPS":
-            found.append(ast.literal_eval(node.value))
+            found.append(literal_mapping(node.value))
         elif isinstance(node,ast.Assign) and any(isinstance(x,ast.Name) and x.id=="SHARD_STEPS" for x in node.targets):
-            found.append(ast.literal_eval(node.value))
+            found.append(literal_mapping(node.value))
     require(len(found)==1,"expected one literal SHARD_STEPS definition")
     mapping=found[0]
     require(isinstance(mapping,dict) and all(isinstance(k,str) and isinstance(v,tuple) and all(isinstance(x,str) for x in v) for k,v in mapping.items()),"invalid shard inventory")
@@ -73,17 +86,29 @@ def parse_shards(source):
     return {name:shard for shard,values in mapping.items() for name in values}
 
 def parse_steps(source):
-    """One source line per step; only the four documented arrays are expanded."""
+    """Only reviewed shell control and literal step/array grammar are supported."""
+    control=[]
+    for line in source.splitlines():
+        match=STEP_LINE.fullmatch(line)
+        array=ARRAY_LINE.fullmatch(line.strip())
+        if match:
+            control.append(match.group(1)+"<STEP>")
+        elif array:
+            control.append(line[:line.index("(")]+"<ARRAY>")
+        else:
+            control.append(line)
+    require(sha_text("\n".join(control))==SHELL_CONTROL_SHA256,
+            "unsupported shell control/step placement: review catalog parser")
     arrays={}
     conditional={}
     tasks=[]
     previous=""
     for ln,line in enumerate(source.splitlines(),1):
         stripped=line.strip()
-        ma=re.fullmatch(r"(L2_SIM_[AB]|L3_REAL_[AB])(\+?=)\((.*)\)",stripped)
+        ma=ARRAY_LINE.fullmatch(stripped)
         if ma:
             name,op,body=ma.groups()
-            tokens=shlex.split(body)
+            tokens=body.split()
             require(len(tokens)%2==0 and all(tokens[i]=="--test" and re.fullmatch(r"[\w-]+",tokens[i+1]) for i in range(0,len(tokens),2)),f"unknown selector in {name}")
             if op=="=":
                 require(name not in arrays,f"duplicate array assignment {name}")
@@ -98,11 +123,15 @@ def parse_steps(source):
             arrays[name]+=tokens
         elif re.match(r"^(L2_SIM_[AB]|L3_REAL_[AB])\+?=",stripped):
             raise ValueError(f"unsupported array expression at line {ln}")
-        match=re.match(r'^\s*step\s+"([^"]+)"\s+(.+)$',line)
+        match=STEP_LINE.fullmatch(line)
         if re.match(r"^\s*step(?:\s|$)",line) and not match:
             raise ValueError(f"unsupported step declaration at line {ln}")
         if match:
-            name,raw=match.groups()
+            _,name,raw=match.groups()
+            require(not any(ch in name for ch in ('$', chr(96), chr(92), '"')),f"dynamic step name at line {ln}")
+            require(all(LITERAL_WORD.fullmatch(w) or w in DYNAMIC_WORDS for w in raw.split()),
+                    f"unsupported shell word/control operator in step {name}")
+            require(raw.split()[0] in ("cargo","python3","env","$SUDO"),f"unsupported step command {name}")
             try:
                 argv=shlex.split(raw)
             except ValueError as exc:
@@ -156,10 +185,15 @@ def workspace_inventory(root_manifest, manifests, repo_paths):
                 require(name not in found,f"duplicate auto test target {pkg}/{name}")
                 found[name]=path
         declared=set()
+        required_features={}
         for test in data.get("test",[]):
             name=string(test.get("name"),"explicit test target name")
             require(name not in declared,f"duplicate explicit target {pkg}/{name}")
             declared.add(name)
+            required=test.get("required-features",[])
+            require(isinstance(required,list) and all(isinstance(x,str) and x for x in required),f"invalid required features {pkg}/{name}")
+            unique(required,f"required features {pkg}/{name}")
+            required_features[name]=required
             path=str(base/PurePosixPath(test.get("path",f"tests/{name}.rs")))
             require(path in repo_paths,f"missing explicit target file {path}")
             if name in found:
@@ -168,7 +202,7 @@ def workspace_inventory(root_manifest, manifests, repo_paths):
         for name,path in found.items():
             key=f"{pkg}::{name}"
             require(key not in targets,f"duplicate package target {key}")
-            targets[key]={"package":pkg,"target":name,"path":path}
+            targets[key]={"package":pkg,"target":name,"path":path,"required_features":required_features.get(name,[])}
     require(packages,"empty workspace")
     return packages,targets
 
@@ -347,15 +381,13 @@ def validate_receipt(build,action,receipt):
     return ek
 
 def reuse_eligible(build,action,receipt,*,externally_verified_provenance=False):
-    """Offline candidate policy only; external trust is not a receipt field.
+    """No PASS reuse until independent provenance and input/risk verifiers exist.
 
-    The caller must independently verify producer identity and manifest. Default
-    is always fresh. No formal CI workflow calls this function in phase one.
+    Keep the old argument for a regression against self-asserted trust, not as
+    an authority. The v1 contract validates shape, not independently proven facts.
     """
     validate_receipt(build,action,receipt)
-    return (action["risk"]=="pure_deterministic" and externally_verified_provenance is True
-            and receipt["provenance"]["runner_kind"]=="github-hosted"
-            and build["input_proof"]["complete"] is True and action["input_proof"]["complete"] is True)
+    return False
 
 def load_from_root(root):
     root=root.resolve()
