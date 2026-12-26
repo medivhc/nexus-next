@@ -1,0 +1,76 @@
+name: R57 isolated diagnostic experiment
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/r57-isolated-diagnostic.yml'
+permissions:
+  contents: read
+jobs:
+  experiment:
+    if: github.event.pull_request.head.ref == 'test/r57-isolated-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        first_cut: [link1, link2]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Confirm isolated experiment base
+        run: |
+          set -euo pipefail
+          git log -1 --format='%H %P'
+          test "$(git rev-parse HEAD^)" = "edf375a438738513b3ccea3c61e10d159e8f972b"
+          sudo -n true
+          command -v ip
+          command -v iptables
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Build exact diagnostic binaries
+        run: |
+          cargo build --locked -p nexus-cli --bin nexus
+          cargo build --locked -p nexus-fabric-iroh --example local_relay
+      - name: Independent first-cut runs (all failures retained)
+        env:
+          FIRST_CUT: ${{ matrix.first_cut }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r57-results"
+          failures=0
+          for run in 1 2 3; do
+            printf '=== R57 %s run %s ===\n' "$FIRST_CUT" "$run"
+            log="$RUNNER_TEMP/r57-$FIRST_CUT-$run.log"
+            rc=0
+            sudo timeout -k 15s 180s python3 tools/multipath_check.py --require --only failover --r57-diagnostic --r57-first-cut "$FIRST_CUT" --rate1 20 --rate2 20 --record "$RUNNER_TEMP/r57-results/$FIRST_CUT-$run.json" >"$log" 2>&1 || rc=$?
+            # Preserve complete measured records if produced; report bounded output, not raw daemon logs.
+            printf '%s %s %s\n' "$FIRST_CUT" "$run" "$rc" >>"$RUNNER_TEMP/r57-results/status.txt"
+            if (( rc != 0 )); then
+              failures=$((failures+1))
+              tail -c 250000 "$log"
+            else
+              grep -E '故障转移|路径：|两秒内|通过|结果' "$log" | tail -n 30 || true
+            fi
+            rm -f "$log"
+          done
+          test "$failures" -eq 0
+      - name: Upload measured records and exit codes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r57-${{ matrix.first_cut }}
+          path: ${{ runner.temp }}/r57-results/
+          retention-days: 3
+          if-no-files-found: warn
