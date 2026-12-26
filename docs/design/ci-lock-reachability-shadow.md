@@ -6,8 +6,9 @@ reads Cargo.lock v3/v4 and resolves each dependency reference to a unique
 The graph includes all lockfile edges, not just one chosen feature set.
 Source-less vendored packages participate in the graph; unmapped paths and
 build.rs, lockfiles, manifests, non-Rust inputs and paths outside workspace
-package roots yield SHADOW_UNKNOWN. Explicit package-qualified test targets
-are roots; otherwise use the existing catalog scope or mark it unknown.
+package roots yield SHADOW_UNKNOWN. Explicit package-qualified test targets are roots only after checking that the
+command has no dynamic tokens and no external manifest. Missing or unknown
+flags keep the task unknown; otherwise use the existing catalog scope.
 
 ```sh
 python3 tools/ci_lock_shadow.py --catalog docs/measurements/ci-evidence-catalog.json \
@@ -21,10 +22,15 @@ NO_PACKAGE_PATH means only that this specific lockfile graph has no package
 edge to the changed workspace package. It says nothing about build script,
 proc macro, native linker, include file, fixture, environment, or runtime
 reads crossing package boundaries. No provenance assertion is trusted here.
-Pin catalog and lockfile to the same source for analysis; the report records
-the supplied lock SHA, not proof that it matches the catalog source.
+The supplied lock bytes must exactly equal `Cargo.lock` at the claimed full
+catalog source commit, and the local Git tree and the three CI/manifest input
+digests must match the recorded catalog source. Pass `--repo` if the source
+commit is in another local repository. Missing objects, mismatches, shallow
+history or unavailable Git are rejected; no fetch is attempted. This binds
+the claimed source but does not verify catalog derivation, signed provenance,
+or actual compiler inputs. All rows remain FRESH.
 
-## Local observation (2026-12-27 CST)
+## Historical local observation (2026-12-27 CST)
 
 - Code tested in-memory on read-only cloud Python 3.12.16, seven unit tests
   passed, no cargo present and no hosted CI run started.
@@ -45,3 +51,14 @@ the supplied lock SHA, not proof that it matches the catalog source.
   by joining real Cargo metadata and observed compiler input/dependency data
   from the unchanged full backstop; any incomplete/global input keeps the
   original execution. No workflow wiring in this change.
+
+## Source-binding correction
+
+The previous graph-only projection intentionally lacked exact lock bytes; it
+would now be rejected. Nine in-memory Python unit tests passed, including
+explicit-target dynamic/external/unknown flags and a mocked exact Git-object
+read contract (lock drift, claimed tree/input digest drift, invalid commit and
+missing source). The additional temporary real-Git positive/negative fixture
+was blocked before setup by the read-only execution environment (no writable
+temporary directory); not a completed real-Git test. No additional hosted
+CI or actual project compiler evidence was produced.
