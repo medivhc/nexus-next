@@ -185,3 +185,73 @@ fn f412_2_udp_server_forwards_unreliable_encrypted_datagrams() {
     assert_eq!(stats.dropped, 10, "all 10 replayed packets must be dropped");
     server.shutdown();
 }
+
+#[test]
+fn f412_2_batch_mmsg_forwards_128_burst_and_reports_offload_caps() {
+    let key_in = [0x55u8; 32];
+    let key_out = [0x66u8; 32];
+    let sid_in = SessionId(300);
+    let sid_out = SessionId(400);
+    let relay_id = NodeShortId([0, 0, 9]);
+    let src_id = NodeShortId([0, 0, 3]);
+    let dst_id = NodeShortId([0, 0, 4]);
+
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let recv_addr = receiver.local_addr().unwrap();
+
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        sid_in,
+        SessionKeyEntry::new(sid_in, src_id, CipherSuite::Aes256Gcm, &key_in, &key_in).unwrap(),
+    );
+    sessions.insert(
+        sid_out,
+        SessionKeyEntry::new(sid_out, dst_id, CipherSuite::Aes256Gcm, &key_out, &key_out).unwrap(),
+    );
+    let mut routes = HashMap::new();
+    routes.insert(dst_id, sid_out);
+    let mut peer_addrs = HashMap::new();
+    peer_addrs.insert(sid_out, recv_addr);
+
+    let fib = Arc::new(FibStore::new(
+        FibSnapshot::new(sessions, routes).with_peer_addrs(peer_addrs),
+    ));
+    let server =
+        DataPlaneUdpServer::bind("127.0.0.1:0".parse().unwrap(), relay_id, fib, 4, 64).unwrap();
+    let caps = server.offload_caps();
+    assert_eq!(caps.batch_mmsg, cfg!(target_os = "linux"));
+    assert!(!caps.reuseport_enabled);
+    let server_addr = server.local_addr();
+
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    const BURST: u64 = 128;
+    for seq in 1..=BURST {
+        let payload = format!("burst-{seq:04}");
+        let pkt = seal_frame(&key_in, sid_in, seq, dst_id, 6, payload.as_bytes());
+        sender.send_to(&pkt, server_addr).unwrap();
+    }
+
+    let out_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_out).unwrap());
+    let mut seen_nonces = std::collections::HashSet::new();
+    let mut seen_payloads = std::collections::HashSet::new();
+    let mut buf = [0u8; 2048];
+    for _ in 0..BURST {
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        let hdr = FrameHeader::decode(&buf[..HEADER_LEN]).unwrap();
+        assert_eq!(hdr.session_id, sid_out);
+        assert_eq!(hdr.hop.unwrap().ttl, 5);
+        assert!(seen_nonces.insert(hdr.counter), "duplicate nonce");
+        let (h, rest) = buf[..n].split_at_mut(HEADER_LEN);
+        let plain = out_key
+            .open_in_place(make_nonce(hdr.counter), Aad::from(&h[..]), rest)
+            .unwrap();
+        seen_payloads.insert(String::from_utf8(plain.to_vec()).unwrap());
+    }
+    assert_eq!(seen_nonces.len(), BURST as usize);
+    assert_eq!(seen_payloads.len(), BURST as usize);
+    assert_eq!(server.stats().forwarded, BURST);
+    server.shutdown();
+}

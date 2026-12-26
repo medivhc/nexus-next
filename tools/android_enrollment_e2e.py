@@ -123,12 +123,12 @@ class Device:
                 raise RuntimeError(f"Android nexus 未返回有效 JSON：{raw}\nSTDERR: {p.stderr}") from None
             return {}
 
-    def ui(self):
+    def ui(self, timeout=20):
         try:
             dump = self.adb(
                 "shell",
                 f"uiautomator dump {self.remote}/ui.xml >/dev/null && cat {self.remote}/ui.xml",
-                timeout=20,
+                timeout=timeout,
                 check=False,
             )
             idx = dump.find("<")
@@ -205,6 +205,106 @@ class Device:
                 check=False,
             )
             time.sleep(0.8)
+
+    @staticmethod
+    def _visible_bounds(node, pane_bounds=None):
+        match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
+        if not match:
+            return None
+        a, b, c, d = map(int, match.groups())
+        if pane_bounds is not None:
+            x1, y1, x2, y2 = pane_bounds
+            a, b, c, d = max(a, x1), max(b, y1), min(c, x2), min(d, y2)
+        return (a, b, c, d) if c > a and d > b else None
+
+    def wait_delegated_control(self, what, label, *, tap, timeout, direction="down"):
+        """Positive accessible target in the real Security WebView, not the native header."""
+        deadline = time.monotonic() + timeout
+        attempted = set()
+        flags = {"security": False, "webview": False, "enrollment": False, "label": False, "visible": False, "enabled": False}
+        while time.monotonic() < deadline:
+            tree = self.ui(timeout=min(10, max(0.1, deadline - time.monotonic())))
+            if tree is None or not any(
+                node.get("content-desc") == "m1_subtitle" and node.get("text") == "安全"
+                and self._visible_bounds(node) for node in tree.iter("node")
+            ):
+                time.sleep(0.6)
+                continue
+            flags["security"] = True
+            panes = []
+            for node in tree.iter("node"):
+                if node.get("class") != "android.webkit.WebView":
+                    continue
+                bounds = self._visible_bounds(node)
+                if bounds is not None:
+                    x1, y1, x2, y2 = bounds
+                    if y2 - y1 >= 60:
+                        panes.append(((x2-x1)*(y2-y1), bounds, node))
+            if not panes:
+                time.sleep(0.6)
+                continue
+            flags["webview"] = True
+            _, bounds, pane = max(panes, key=lambda item: item[0])
+            x1, y1, x2, y2 = bounds
+            page_labels = {"入网审批", "受委托审批普通设备", "选择签发设备 admin", "查看委托收件箱", "notice-applicant", label}
+            flags["enrollment"] |= any(self._visible_bounds(child, bounds) and
+                any(child.get(attr, "").strip() in page_labels for attr in ("text", "content-desc"))
+                for child in pane.iter("node"))
+            if not flags["enrollment"]:
+                time.sleep(0.6)
+                continue
+            parents = {child: parent for parent in pane.iter() for child in parent}
+            visible = False
+            targets = {}
+            for node in pane.iter("node"):
+                if label not in (node.get("text", "").strip(), node.get("content-desc", "").strip()):
+                    continue
+                flags["label"] = True
+                area = self._visible_bounds(node, bounds)
+                if area is None:
+                    continue
+                flags["visible"] = True
+                visible = True
+                if node.get("enabled") != "true":
+                    continue
+                flags["enabled"] = True
+                if not tap:
+                    print(f"通过  {what}（滚动 {len(attempted)} 次）", flush=True)
+                    return
+                target = node
+                while target is not None and target is not pane and target.get("clickable") != "true":
+                    target = parents.get(target)
+                if target is None or target is pane or target.get("enabled") != "true":
+                    continue
+                common = self._visible_bounds(target, area)
+                if common is not None:
+                    a, b, c, d = common
+                    targets.setdefault(target, ((a+c)//2, (b+d)//2))
+            # Nested accessibility labels can describe the same physical button;
+            # ambiguous distinct clickable ancestors must not select an arbitrary applicant.
+            if len(targets) == 1:
+                x, y = next(iter(targets.values()))
+                self.shell("input", "tap", x, y, timeout=min(5, max(0.1, deadline - time.monotonic())))
+                print(f"通过  {what}（滚动 {len(attempted)} 次）", flush=True)
+                return
+            if visible:
+                # Do not scroll past a genuinely visible disabled/ambiguous target.
+                time.sleep(0.6)
+                continue
+            if not any(child.get("text") or child.get("content-desc")
+                       for child in pane.iter("node") if child is not pane):
+                time.sleep(0.6)
+                continue
+            signature = tuple((node.get("class"), node.get("text"), node.get("content-desc"), node.get("bounds"))
+                              for node in pane.iter("node"))
+            if signature not in attempted and len(attempted) < 8:
+                attempted.add(signature)
+                x, low, high = (x1+x2)//2, y1+(y2-y1)//4, y1+3*(y2-y1)//4
+                start, end = (high, low) if direction == "down" else (low, high)
+                self.shell("input", "swipe", x, start, x, end, 400,
+                           timeout=min(5, max(0.1, deadline - time.monotonic())))
+            time.sleep(0.6)
+        raise RuntimeError(f"超时未就绪：{what}（安全页/控件标志：{flags}，滚动 {len(attempted)} 次）")
 
 
 def host_fixture(stack, args, work, proof):
@@ -347,14 +447,18 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
         else:
             roles = [row.get("role") for row in device.nexus("ls").get("devices", [])]
             raise AssertionError(f"cannot open signer picker: {diagnostics}; trust roles={roles}")
-        device.wait_tap_scrolling("查阅核验后的收件箱", lambda v: v == "查看委托收件箱", timeout=30)
-        wait_for("手机收件箱确实看见测试申请", lambda: "notice-applicant" in device.ui_values(), timeout=35)
+        device.wait_delegated_control("查阅核验后的收件箱", "查看委托收件箱", tap=True, timeout=30)
+        device.wait_delegated_control("手机收件箱确实看见测试申请", "notice-applicant", tap=False, timeout=35)
 
     if args.delegated_approval:
         open_delegated_inbox()
         print("通过  Android 选择签发设备并通过真实委托收件箱读取待审申请")
+        # The only pending fixture request must be the actual row we just
+        # observed on the phone, not another applicant with an identical action.
+        pending = [row["request_id"] for row in admin("enroll", "list")["records"] if row["status"] == "pending"]
+        assert pending == [fixture["request_id"]], "delegated approval fixture must have exactly the expected pending applicant"
         try:
-            device.wait_tap_scrolling("在手机收件箱核对并批准", lambda v: v == "核对并批准", timeout=30)
+            device.wait_delegated_control("在手机收件箱核对并批准", "核对并批准", tap=True, timeout=30)
         except RuntimeError:
             tokens = device.ui_values()
             print("委托收件箱超时诊断:", {
@@ -435,7 +539,7 @@ def check_delegated_enrollment(stack, args, work, device, r_url, disc_url, admin
 
     def enable_notice_on_phone():
         open_delegated_inbox()
-        device.wait_tap_scrolling("显式启用本次连接提醒", lambda v: v == "开启本次连接的入网提醒", timeout=25)
+        device.wait_delegated_control("显式启用本次连接提醒", "开启本次连接的入网提醒", tap=True, timeout=25, direction="up")
     enable_notice_on_phone()
     # Check the unlocked overview using the same authenticated inbox observation.
     device.shell("am", "start", "-n", f"{APP}/.MainActivity")
