@@ -1595,6 +1595,145 @@ mod diag_tests {
     }
 }
 
+/// Open the selected app-private profile before presenting the owner prompt.
+/// The Java SDK lacks O_DIRECTORY; the native kernel call retains atomic
+/// directory, no-follow and close-on-exec checks even on API 26.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeOpenDriveSourceProfile(
+    mut env: JNIEnv, _class: JClass, selected: JString,
+) -> jint {
+    let path = string(&mut env, &selected);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        open_source_profile(std::path::Path::new(&path))
+            .map(IntoRawFd::into_raw_fd).unwrap_or(-1)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = path;
+        -1
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_source_profile(path: &std::path::Path) -> std::io::Result<OwnedFd> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "absolute profile required"));
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid profile"))?;
+    // The path comes from the same-UID trusted Activity's own profile selection,
+    // not task data. Android system ancestors may legitimately be aliases.
+    let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY
+        | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw < 0 { return Err(std::io::Error::last_os_error()); }
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let m = file.metadata()?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid private profile"));
+    }
+    // Only explicit registration may tighten mode; nativeDriveSource checks
+    // exact mode 0700 again before any socket access or authority mutation.
+    Ok(file.into())
+}
+
+/// Local UI only: no arbitrary profile path, credential or remote authority input.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveSource(
+    mut env: JNIEnv, _class: JClass, fd: jint, action: JString, id: JString,
+    path: JString, commit: JString, https: JString, cert: JString, approve: jboolean,
+) -> jstring {
+    let args = [action, id, path, commit, https, cert].map(|s| string(&mut env, &s));
+    let result = drive_source_json(fd, args, approve != 0);
+    env.new_string(result).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drive_source_json(fd: i32, [action, id, path, commit, https, cert]: [String; 6], approve: bool) -> String {
+    use nexus_cli::source_authority::SourceCmd;
+    let denied = || serde_json::json!({"ok": false, "error":"来源授权未确认"}).to_string();
+    // JNI integers are not proof of a live descriptor. Kernel duplication
+    // validates the integer before constructing an owned Rust descriptor.
+    let Ok(pinned) = duplicate_source_profile(fd) else { return denied(); };
+    let cmd = match action.as_str() {
+        "register" if approve => SourceCmd::Register { id, path, at: commit, https, cert_sha256: cert, approve },
+        "inspect" => SourceCmd::Inspect { id },
+        "revoke" if approve => SourceCmd::Revoke { id, revision: 1, approve },
+        _ => return denied(),
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return denied(); };
+    let mut output = nexus_cli::Captured::default();
+    let code = rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(30),
+            nexus_cli::source_authority::run_owner_pinned(std::fs::File::from(pinned), &cmd, &mut output)).await
+    });
+    if !matches!(code, Ok(0)) { return denied(); }
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else { return denied(); };
+    serde_json::json!({"ok": true, "source":record["source"]}).to_string()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn duplicate_source_profile(fd: i32) -> std::io::Result<OwnedFd> {
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicated < 0 { return Err(std::io::Error::last_os_error()); }
+    // Only the successful kernel-returned duplicate becomes owned.
+    let owned = unsafe { OwnedFd::from_raw_fd(duplicated) };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = std::fs::File::from(owned);
+    let m = file.metadata()?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() }
+        || m.permissions().mode() & 0o7777 != 0o700 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid private profile"));
+    }
+    // The owned file was validated; return it without reopening a path.
+    Ok(file.into())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod source_fd_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn source_profile_open_rejects_non_directory_and_final_symlink() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        let path = std::env::temp_dir().join(format!("nexus-android-source-open-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let alias = path.join("alias");
+        symlink(&path, &alias).unwrap();
+        let file = path.join("plain");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let pinned = open_source_profile(&path).unwrap();
+        let flags = unsafe { libc::fcntl(pinned.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        assert!(duplicate_source_profile(pinned.as_raw_fd()).is_ok());
+        assert!(open_source_profile(&alias).is_err());
+        assert!(open_source_profile(&file).is_err());
+        assert!(open_source_profile(std::path::Path::new("relative")).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn untrusted_jni_integer_never_becomes_an_owned_invalid_fd() {
+        assert!(duplicate_source_profile(-1).is_err());
+        assert!(duplicate_source_profile(i32::MAX).is_err());
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert!(duplicate_source_profile(null.as_raw_fd()).is_err());
+        // Use a high descriptor to avoid races with ordinary low-FD opens in
+        // other tests. The kernel returned it, then we close it exactly once.
+        let closed = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 128) };
+        assert!(closed >= 0);
+        assert_eq!(unsafe { libc::close(closed) }, 0);
+        assert!(duplicate_source_profile(closed).is_err());
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn drive_source_json(_fd: i32, _args: [String; 6], _approve: bool) -> String {
+    serde_json::json!({"ok": false, "error":"该平台不支持来源授权"}).to_string()
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownload(
     mut env: JNIEnv, _class: JClass, data_dir: JString, job: JString, path: JString, commit: JString,
