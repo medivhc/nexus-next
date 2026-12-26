@@ -12,7 +12,8 @@ const readInbox = (signer: string) => query("enrollment_approver_inbox", { signe
 export function DelegatedEnrollment({ refresh, rosterRevision }: { refresh: number; rosterRevision: number }) {
   const [reloadSigners, setReloadSigners] = useState(0);
   const devices = useRequest(() => query("devices", {}), [refresh, rosterRevision, reloadSigners]);
-  const administrators = (devices.refreshing || devices.error ? [] : devices.value?.devices ?? [])
+  // F-2：后台刷新（refreshing）保留上次已加载的设备列表，避免已展开的收件箱与操作按钮闪烁卸载。
+  const administrators = (devices.value?.devices ?? [])
     .filter((device) => device.role === "admin");
   const [signerId, setSignerId] = useState("");
   const selectedSigner = administrators.find((device) => device.id === signerId);

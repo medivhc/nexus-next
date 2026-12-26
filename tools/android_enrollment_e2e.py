@@ -198,8 +198,10 @@ class Device:
             if visible:
                 time.sleep(1.0)
                 continue
+            # 使用与 open_delegated_inbox 相同、已在安全页内嵌 WebView 验证可滚动的手势幅度，
+            # 避免 20% 短距离慢滑在嵌套原生容器中被吞掉或每轮滚动量过小。
             self.shell(
-                "input", "swipe", width // 2, height * 3 // 5, width // 2, height * 2 // 5, 400,
+                "input", "swipe", width // 2, height * 4 // 5, width // 2, height * 2 // 5, 400,
                 check=False,
             )
             time.sleep(0.8)
