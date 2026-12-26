@@ -26,9 +26,9 @@ Clippy + compile-only 共 1616.5 秒，占脚本步骤总耗时 2533.1 秒的 63
 | 仅文档（Markdown、docs/ 下常见文档与图片；`docs/manual.md` 除外） | – | – | – | – |
 | `docs/manual.md`（L3 用户手册照着执行） | – | 仅 `l3-infra` | – | – |
 | Web UI、web E2E、nexus-web | ✓ | – | – | ✓ |
-| nexus-web-core（L2/L3 的浏览器场景直接跑它） | ✓ | 仅 `l1-core`、`l2-sim-a/b`、`l3-core-b`、`l3-real-a/b` | – | ✓ |
+| nexus-web-core（L2/L3 的浏览器场景直接跑它） | ✓ | 仅 `l1-core`、`l2-sim-a/b`、`l3-core-a/b/c`、`l3-real-a/b` | – | ✓ |
 | nexus-web-ssh（share_ssh 场景 + 网页 SSH） | ✓ | 仅 `l3-core-c` | – | ✓ |
-| nexus-drive-core（驱动模拟与真实 Drive 场景） | ✓ | 仅 `l1-core`、`l2-sim-a/b`、`l3-real-a/b` | ✓ | ✓ |
+| nexus-drive-core（驱动模拟与真实 Drive 场景） | ✓ | 仅 `l1-core`、`l2-sim-a/b`、`l3-real-a/b`、`l3-infra` | ✓ | ✓ |
 | nexus-proxy-core、nexus-proxy、nexus-dataplane、nexus-mesh、nexus-mesh-core、nexus-mobile-core（独立库，不进 nexus 二进制） | ✓ | 仅 `l1-core` | – | – |
 | nexus-sys-real、nexus-sys、nexus-fabric-sim、nexus-testkit、nexus-sys-sim（核心/测试基座） | ✓ | 全部分片 | 按原规则 | 按原规则 |
 | `nexus-web`（纯浏览器） | ✓ | – | – | ✓ |

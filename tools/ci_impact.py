@@ -57,13 +57,16 @@ TARGETED_CRATES: dict[str, tuple[str, ...]] = {
         "l2-sim-b",
         "l3-real-a",
         "l3-real-b",
+        "l3-infra",
     ),
     # Browser-node core is exercised by CLI web scenarios and the web job.
     "nexus-web-core": (
         "l1-core",
         "l2-sim-a",
         "l2-sim-b",
+        "l3-core-a",
         "l3-core-b",
+        "l3-core-c",
         "l3-real-a",
         "l3-real-b",
     ),
@@ -76,16 +79,21 @@ TARGETED_CRATES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _validate_shard_names() -> None:
+    for crate, groups in TARGETED_CRATES.items():
+        bad = [group for group in groups if group not in TEST_SHARDS]
+        if bad:
+            raise ValueError(f"ci impact map for {crate} references unknown shards: {bad}")
+
+
 def _validate_mapping(workspace: set[str]) -> None:
+    """Test helper: current workspace crates must all have an explicit map."""
+    _validate_shard_names()
     known = set(FULL_IMPACT_CRATES) | set(TARGETED_CRATES)
     missing = sorted(workspace - known)
     unknown = sorted(known - workspace)
     if missing or unknown:
         raise ValueError(f"ci impact crate map drift: missing={missing}, unknown={unknown}")
-    for crate, groups in TARGETED_CRATES.items():
-        bad = [group for group in groups if group not in TEST_SHARDS]
-        if bad:
-            raise ValueError(f"ci impact map for {crate} references unknown shards: {bad}")
 
 
 def groups_for_paths(paths: Iterable[str], event: str, root=None) -> tuple[str, ...]:
@@ -99,8 +107,8 @@ def groups_for_paths(paths: Iterable[str], event: str, root=None) -> tuple[str, 
         return ()
     # Resolve root via verify_changed's module default when not supplied.
     root_path = root if root is not None else DEFAULT_ROOT
+    _validate_shard_names()
     workspace = workspace_crates(root_path)
-    _validate_mapping(workspace)
     direct, _affected = affected_crates(path_list, root_path)
     manual_doc = "docs/manual.md" in path_list
     if not direct:

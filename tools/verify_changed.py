@@ -131,12 +131,37 @@ def is_web_extra_path(path: str) -> bool:
     return path.startswith(WEB_DIRS) or path == "tools/build-web.sh"
 
 
+ANDROID_TOOL_SCRIPTS = frozenset({
+    "tools/android_app_routing_e2e.py",
+    "tools/android_approval_e2e.py",
+    "tools/android_e2e.py",
+    "tools/android_enrollment_e2e.py",
+    "tools/android_ia_theme_e2e.py",
+    "tools/android_join_e2e.py",
+    "tools/android_management_e2e.py",
+    "tools/android_multipath.py",
+    "tools/android_n1_n2_e2e.py",
+    "tools/android_proxy_e2e.py",
+    "tools/android_proxy_engine_e2e.py",
+    "tools/android_proxy_fixtures.py",
+    "tools/android_relay_egress_e2e.py",
+    "tools/android_release.py",
+    "tools/android_remote_management_e2e.py",
+    "tools/android_scope_fixture.py",
+    "tools/android_security_overview_e2e.py",
+    "tools/android_sensor_pilot_e2e.py",
+    "tools/android_share_link_e2e.py",
+    "tools/android_upgrade_continuity_e2e.py",
+    "tools/android_workspace_download_e2e.py",
+    "tools/fast_android_ci.sh",
+})
+
+
 def is_android_path(path: str) -> bool:
     return (
         path.startswith("android/")
         or path.startswith("crates/nexus-android/")
-        or path.startswith("tools/android_")
-        or path == "tools/fast_android_ci.sh"
+        or path in ANDROID_TOOL_SCRIPTS
     )
 
 

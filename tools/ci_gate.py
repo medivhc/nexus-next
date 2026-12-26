@@ -51,6 +51,11 @@ def check(needs: dict, event_name: str = "") -> list[str]:
         groups = json.loads(groups_raw) if isinstance(groups_raw, str) else None
     except (TypeError, ValueError):
         groups = None
+    matrix_raw = plan_outputs.get("matrix_groups")
+    try:
+        matrix_groups = json.loads(matrix_raw) if isinstance(matrix_raw, str) else None
+    except (TypeError, ValueError):
+        matrix_groups = None
     if (
         not isinstance(groups, list)
         or any(not isinstance(group, str) or group not in TEST_SHARDS for group in groups)
@@ -58,6 +63,11 @@ def check(needs: dict, event_name: str = "") -> list[str]:
     ):
         errors.append(f"ci-test: invalid plan output groups={groups_raw!r}")
     else:
+        if not isinstance(matrix_groups, list) or matrix_groups != (groups or ["__none__"]):
+            errors.append(
+                f"ci-test: matrix_groups={matrix_raw!r} must equal groups when non-empty "
+                f"or ['__none__'] when empty"
+            )
         full_value = plan_outputs.get("full")
         if full_value == "false" and groups:
             errors.append(f"ci-test: groups={groups!r} selected while full=false")

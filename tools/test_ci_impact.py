@@ -2,7 +2,9 @@
 """Tests for dependency/crate-based Full-CI shard selection."""
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import ci_impact
 from verify_changed import workspace_crates
@@ -44,8 +46,13 @@ class ImpactSelectionTests(unittest.TestCase):
     def test_drive_core_selects_drive_shards_only(self):
         self.assertEqual(
             ci_impact.groups_for_paths(["crates/nexus-drive-core/src/lib.rs"], "pull_request"),
-            ("l1-core", "l2-sim-a", "l2-sim-b", "l3-real-a", "l3-real-b"),
+            ("l1-core", "l2-sim-a", "l2-sim-b", "l3-real-a", "l3-real-b", "l3-infra"),
         )
+
+    def test_web_core_covers_share_tcp_and_share_ssh_shards(self):
+        groups = ci_impact.groups_for_paths(["crates/nexus-web-core/src/share.rs"], "pull_request")
+        self.assertIn("l3-core-a", groups)
+        self.assertIn("l3-core-c", groups)
 
     def test_web_ssh_only_needs_share_ssh_shard(self):
         self.assertEqual(
@@ -63,6 +70,26 @@ class ImpactSelectionTests(unittest.TestCase):
         self.assertEqual(ci_impact.groups_for_paths(["crates/nexus-android/src/lib.rs"], "pull_request"), ())
         self.assertEqual(ci_impact.groups_for_paths(["android-forest/app/src/Main.kt"], "pull_request"), ())
         self.assertEqual(ci_impact.groups_for_paths([".github/workflows/android-forest.yml"], "pull_request"), ())
+
+    def test_new_crate_with_real_manifest_falls_back_to_all_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for crate in ("nexus-proxy-core", "nexus-vault"):
+                d = root / "crates" / crate
+                (d / "src").mkdir(parents=True)
+                (d / "Cargo.toml").write_text(
+                    f'[package]\nname = "{crate}"\nversion = "0.1.0"\n', encoding="utf-8"
+                )
+            self.assertEqual(
+                ci_impact.groups_for_paths(["crates/nexus-vault/src/lib.rs"], "pull_request", root),
+                ALL,
+            )
+
+    def test_unknown_android_tool_falls_back_to_all_shards(self):
+        self.assertEqual(
+            ci_impact.groups_for_paths(["tools/android_new.py"], "pull_request"),
+            ALL,
+        )
 
     def test_unknown_and_global_changes_fall_back_to_all_shards(self):
         for paths in (

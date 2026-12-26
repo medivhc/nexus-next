@@ -99,7 +99,9 @@ class GateTests(unittest.TestCase):
         flags = {"smoke": smoke, "full": full, "compat": compat, "web": web, "platforms": platforms}
         full_jobs = ("ci-lint", "ci-build", "ci-test")
         outputs = {k: str(v).lower() for k, v in flags.items()}
-        outputs["groups"] = json.dumps(["l1-core"], separators=(",", ":")) if full else "[]"
+        groups = ["l1-core"] if full else []
+        outputs["groups"] = json.dumps(groups, separators=(",", ":"))
+        outputs["matrix_groups"] = json.dumps(groups or ["__none__"], separators=(",", ":"))
         return {
             "plan": {"result": "success", "outputs": outputs},
             "sanity": {"result": "success"},
@@ -158,6 +160,7 @@ class GateTests(unittest.TestCase):
     def test_full_with_empty_groups_skips_ci_test(self):
         needs = self.make_needs(full=True)
         needs["plan"]["outputs"]["groups"] = "[]"
+        needs["plan"]["outputs"]["matrix_groups"] = '["__none__"]'
         needs["ci-test"]["result"] = "skipped"
         self.assertEqual(check(needs), [])
         needs["ci-test"]["result"] = "success"
@@ -172,6 +175,17 @@ class GateTests(unittest.TestCase):
         needs = self.make_needs(full=False)
         needs["plan"]["outputs"]["groups"] = '["l1-core"]'
         self.assertTrue(check(needs))
+
+    def test_matrix_groups_must_match_groups(self):
+        needs = self.make_needs(full=True)
+        needs["plan"]["outputs"]["matrix_groups"] = '["l2-sim-a"]'
+        self.assertTrue(check(needs))
+        needs = self.make_needs(full=False)
+        needs["plan"]["outputs"]["matrix_groups"] = "[]"
+        self.assertTrue(check(needs))
+        needs = self.make_needs(full=False)
+        needs["plan"]["outputs"]["matrix_groups"] = '["__none__"]'
+        self.assertEqual(check(needs), [])
 
     def test_pull_request_skips_compile_only_job(self):
         needs = self.make_needs(full=True)
