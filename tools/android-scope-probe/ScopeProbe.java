@@ -170,6 +170,11 @@ public final class ScopeProbe extends Instrumentation {
                                 corrupt, bytes.length, digest, 'P', null);
                         throw new AssertionError("unauthorized source accepted");
                     } catch (IOException expected) { /* before socket */ }
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port == 65535 ? port - 1 : port + 1, port,
+                                corrupt, bytes.length, digest, 'P', null);
+                        throw new AssertionError("unauthorized source port accepted");
+                    } catch (IOException expected) { /* before socket */ }
                     PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
                             good, bytes.length, digest, 'P', null);
                     require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "published bytes mismatch");
@@ -202,6 +207,21 @@ public final class ScopeProbe extends Instrumentation {
                     }
                     require(Arrays.equals(Files.readAllBytes(collision.toPath()), sentinel), "collision replaced");
                     Files.delete(collision.toPath());
+                    // Real HTTP negative cases; any redirect or alternate framing is rejected.
+                    for (char op : new char[]{'R', 'D', 'T', 'E', 'S'}) {
+                        File rejected = new File(dir, "http-" + op + ".bin");
+                        try {
+                            PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                    rejected, bytes.length, digest, op, null);
+                            throw new AssertionError("invalid HTTP fixture was published: " + op);
+                        } catch (IOException expected) {
+                            String reason = op == 'E' ? "fixture excess" : op == 'S' ? "fixture truncated"
+                                    : "fixture HTTP envelope rejected";
+                            require(reason.equals(expected.getMessage()), "unexpected HTTP rejection " + op + ": " + expected);
+                        }
+                        require(!rejected.exists(), "invalid HTTP response published: " + op);
+                        require(dir.list() != null && dir.list().length == 1, "HTTP temporary files leaked");
+                    }
                     final boolean[] partialReceived = {false};
                     try {
                         PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
@@ -223,6 +243,7 @@ public final class ScopeProbe extends Instrumentation {
                     require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "good file replaced");
                     require(dir.list() != null && dir.list().length == 1, "temporary files leaked");
                     result.putString("pinned_delivery", "PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish");
+                    result.putString("pinned_http", "PASS: redirect, duplicate length, transfer encoding, excess and truncation denied");
                     Files.delete(good.toPath());
                     Files.delete(dir.toPath());
                     // Existing tracked Q connection must close on the same network loss.

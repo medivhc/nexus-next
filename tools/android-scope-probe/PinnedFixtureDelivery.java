@@ -6,13 +6,14 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-/** Disposable test-only pinned byte fixture; not HTTP, TLS or a product downloader. */
+/** Disposable test-only HTTP/1.1 subset; never a general HTTP or TLS client. */
 final class PinnedFixtureDelivery {
     static final String TASK = "fixture";
     static final String HOST = "scope-fixture.test";
@@ -43,10 +44,10 @@ final class PinnedFixtureDelivery {
                         String task, String host, int port, int allowedPort, File destination,
                         int length, byte[] expected, int operation, Checkpoint checkpoint) throws IOException {
         // The trusted instrumentation caller supplies the sole fixture endpoint.
-        // The operation is a fixed one-byte synthetic server request, not remote URL/input.
+        // The operation chooses a fixed test route; no remote URL or caller-supplied headers.
         if (!TASK.equals(task) || !HOST.equals(host) || port != allowedPort || port <= 0
                 || length != SIZE || expected == null || expected.length != 32
-                || (operation != 'P' && operation != 'C' && operation != 'L')
+                || "PCLRDTES".indexOf(operation) < 0
                 || !Files.notExists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) throw new IOException("fixture admission denied");
         byte[] expectedDigest = expected.clone();
         long deadline = SystemClock.elapsedRealtime() + LIMIT_MS;
@@ -58,10 +59,23 @@ final class PinnedFixtureDelivery {
                  FileOutputStream output = new FileOutputStream(temporary)) {
                 Socket socket = connection.socket();
                 check(scope, grant, task, deadline);
-                socket.getOutputStream().write(operation);
+                String request = "GET /pinned/" + (char)operation + " HTTP/1.1\r\nHost: "
+                        + HOST + ":" + allowedPort + "\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n";
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
                 socket.getOutputStream().flush();
                 check(scope, grant, task, deadline);
                 InputStream input = socket.getInputStream();
+                // Accept only this bounded fixture's exact response envelope. No redirects,
+                // transfer encodings, extra/repeated headers, content encoding, or ambiguity.
+                // One byte at a time prevents buffering unvalidated body bytes.
+                byte[] header = ("HTTP/1.1 200 OK\r\nContent-Length: " + length
+                        + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+                for (byte b : header) {
+                    check(scope, grant, task, deadline);
+                    socket.setSoTimeout((int)Math.max(1, deadline - SystemClock.elapsedRealtime()));
+                    if (input.read() != (b & 255)) throw new IOException("fixture HTTP envelope rejected");
+                    check(scope, grant, task, deadline);
+                }
                 byte[] buffer = new byte[4096];
                 int count = 0;
                 while (count < length) {

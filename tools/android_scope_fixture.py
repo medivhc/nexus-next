@@ -58,6 +58,16 @@ class TCP(socketserver.BaseRequestHandler):
             if request.split(b"\r\n", 1)[0] in (b"GET /scope-validation HTTP/1.1", b"GET /scope-validation HTTP/1.0"):
                 self.request.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 print("VALIDATION_FIXTURE_HTTP_204", flush=True)
+            else:
+                # Only exact fixed test HTTP routes and the expected Host are served.
+                for route in b"PCLRDTES":
+                    op = bytes([route])
+                    expected = (b"GET /pinned/" + op + b" HTTP/1.1\r\nHost: scope-fixture.test:"
+                                + str(self.server.server_address[1]).encode("ascii")
+                                + b"\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n")
+                    if request == expected:
+                        self.pinned(op)
+                        break
             return
         if operation == b"Q":
             print("TCP_FIXTURE_Q", flush=True)
@@ -66,21 +76,37 @@ class TCP(socketserver.BaseRequestHandler):
                 self.request.recv(1)
             except OSError:
                 pass
-        elif operation in (b"P", b"C", b"L"):
-            print("TCP_FIXTURE_" + operation.decode("ascii"), flush=True)
-            body = bytes((i * 31 + 7) & 255 for i in range(32768))
-            if operation == b"C":
-                body = bytes([body[0] ^ 1]) + body[1:]
+    def pinned(self, operation):
+        print("HTTP_FIXTURE_" + operation.decode("ascii"), flush=True)
+        body = bytes((i * 31 + 7) & 255 for i in range(32768))
+        header = b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n"
+        if operation == b"R":
+            # No external destination: a redirect must not be followed even to the same source.
+            header = b"HTTP/1.1 302 Found\r\nLocation: /pinned/P\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            body = b""
+        elif operation == b"D":
+            header = header.replace(b"Connection:", b"Content-Length: 32768\r\nConnection:")
+        elif operation == b"T":
+            header = header.replace(b"Content-Length: 32768", b"Transfer-Encoding: chunked")
+            body = b"0\r\n\r\n"
+        elif operation == b"C":
+            body = bytes([body[0] ^ 1]) + body[1:]
+        elif operation == b"E":
+            body += b"X"
+        elif operation == b"S":
+            body = body[:-1]
+        elif operation == b"L":
+            body = body[:4096]
+        try:
+            self.request.sendall(header + body)
             if operation == b"L":
-                self.request.sendall(body[:4096])
-                # Stop after the first chunk; the client disables Wi-Fi before continuing.
-                try:
-                    self.request.recv(1)
-                except OSError:
-                    pass
+                # Wait until Wi-Fi is disabled during the staged download.
+                self.request.recv(1)
             else:
-                self.request.sendall(body)
                 self.request.shutdown(socket.SHUT_WR)
+        except OSError:
+            # Negative response tests intentionally close as soon as framing is rejected.
+            pass
 
 with socketserver.ThreadingUDPServer((args.host, 53), DNS) as dns, \
      socketserver.ThreadingTCPServer((args.host, 0), TCP) as tcp:
