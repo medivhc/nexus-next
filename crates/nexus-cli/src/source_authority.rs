@@ -6,8 +6,10 @@ use nexus_core_proto::NodeId;
 use nexus_drive_core::{Hash, path::{DrivePath, valid_part}};
 use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{self, Read, Write}, os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}};
+use std::{fs, io::{self, Read, Write}, os::{fd::AsRawFd, unix::fs::{MetadataExt, PermissionsExt}}, path::{Component, Path, PathBuf}};
 use nix::fcntl::{Flock, FlockArg};
+use rustix::fs::{self as at, OFlags, Mode, AtFlags, RenameFlags};
+use rustix::io::Errno;
 
 const MAX_RECORD: usize = 8192;
 const MAX_RECORDS: usize = 1024;
@@ -45,6 +47,9 @@ pub enum SourceCmd {
 #[serde(deny_unknown_fields)]
 pub struct Descriptor {
     pub owner: NodeId,
+    /// Local profile inode identity; copies to another profile cannot grant access.
+    pub profile_device: u64,
+    pub profile_inode: u64,
     pub id: String,
     pub revision: u64,
     pub revoked: bool,
@@ -105,90 +110,129 @@ impl Descriptor {
 /// or protection against malicious code running as that same UID.
 pub struct SourceGuard {
     _lock: Flock<fs::File>,
-    record: Descriptor,
+    _profile: fs::File,
+    _registry: fs::File,
+    records: Vec<Descriptor>,
 }
 impl SourceGuard {
-    pub fn descriptor(&self) -> &Descriptor { &self.record }
+    pub fn descriptors(&self) -> &[Descriptor] { &self.records }
 }
 
-struct Store { dir: PathBuf, uid: u32 }
+// Walk from the real root, never canonicalize through a symlink. A root-owned
+// sticky parent (e.g. /tmp) may contain an owner-controlled directory; all
+// other ancestors must be owned by root or this euid and unwritable by others.
+fn trusted_profile(path: &Path) -> io::Result<fs::File> {
+    if !path.is_absolute() { return Err(denied()); }
+    let uid = rustix::process::geteuid().as_raw();
+    let mut dir = fs::File::from(at::open("/", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) { return Err(denied()); }
+    let mut last = false;
+    for part in components {
+        let Component::Normal(name) = part else { return Err(denied()); };
+        let m = dir.metadata()?;
+        let mode = m.permissions().mode();
+        let trusted_owner = m.uid() == 0 || m.uid() == uid;
+        let sticky_root = m.uid() == 0 && mode & 0o1000 != 0;
+        if !m.is_dir() || !trusted_owner || (mode & 0o022 != 0 && !sticky_root) { return Err(denied()); }
+        dir = fs::File::from(at::openat(&dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        last = true;
+    }
+    let m = dir.metadata()?;
+    if !last || !m.is_dir() || m.uid() != uid || m.permissions().mode() & 0o7777 != 0o700 {
+        return Err(denied());
+    }
+    Ok(dir)
+}
+
+struct Store { dir: fs::File, uid: u32, profile_device: u64, profile_inode: u64 }
 impl Store {
-    fn open(profile: &Path, create: bool) -> io::Result<Self> {
-        let profile = fs::canonicalize(profile)?;
-        let uid = fs::metadata(&profile)?.uid();
-        let dir = profile.join("workspace-source-authority-v1");
+    fn open(profile: &fs::File, create: bool) -> io::Result<Self> {
+        let uid = rustix::process::geteuid().as_raw();
+        let m = profile.metadata()?;
+        if !m.is_dir() || m.uid() != uid || m.permissions().mode() & 0o7777 != 0o700 { return Err(denied()); }
+        let profile_device = m.dev();
+        let profile_inode = m.ino();
+        let name = "workspace-source-authority-v1";
         if create {
-            match fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => fs::File::open(&profile)?.sync_all()?,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
-                Err(e) => return Err(e),
+            match at::mkdirat(profile, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) => profile.sync_all()?,
+                Err(Errno::EXIST) => {},
+                Err(e) => return Err(e.into()),
             }
         }
-        let m = fs::symlink_metadata(&dir)?;
-        if !m.is_dir() || m.uid() != uid || m.permissions().mode() & 0o777 != 0o700 {
-            return Err(denied());
-        }
-        Ok(Self { dir, uid })
+        let dir = fs::File::from(at::openat(profile, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        let m = dir.metadata()?;
+        if !m.is_dir() || m.uid() != uid || m.permissions().mode() & 0o7777 != 0o700 { return Err(denied()); }
+        Ok(Self { dir, uid, profile_device, profile_inode })
     }
     fn check_file(&self, f: &fs::File) -> io::Result<()> {
         let m = f.metadata()?;
-        if !m.is_file() || m.uid() != self.uid || m.nlink() != 1 || m.permissions().mode() & 0o777 != 0o600 {
+        if !m.is_file() || m.uid() != self.uid || m.nlink() != 1 || m.permissions().mode() & 0o7777 != 0o600 {
             return Err(denied());
         }
         Ok(())
     }
-    fn lock(&self) -> io::Result<Flock<fs::File>> {
-        let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.dir.join(".lock"))?;
+    fn open_file(&self, name: &str, flags: OFlags) -> io::Result<fs::File> {
+        let f = fs::File::from(at::openat(&self.dir, name, flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))?);
         self.check_file(&f)?;
+        Ok(f)
+    }
+    fn lock(&self) -> io::Result<Flock<fs::File>> {
+        let f = self.open_file(".lock", OFlags::RDWR | OFlags::CREATE)?;
         Flock::lock(f, FlockArg::LockExclusiveNonblock)
             .map_err(|(_, e)| io::Error::from_raw_os_error(e as i32))
     }
-    fn path(&self, id: &str) -> io::Result<PathBuf> {
+    fn filename(id: &str) -> io::Result<String> {
         if !valid_id(id) { return Err(denied()); }
-        Ok(self.dir.join(format!("{id}.json")))
+        Ok(format!("{id}.json"))
     }
     fn read(&self, owner: NodeId, id: &str) -> io::Result<Descriptor> {
-        let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path(id)?)?;
-        self.check_file(&f)?;
+        let f = self.open_file(&Self::filename(id)?, OFlags::RDONLY)?;
         let mut bytes = Vec::new();
         f.take(MAX_RECORD as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_RECORD { return Err(denied()); }
         let record: Descriptor = serde_json::from_slice(&bytes).map_err(|_| denied())?;
         record.validate(owner, id)?;
+        if record.profile_device != self.profile_device || record.profile_inode != self.profile_inode { return Err(denied()); }
         Ok(record)
     }
     fn replace(&self, record: &Descriptor, create: bool) -> io::Result<()> {
-        let dest = self.path(&record.id)?;
+        let dest = Self::filename(&record.id)?;
         let bytes = serde_json::to_vec(record).map_err(|_| denied())?;
         if bytes.len() > MAX_RECORD { return Err(denied()); }
-        let temp = self.dir.join(".pending");
-        match fs::symlink_metadata(&temp) {
-            Ok(_) => {
-                let old = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&temp)?;
-                self.check_file(&old)?;
-                fs::remove_file(&temp)?;
-            }
+        let temp = ".pending";
+        match self.open_file(temp, OFlags::RDONLY) {
+            Ok(_) => at::unlinkat(&self.dir, temp, AtFlags::empty())?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {},
             Err(e) => return Err(e),
         }
         if create {
-            match fs::symlink_metadata(&dest) {
+            match at::statat(&self.dir, dest.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => return Err(denied()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
-                Err(e) => return Err(e),
+                Err(Errno::NOENT) => {},
+                Err(e) => return Err(e.into()),
             }
-            // Tombstones count toward the bound. Never silently reuse an ID.
-            if fs::read_dir(&self.dir)?.take(MAX_RECORDS + 1).count() >= MAX_RECORDS { return Err(denied()); }
+            // Bounded enumeration of the pinned descriptor, never a reopened path.
+            let mut count = 0;
+            for entry in at::Dir::read_from(&self.dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_bytes();
+                if name == b"." || name == b".." || name == b".lock" { continue; }
+                count += 1;
+                if count >= MAX_RECORDS { return Err(denied()); }
+            }
         }
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&temp)?;
-        self.check_file(&f)?;
+        let mut f = self.open_file(temp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
-        fs::rename(&temp, &dest)?;
-        fs::File::open(&self.dir)?.sync_all()
+        if create {
+            // Even an unexpected competing writer cannot overwrite registration.
+            at::renameat_with(&self.dir, temp, &self.dir, dest.as_str(), RenameFlags::NOREPLACE)?;
+        } else {
+            at::renameat(&self.dir, temp, &self.dir, dest.as_str())?;
+        }
+        self.dir.sync_all()
     }
 }
 
@@ -196,13 +240,28 @@ impl Store {
 /// retain the registry lock across publication. This function never dials.
 pub fn hold_current(profile: &Path, owner: NodeId, expected: &Descriptor,
     request: &crate::drive::PrivateSourceRequest<'_>) -> io::Result<SourceGuard> {
-    let store = Store::open(profile, false)?;
+    hold_current_batch(profile, owner, &[(expected, request)])
+}
+
+/// Validate all newly fetched files under a single registry lock. Acquiring
+/// one lock per file would conflict with this process's own earlier lock.
+pub fn hold_current_batch(profile: &Path, owner: NodeId,
+    requests: &[(&Descriptor, &crate::drive::PrivateSourceRequest<'_>)]) -> io::Result<SourceGuard> {
+    if requests.is_empty() || requests.len() > MAX_RECORDS { return Err(denied()); }
+    let pinned = trusted_profile(profile)?;
+    let store = Store::open(&pinned, false)?;
     let lock = store.lock()?;
-    let record = store.read(owner, &expected.id)?;
-    if record.revoked || &record != expected || record.path != request.path
-        || record.commit != request.commit || record.manifest != request.content.to_string()
-        || record.size != request.size { return Err(denied()); }
-    Ok(SourceGuard { _lock: lock, record })
+    let mut records = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for &(expected, request) in requests {
+        if !seen.insert(&expected.id) { return Err(denied()); }
+        let record = store.read(owner, &expected.id)?;
+        if record.revoked || &record != expected || record.path != request.path
+            || record.commit != request.commit || record.manifest != request.content.to_string()
+            || record.size != request.size { return Err(denied()); }
+        records.push(record);
+    }
+    Ok(SourceGuard { _lock: lock, _profile: pinned, _registry: store.dir, records })
 }
 
 async fn enrolled_owner(ctl: &UnixCtl) -> io::Result<NodeId> {
@@ -227,8 +286,12 @@ async fn pinned_file(ctl: &UnixCtl, path: &str, commit: &str) -> io::Result<(Str
 // mutation to generic run_client, MCP, web, remote RPC or source JSON.
 pub async fn run_owner(profile: &Path, cmd: &SourceCmd, as_agent: bool, sink: &mut impl Sink) -> i32 {
     if as_agent { return fail(sink, EXIT_DENIED, "denied", "来源授权只允许本机所有者"); }
-    let ctl = UnixCtl::new(profile, None);
     let run = async {
+        let pinned = trusted_profile(profile)?;
+        // Unix socket lookup also uses the pinned profile inode. This owner
+        // entry intentionally fails closed on platforms without procfs fd paths.
+        let socket = PathBuf::from(format!("/proc/self/fd/{}/ctl.sock", pinned.as_raw_fd()));
+        let ctl = UnixCtl::at_socket(socket, None);
         let owner = enrolled_owner(&ctl).await?;
         match cmd {
             SourceCmd::Register { id, path, at, https, cert_sha256, approve } => {
@@ -237,22 +300,24 @@ pub async fn run_owner(profile: &Path, cmd: &SourceCmd, as_agent: bool, sink: &m
                 let (https, tls_dns_name) = https_identity(https)?;
                 let cert_sha256 = full_hash(cert_sha256)?;
                 let (manifest, size) = pinned_file(&ctl, path, &commit).await?;
-                let store = Store::open(profile, true)?;
+                if enrolled_owner(&ctl).await? != owner { return Err(denied()); }
+                let store = Store::open(&pinned, true)?;
                 let _guard = store.lock()?;
-                let record = Descriptor { owner, id: id.clone(), revision: 1, revoked: false, path: path.clone(),
+                let record = Descriptor { owner, profile_device: store.profile_device, profile_inode: store.profile_inode,
+                    id: id.clone(), revision: 1, revoked: false, path: path.clone(),
                     commit, manifest, size, https, tls_dns_name, cert_sha256 };
                 record.validate(owner, id)?;
                 store.replace(&record, true)?;
                 Ok(record)
             }
             SourceCmd::Inspect { id } => {
-                let store = Store::open(profile, false)?;
+                let store = Store::open(&pinned, false)?;
                 let _guard = store.lock()?;
                 store.read(owner, id)
             }
             SourceCmd::Revoke { id, revision, approve } => {
                 if !approve { return Err(denied()); }
-                let store = Store::open(profile, false)?;
+                let store = Store::open(&pinned, false)?;
                 let _guard = store.lock()?;
                 let mut record = store.read(owner, id)?;
                 if record.revoked || record.revision != *revision { return Err(denied()); }
@@ -270,5 +335,38 @@ pub async fn run_owner(profile: &Path, cmd: &SourceCmd, as_agent: bool, sink: &m
             0
         }
         Err(_) => fail(sink, EXIT_INVALID_INPUT, "source_authority_rejected", "来源授权未确认；检查本机身份、固定提交、来源或版本"),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn nofollow_private_profile_and_pinned_registry() {
+        let parent = tempfile::tempdir().unwrap();
+        let profile = parent.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_profile(&profile).is_err());
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = parent.path().join("alias");
+        symlink(&profile, &alias).unwrap();
+        assert!(trusted_profile(&alias).is_err());
+        let pinned = trusted_profile(&profile).unwrap();
+        let store = Store::open(&pinned, true).unwrap();
+        let old = profile.join("workspace-source-authority-v1");
+        let displaced = profile.join("displaced");
+        fs::rename(&old, &displaced).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+        let _lock = store.lock().unwrap();
+        let mut payload = store.open_file("marker", OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL).unwrap();
+        payload.write_all(b"pinned").unwrap();
+        assert_eq!(fs::read(displaced.join("marker")).unwrap(), b"pinned");
+        assert!(!old.join("marker").exists());
+        assert!(!old.join(".lock").exists());
     }
 }

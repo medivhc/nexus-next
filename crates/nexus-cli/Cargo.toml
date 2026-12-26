@@ -63,12 +63,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.15", default-features = false }
 tempfile.workspace = true
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 libc = "0.2"
 ring = "0.17"
 nix = { workspace = true, features = ["fs", "sched"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 libc = "0.2"
 nix = { workspace = true, features = ["fs"] }
 
