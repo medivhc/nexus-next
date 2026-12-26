@@ -1,0 +1,114 @@
+name: CI grouped warm-cache shadow
+on:
+  push:
+    branches: [test/ci-evidence-grouped-shadow]
+    paths:
+      - '.github/workflows/ci-evidence-grouped-shadow.yml'
+      - 'tools/ci_grouped_shadow.py'
+      - 'tools/test_ci_grouped_shadow.py'
+permissions:
+  contents: read
+concurrency:
+  group: ci-grouped-shadow-${{ github.run_id }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  SCCACHE_GHA_ENABLED: "true"
+jobs:
+  shadow:
+    if: github.ref == 'refs/heads/test/ci-evidence-grouped-shadow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [traditional-sim, traditional-real, grouped]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore production registry cache
+        uses: Swatinem/rust-cache@v2
+        id: registry
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Identify exact checkout and production target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+      - name: Restore production target cache
+        id: target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+      - name: Install production compiler cache
+        id: compiler-cache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Probe compiler cache before starting build
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
+      - name: Validate shadow evidence contract
+        run: python3 tools/test_ci_grouped_shadow.py
+      - name: Execute exact shadow arm
+        env:
+          ROLE: ${{ matrix.role }}
+          SHADOW_REGISTRY_HIT: ${{ steps.registry.outputs.cache-hit }}
+          SHADOW_TARGET_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci_grouped_shadow.py "$ROLE" --report "$RUNNER_TEMP/grouped-shadow-$ROLE.json"
+      - name: Upload shadow receipt
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: grouped-shadow-receipt-${{ matrix.role }}
+          path: ${{ runner.temp }}/grouped-shadow-${{ matrix.role }}.json
+          retention-days: 7
+          if-no-files-found: error
+  compare:
+    needs: shadow
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download shadow receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: grouped-shadow-receipt-*
+          path: ${{ runner.temp }}/grouped-shadow-receipts
+      - name: Compare fresh execution and cache evidence
+        env:
+          SHADOW_RESULT: ${{ needs.shadow.result }}
+        run: |
+          set -euo pipefail
+          test "$SHADOW_RESULT" = success
+          mapfile -t receipts < <(find "$RUNNER_TEMP/grouped-shadow-receipts" -name '*.json' -type f | sort)
+          python3 tools/ci_grouped_shadow.py compare --reports "${receipts[@]}" --report "$RUNNER_TEMP/grouped-shadow-comparison.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload shadow comparison
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: grouped-shadow-comparison
+          path: ${{ runner.temp }}/grouped-shadow-comparison.json
+          retention-days: 7
+          if-no-files-found: error
