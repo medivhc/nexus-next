@@ -272,28 +272,39 @@ def main() -> int:
         # Allow punch/path optimization briefly after first reachability
         time.sleep(1.5)
         srv_code = (
-            "import socket; s=socket.socket(); s.setsockopt(1,2,1); s.bind(('0.0.0.0',9300)); "
-            "s.listen(1); s.settimeout(15); c,_=s.accept(); "
-            "d=c.recv(65536)\n"
-            "while d: d=c.recv(65536)\n"
-            "c.close(); s.close()"
+            "import socket, struct; s=socket.socket(); s.setsockopt(1,2,1); s.bind(('0.0.0.0',9300)); "
+            "s.listen(1); s.settimeout(20); c,_=s.accept(); c.settimeout(20); "
+            "total=0\n"
+            f"while total < {payload_bytes}:\n"
+            "    d=c.recv(65536)\n"
+            "    if not d: break\n"
+            "    total += len(d)\n"
+            "c.sendall(struct.pack('!Q', total)); c.close(); s.close()"
         )
         srv = subprocess.Popen(in_ns("C", sys.executable, "-c", srv_code))
         time.sleep(0.2)
         before = read_iface_bytes("B", "c1Be")
         cli_code = (
-            f"import socket; s=socket.create_connection(({target_ip!r},9300),10); "
-            f"s.sendall(b'x'*{payload_bytes}); s.close()"
+            f"import os, socket, struct; data=os.urandom({payload_bytes}); "
+            f"s=socket.create_connection(({target_ip!r},9300),10); s.settimeout(20); "
+            "s.sendall(data); ack=s.recv(8); s.close(); "
+            "got=struct.unpack('!Q', ack)[0] if len(ack)==8 else 0; "
+            "print(got)"
         )
         r = sh(*in_ns("A", sys.executable, "-c", cli_code), check=False)
-        srv.terminate()
-        srv.wait(timeout=3)
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.terminate()
+            srv.wait(timeout=3)
         after = read_iface_bytes("B", "c1Be")
         relay_delta = max(0, after - before)
-        if r.returncode != 0:
+        acked = int((r.stdout or "0").strip() or "0") if r.returncode == 0 else 0
+        if r.returncode != 0 or acked < payload_bytes:
             return {
                 "direct": False,
                 "transfer_ok": False,
+                "acked_bytes": acked,
                 "relay_delta_bytes": relay_delta,
                 "reason": "transfer_failed",
             }
@@ -301,6 +312,7 @@ def main() -> int:
         return {
             "direct": is_direct,
             "transfer_ok": True,
+            "acked_bytes": acked,
             "relay_delta_bytes": relay_delta,
             "reason": "direct" if is_direct else "relayed",
         }
