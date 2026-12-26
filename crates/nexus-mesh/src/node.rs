@@ -220,9 +220,28 @@ pub struct MeshDaemon {
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
+/// 默认 WSS 443 回退中继 TLS SNI 与路径（未显式覆盖时使用）。
+pub const DEFAULT_RELAY_WSS_SNI: &str = "nexus.relay";
+pub const DEFAULT_RELAY_WSS_PATH: &str = "/mesh-v2";
+
 impl MeshDaemon {
     /// 启动守护进程（绑定真实 UDP 套接字、注册中继、拉起握手/心跳/OSPF/TUN 四条异步管线）。
     pub async fn start(cfg: MeshDaemonConfig, tun: L3TunInterface) -> io::Result<Self> {
+        Self::start_with_wss_options(cfg, tun, None, None).await
+    }
+
+    /// 启动守护进程并可选覆写 WSS 443 中继的 TLS SNI 与 HTTP Upgrade 路径（R401 / F401-3）。
+    pub async fn start_with_wss_options(
+        cfg: MeshDaemonConfig,
+        tun: L3TunInterface,
+        relay_wss_sni: Option<String>,
+        relay_wss_path: Option<String>,
+    ) -> io::Result<Self> {
+        let wss_sni = relay_wss_sni.unwrap_or_else(|| DEFAULT_RELAY_WSS_SNI.to_string());
+        let wss_path = relay_wss_path.unwrap_or_else(|| DEFAULT_RELAY_WSS_PATH.to_string());
+        crate::wss::validate_wss_sni(&wss_sni)?;
+        crate::wss::validate_wss_path(&wss_path)?;
+
         // Membership is self-issued from the shared root seed and outer TLS is
         // unauthenticated. Default builds may exercise only loopback fixtures.
         if !cfg!(feature = "insecure-mesh-lab")
@@ -346,7 +365,7 @@ impl MeshDaemon {
                         break;
                     }
                     let Ok(mut stream) =
-                        crate::wss::connect_wss(wss_addr, "nexus.relay", "/mesh-v2").await
+                        crate::wss::connect_wss(wss_addr, &wss_sni, &wss_path).await
                     else {
                         let wait = Duration::from_millis(backoff_ms);
                         backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
