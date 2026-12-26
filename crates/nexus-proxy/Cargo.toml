@@ -32,3 +32,8 @@ insecure-dns-lab = []
 name = "m24_dns_groups_e2e"
 path = "tests/m24_dns_groups_e2e.rs"
 required-features = ["insecure-dns-lab"]
+
+[[test]]
+name = "dns_upstreams_e2e"
+path = "tests/dns_upstreams_e2e.rs"
+required-features = ["insecure-dns-lab"]

@@ -6,8 +6,10 @@
 //! - 彻底零外部 `clash-rs` 子进程。
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use nexus_proxy_core::pipeline::{
@@ -15,12 +17,37 @@ use nexus_proxy_core::pipeline::{
 };
 use nexus_proxy_core::rules::{MatchContext, NetworkProto};
 use nexus_proxy_core::sniff::sniff_tcp;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 use crate::health::HealthCache;
 use crate::outbound::{dial_outbound, OutboundSpec, TargetAddr};
+
+/// 经由 Mesh 数据面建立的双向异步流。
+pub trait AsyncDuplexStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncDuplexStream for T {}
+
+/// 装箱后的 Mesh 双向异步流。
+pub type BoxedDuplexStream = Box<dyn AsyncDuplexStream>;
+
+/// [`MeshBridge::dial`] 返回的异步拨号 Future。
+pub type MeshDialFuture<'a> =
+    Pin<Box<dyn Future<Output = io::Result<BoxedDuplexStream>> + Send + 'a>>;
+
+/// Mesh 数据面拨号目标（`MeshInternal` 或 `MeshExit`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeshDialTarget {
+    /// 网内 `.internal` / 虚拟网段直连目标。
+    Internal(TargetAddr),
+    /// 指定出口节点 ID 的出网隧道目标。
+    Exit { exit_id: String, target: TargetAddr },
+}
+
+/// 可注入的 Mesh 数据面桥接接口（避免 `nexus-proxy` 强耦合 `nexus-mesh` 运行时）。
+pub trait MeshBridge: Send + Sync {
+    fn dial(&self, target: MeshDialTarget) -> MeshDialFuture<'_>;
+}
 
 /// 单进程混合代理引擎运行实例。
 pub struct NativeProxyEngine {
@@ -28,6 +55,7 @@ pub struct NativeProxyEngine {
     policy: Arc<RwLock<UnifiedPolicyEngine>>,
     outbounds: Arc<RwLock<BTreeMap<String, OutboundSpec>>>,
     exits: Arc<RwLock<Vec<ExitCandidate>>>,
+    mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
     health: HealthCache,
 }
 
@@ -52,10 +80,12 @@ impl NativeProxyEngine {
         let policy = Arc::new(RwLock::new(policy));
         let outbounds = Arc::new(RwLock::new(outbounds));
         let exits = Arc::new(RwLock::new(exits));
+        let mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>> = Arc::new(RwLock::new(None));
 
         let p = Arc::clone(&policy);
         let o = Arc::clone(&outbounds);
         let e = Arc::clone(&exits);
+        let mb = Arc::clone(&mesh_bridge);
         let h = health.clone();
         tokio::spawn(async move {
             loop {
@@ -69,9 +99,10 @@ impl NativeProxyEngine {
                 let p = Arc::clone(&p);
                 let o = Arc::clone(&o);
                 let e = Arc::clone(&e);
+                let mb = Arc::clone(&mb);
                 let h = h.clone();
                 tokio::spawn(async move {
-                    let _ = handle_client(client, p, o, e, h).await;
+                    let _ = handle_client(client, p, o, e, mb, h).await;
                 });
             }
         });
@@ -81,6 +112,7 @@ impl NativeProxyEngine {
             policy,
             outbounds,
             exits,
+            mesh_bridge,
             health,
         })
     }
@@ -101,6 +133,11 @@ impl NativeProxyEngine {
         *self.exits.write().await = exits;
     }
 
+    /// 注入或清除 Mesh 数据面桥接器（用于 `MeshInternal` 与 `MeshExit` 决策转发）。
+    pub async fn set_mesh_bridge(&self, bridge: Option<Arc<dyn MeshBridge>>) {
+        *self.mesh_bridge.write().await = bridge;
+    }
+
     pub fn health(&self) -> &HealthCache {
         &self.health
     }
@@ -111,6 +148,7 @@ async fn handle_client(
     policy: Arc<RwLock<UnifiedPolicyEngine>>,
     outbounds: Arc<RwLock<BTreeMap<String, OutboundSpec>>>,
     exits: Arc<RwLock<Vec<ExitCandidate>>>,
+    mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
     health: HealthCache,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
@@ -170,8 +208,12 @@ async fn handle_client(
             .await
             .decide(&ctx, UidTrustState::NotRequired, &e_snap, &h_snap, 0);
 
-    let outbound_spec = match decision {
-        UnifiedDecision::Direct => OutboundSpec::Direct,
+    match decision {
+        UnifiedDecision::Direct => {
+            let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
+        }
         UnifiedDecision::ProxyOutbound(chain) => {
             let Some(name) = chain.first() else {
                 return Err(io::Error::new(
@@ -179,7 +221,7 @@ async fn handle_client(
                     "empty proxy outbound chain",
                 ));
             };
-            if name.eq_ignore_ascii_case("DIRECT") {
+            let outbound_spec = if name.eq_ignore_ascii_case("DIRECT") {
                 OutboundSpec::Direct
             } else if name.eq_ignore_ascii_case("REJECT") {
                 return Err(io::Error::new(
@@ -190,25 +232,44 @@ async fn handle_client(
                 outbounds.read().await.get(name).cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, format!("unknown outbound: {name}"))
                 })?
-            }
+            };
+            let mut upstream = dial_outbound(&outbound_spec, &target).await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
         }
-        UnifiedDecision::MeshInternal | UnifiedDecision::MeshExit(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "mesh internal/exit route must use mesh data plane",
-            ));
+        UnifiedDecision::MeshInternal => {
+            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "mesh internal/exit route must use mesh data plane",
+                )
+            })?;
+            // 桥接失败严格 fail-closed，绝不降级 Direct。
+            let mut upstream = bridge.dial(MeshDialTarget::Internal(target)).await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
+        }
+        UnifiedDecision::MeshExit(exit_id) => {
+            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "mesh internal/exit route must use mesh data plane",
+                )
+            })?;
+            // 桥接失败严格 fail-closed，绝不降级 Direct。
+            let mut upstream = bridge
+                .dial(MeshDialTarget::Exit { exit_id, target })
+                .await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
         }
         UnifiedDecision::RejectByRule | UnifiedDecision::RejectFailClosed(_) => {
-            return Err(io::Error::new(
+            Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("blocked by unified policy: {decision:?}"),
-            ));
+            ))
         }
-    };
-
-    let mut upstream = dial_outbound(&outbound_spec, &target).await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    Ok(())
+    }
 }
 
 async fn accept_socks5_connect(client: &mut TcpStream) -> io::Result<TargetAddr> {
