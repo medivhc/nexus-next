@@ -3174,6 +3174,7 @@ name = "nexus-dataplane"
 version = "0.6.13"
 dependencies = [
  "nexus-mesh-core",
+ "nix 0.31.3",
  "ring",
  "socket2",
 ]
