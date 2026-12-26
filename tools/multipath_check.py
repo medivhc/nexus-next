@@ -180,7 +180,7 @@ class Net:
             time.sleep(0.2)
         return self.direct_links()
 
-    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery"):
+    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery", cut_wall_ms=None):
         """Failure-only bounded diagnostics from this disposable netns fixture."""
         print(f"{label} {snapshot} path snapshot: " + json.dumps([
             {k: p[k] for k in ("kind", "local", "remote", "rx_bytes", "tx_bytes", "rtt_ms", "selected", "validated")
@@ -209,9 +209,28 @@ class Net:
             print(f"{label} {node} final path events: " + json.dumps(events, ensure_ascii=False))
             if self.args.r57_diagnostic:
                 from collections import deque
+                from datetime import datetime
+                import re
+                first_pto, last_pto = [], deque(maxlen=16)
+                fallback = deque(maxlen=16)
                 with open(os.path.join(self.tmp, node, "daemon.log"), encoding="utf-8", errors="replace") as stream:
-                    pto = deque((line.rstrip()[:1200] for line in stream if "R57_PTO " in line), maxlen=64)
-                print(f"{label} {node} bounded PTO trace: " + json.dumps(list(pto)))
+                    for line in stream:
+                        if "R57_PTO " not in line:
+                            continue
+                        clean = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()[:1200]
+                        try:
+                            stamp_ms = int(datetime.fromisoformat(clean.split()[0].replace("Z", "+00:00")).timestamp() * 1000)
+                        except (ValueError, IndexError):
+                            fallback.append(clean)
+                            continue
+                        if cut_wall_ms is not None and stamp_ms < cut_wall_ms:
+                            continue
+                        if len(first_pto) < 48:
+                            first_pto.append(clean)
+                        else:
+                            last_pto.append(clean)
+                print(f"{label} {node} bounded PTO trace: " + json.dumps({
+                    "first": first_pto, "last": list(last_pto), "unparsed_tail": list(fallback)}))
                 # Only the exec's numeric process-local connection and path IDs/metadata.
                 exec_events = []
                 for filename in ("diag.1.jsonl", "diag.jsonl"):
@@ -419,7 +438,7 @@ def main():
                         "max_pause_s": round(pause, 6), "alive": alive,
                         "pre_cut_link_bytes_1s": before_use,
                     }))
-                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links")
+                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links", cut_wall_ms=cut_wall_ms)
                 if not alive:
                     failures.append(f"断开 {busy} 后命令结束了：{ex.stderr.read()}")
                     break
