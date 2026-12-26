@@ -420,23 +420,95 @@ pub mod android_jni {
         }
     }
 
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    /// Dedicated provider for a disconnected, explicit second-network enrollment.
+    /// No live VpnService or global registration; Java rechecks the selected Network.
+    pub struct StagedNetwork {
+        vm: JavaVM,
+        network: GlobalRef,
+    }
 
-    /// 在 nativeStart 中安装一次；安装后中继拨号/proxy/探针 socket 均在 connect 前
-    /// protect，且中继 DNS 解析只走非 VPN 物理网络 DNS。
-    pub fn install(env: &mut jni::JNIEnv, service: &JObject) {
-        INSTALLED.call_once(|| {
-            if let Ok(protector) = AndroidJniProtector::new(env, service) {
-                nexus_fabric_iroh::egress_guard::set_global_protector(Some(
-                    std::sync::Arc::new(protector),
-                ));
+    impl std::fmt::Debug for StagedNetwork {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("StagedNetwork")
+        }
+    }
+
+    impl StagedNetwork {
+        pub fn new(env: &mut jni::JNIEnv, network: &JObject) -> jni::errors::Result<Self> {
+            Ok(Self { vm: env.get_java_vm()?, network: env.new_global_ref(network)? })
+        }
+    }
+
+    impl NetworkBinder for StagedNetwork {
+        fn underlying_network(&self) -> ProtectOutcome {
+            // A network handle must only be granted after the descriptor actually binds.
+            ProtectOutcome::NoUnderlyingNetwork
+        }
+
+        fn bind_socket(&self, fd: i32) -> ProtectOutcome {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return ProtectOutcome::NoUnderlyingNetwork;
+            };
+            match env.call_method(self.network.as_obj(), "bind", "(I)J", &[JValue::Int(fd)]).and_then(|v| v.j()) {
+                Ok(handle) if handle != 0 => ProtectOutcome::Protected(NetworkHandle(handle as u64)),
+                _ => {
+                    let _ = env.exception_clear();
+                    ProtectOutcome::NoUnderlyingNetwork
+                }
             }
-            if let Ok(resolver) = AndroidJniDnsResolver::new(env, service) {
-                nexus_fabric_iroh::egress_guard::set_global_dns_resolver(Some(
-                    std::sync::Arc::new(resolver),
-                ));
-            }
-        });
+        }
+    }
+
+    impl super::RelayDnsResolver for StagedNetwork {
+        fn resolve<'a>(&'a self, host: &'a str, _port: u16)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<super::DnsResolution, String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let blocked = || "relay_egress_blocked: 入网所选物理网络无法解析".to_string();
+                let mut env = self.vm.attach_current_thread().map_err(|_| blocked())?;
+                let hostname: JObject = env.new_string(host).map_err(|_| blocked())?.into();
+                let result = env.call_method(self.network.as_obj(), "resolve", "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&hostname)]).and_then(|v| v.l());
+                let obj = match result {
+                    Ok(value) if !value.is_null() => value,
+                    _ => { let _ = env.exception_clear(); return Err(blocked()); }
+                };
+                let value = jni::objects::JString::from(obj);
+                let raw: String = env.get_string(&value).map_err(|_| blocked())?.into();
+                let addrs: Vec<std::net::IpAddr> = raw.split(',').filter_map(|s| s.split('%').next()?.parse().ok())
+                    .filter(|ip| !super::is_vpn_fake_dns(*ip)).collect();
+                if addrs.is_empty() { return Err(blocked()); }
+                // No generic raw TXT fallback in this operation-local no-VPN scope.
+                Ok(super::DnsResolution { addrs, resolver_source: "staged-network", dns_server: None })
+            })
+        }
+    }
+
+    /// Construct both providers before publishing either; each start owns new Service references.
+    pub struct Providers {
+        protector: std::sync::Arc<AndroidJniProtector>,
+        resolver: std::sync::Arc<AndroidJniDnsResolver>,
+    }
+
+    impl Providers {
+        pub fn new(env: &mut jni::JNIEnv, service: &JObject) -> jni::errors::Result<Self> {
+            Ok(Self {
+                protector: std::sync::Arc::new(AndroidJniProtector::new(env, service)?),
+                resolver: std::sync::Arc::new(AndroidJniDnsResolver::new(env, service)?),
+            })
+        }
+
+        /// Called under the daemon lifecycle lock, before spawning the runtime.
+        pub fn install(self) {
+            nexus_fabric_iroh::egress_guard::set_global_protector(Some(self.protector));
+            nexus_fabric_iroh::egress_guard::set_global_dns_resolver(Some(self.resolver));
+        }
+    }
+
+    /// Called under the same lock, after runtime shutdown or spawn failure.
+    pub fn clear() {
+        nexus_fabric_iroh::egress_guard::set_global_protector(None);
+        nexus_fabric_iroh::egress_guard::set_global_dns_resolver(None);
     }
 }
 

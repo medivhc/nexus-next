@@ -1,0 +1,9 @@
+# Opt-in Task Authority echo worker
+
+This is an experimental native CLI client of the typed Task Authority target protocol:
+`nexus job work-authority-echo --root <full-root-id> --authority <full-authority-id> --target <full-local-device-id> --once`.
+Omit --once to wait for successive claims. The authority must be configured by its local administrator with exactly the submitter, target and echo capability grant. Root and authority are checked by the daemon; the CLI verifies its local target before claim and verifies authority, target, worker, capability, first attempt and remaining lease on the claimed receipt before computing. It uses the returned fence token, never logs the token or task content, and accepts only the typed durable completion ACK. A timeout or unexpected response stops the worker; consult the original owner receipt. There is no automatic retry of uncertain completion and no fallback to the old worker/command route.
+
+Echo only copies bounded input bytes to result. It writes no file, starts no command, calls no external service, and makes no side effect apart from the authoritative task transition. A side-effectful capability needs a separately reviewed crash-safe local intent and receipt ledger, execution reconciliation, and explicit capability authorization; this CLI intentionally does not support any. There is no generic ledger, scheduler or automatic service startup in this change.
+
+The real Iroh/native IPC scenario submits a job while target daemon is down, starts the target again after authority restart, invokes the actual CLI worker and checks the same task's completed result and attempt. The previous uncertain task remains terminal and cannot be reclaimed. This is a disposable three-daemon local test, not a production deployment or physical cross-host proof.

@@ -57,6 +57,8 @@ struct StartAdapters {
     traffic: Option<TrafficObserver>,
     platform: ManagedPlatform,
     activation: Option<(i64, Arc<managed_platform::AndroidService>)>,
+    #[cfg(target_os = "android")]
+    egress: egress::android_jni::Providers,
 }
 
 /// 启动常驻程序。返回 0 表示已经启动；之后的错误写到数据目录里的 daemon.log。
@@ -77,6 +79,9 @@ fn start(
         connection_json.as_deref(),
         discovery,
     )?;
+    // Staged no-VPN enrollment owns an operation-local egress grant. Do not
+    // start the VPN daemon concurrently with its physical-network operation.
+    let _enrollment = network_invite::ENROLLMENT.try_lock().map_err(|_| "入网申请进行中")?;
     let mut stop = STOP.lock().map_err(|_| "状态损坏".to_string())?;
     if stop.is_some() {
         return Err("已经在运行".into());
@@ -88,6 +93,9 @@ fn start(
     nexus_fabric::diag::install_panic_hook();
     let pool = daemon::parse_tun_net(TUN_NET).ok_or("网段不合法")?;
     let (tx, rx) = oneshot::channel();
+    let StartAdapters { router, traffic, platform, activation, #[cfg(target_os = "android")] egress } = adapters;
+    #[cfg(target_os = "android")]
+    egress.install();
     *stop = Some(DaemonStop { signal: Some(tx) });
     if let Ok(mut last) = LAST_EXIT.lock() {
         *last = None;
@@ -95,7 +103,6 @@ fn start(
     if let Err(e) = std::thread::Builder::new()
         .name("nexus".into())
         .spawn(move || {
-            let StartAdapters { router, traffic, platform, activation } = adapters;
             let log = data_dir.join("daemon.log");
             // ipstack closes active TCP flows with block_in_place.
             let result = tokio::runtime::Builder::new_multi_thread()
@@ -160,6 +167,8 @@ fn start(
                         Err(e) => e.clone(),
                     });
                 }
+                #[cfg(target_os = "android")]
+                egress::android_jni::clear();
                 *s = None;
             }
             if let (Err(error), Some((generation, service))) = (result, activation) {
@@ -167,6 +176,8 @@ fn start(
             }
         })
     {
+        #[cfg(target_os = "android")]
+        egress::android_jni::clear();
         *stop = None;
         return Err(format!("无法启动线程：{e}"));
     }
@@ -415,11 +426,6 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     if !native_lib_dir.trim().is_empty() {
         nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(native_lib_dir.trim()));
     }
-    #[cfg(target_os = "android")]
-    {
-        // R292：随 protector 一起安装生产 DNS 解析器（非 VPN 物理 DNS，拒绝假 DNS）。
-        egress::android_jni::install(&mut env, &_this);
-    }
     // SAFETY: Java passes ownership of its open VPN descriptor via detachFd().
     let tun_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     let observers = (|| -> jni::errors::Result<_> {
@@ -437,6 +443,8 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
             traffic,
             platform,
             activation: (activation_generation > 0).then_some((activation_generation, service)),
+            #[cfg(target_os = "android")]
+            egress: egress::android_jni::Providers::new(&mut env, &_this)?,
         })
     })();
     let observers = match observers {
