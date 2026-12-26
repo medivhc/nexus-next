@@ -2144,6 +2144,29 @@ impl Connection for IrohConn {
         (kind, Some(selected.id().to_string()))
     }
 
+    fn trace_exec_connection(&self, direction: &'static str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var_os("NEXUS_R57_DIAG").is_some() {
+            let paths: Vec<_> = self.conn.paths().iter().take(16).map(|p| {
+                let stats = p.stats();
+                nexus_fabric::diag::json!({
+                    "id": p.id().to_string(),
+                    "local": format!("{:?}", p.local_addr()),
+                    "remote": p.remote_addr().to_string(),
+                    "selected": p.is_selected(),
+                    "rtt_us": stats.rtt.as_micros() as u64,
+                    "rx_bytes": stats.udp_rx.bytes,
+                    "tx_bytes": stats.udp_tx.bytes,
+                })
+            }).collect();
+            nexus_fabric::diag::emit("r57.exec_connection", nexus_fabric::diag::json!({
+                "conn": self.conn.stable_id(), "direction": direction, "paths": paths,
+            }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = direction;
+    }
+
     async fn open_bi(&self) -> io::Result<Self::Stream> {
         let (send, recv) = self.conn.open_bi().await.map_err(io_err)?;
         Ok(tokio::io::join(recv, send))

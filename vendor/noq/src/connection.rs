@@ -262,7 +262,7 @@ impl Future for ConnectionDriver {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let conn = &mut *self.0.lock_without_waking("poll");
 
-        let span = debug_span!("drive", id = conn.handle.0);
+        let span = debug_span!("drive", id = conn.handle.0, stable_id = self.0.stable_id());
         let _guard = span.enter();
 
         if let Err(e) = conn.process_conn_events(&self.0.shared, cx) {

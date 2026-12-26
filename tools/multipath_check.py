@@ -134,7 +134,11 @@ class Net:
 
     def env(self, node):
         d = os.path.join(self.tmp, node)
-        return dict(os.environ, NEXUS_DATA_DIR=d, NEXUS_AGENT_SOCKET=os.path.join(d, "agent.sock"))
+        env = dict(os.environ, NEXUS_DATA_DIR=d, NEXUS_AGENT_SOCKET=os.path.join(d, "agent.sock"))
+        if self.args.r57_diagnostic:
+            env["NEXUS_R57_DIAG"] = "1"
+            env["NEXUS_LOG"] = "noq::connection=debug,nexus_r57=trace"
+        return env
 
     def start(self, node):
         d = os.path.join(self.tmp, node)
@@ -203,6 +207,27 @@ class Net:
                 except OSError:
                     continue
             print(f"{label} {node} final path events: " + json.dumps(events, ensure_ascii=False))
+            if self.args.r57_diagnostic:
+                from collections import deque
+                with open(os.path.join(self.tmp, node, "daemon.log"), encoding="utf-8", errors="replace") as stream:
+                    pto = deque((line.rstrip()[:1200] for line in stream if "R57_PTO " in line), maxlen=64)
+                print(f"{label} {node} bounded PTO trace: " + json.dumps(list(pto)))
+                # Only the exec's numeric process-local connection and path IDs/metadata.
+                exec_events = []
+                for filename in ("diag.1.jsonl", "diag.jsonl"):
+                    try:
+                        with open(os.path.join(self.tmp, node, filename), encoding="utf-8") as source:
+                            for line in source:
+                                try:
+                                    ev = json.loads(line)
+                                except ValueError:
+                                    continue
+                                if ev.get("kind") == "r57.exec_connection":
+                                    exec_events.append({k: ev[k] for k in ("t", "conn", "direction", "paths") if k in ev})
+                                    exec_events = exec_events[-8:]
+                    except OSError:
+                        continue
+                print(f"{label} {node} exec connection: " + json.dumps(exec_events))
 
     def bytes(self, link):
         _, va, _ = self.links[link]
@@ -283,6 +308,8 @@ def main():
     ap.add_argument("--bulk-ratio", type=float, default=1.7, help="两条链路时批量吞吐至少是只有一条时的几倍（R85）")
     ap.add_argument("--bulk-mb", type=float, default=16, help="批量检查取的文件大小（MB）")
     ap.add_argument("--only", default="failover,redundancy,relay,metered,bulk", help="只做这些检查（逗号分隔）")
+    ap.add_argument("--r57-diagnostic", action="store_true", help="opt-in bounded exec/PTO evidence on failure; enables fixture relay")
+    ap.add_argument("--r57-first-cut", choices=["link1", "link2"], help="explicit first cut in diagnostic runs only")
     ap.add_argument("--delay-ms", type=float, default=0, help="两条链路的往返延迟（毫秒，需要 netem；没有时跳过）")
     ap.add_argument("--delay2-ms", type=float, default=None, help="link2 的往返延迟（默认同 --delay-ms）：测延迟不同的两条链路")
     ap.add_argument("--daemon-arg", action="append", default=[], help="传给两边常驻程序的额外参数（对比测量用，例如 --no-scheduling）")
@@ -293,6 +320,10 @@ def main():
     ap.add_argument("--require", action="store_true", help="条件不满足时失败而不是跳过")
     ap.add_argument("--keep", action="store_true", help="保留临时目录（常驻程序的日志在里面）")
     args = ap.parse_args()
+    if args.r57_first_cut and not args.r57_diagnostic:
+        ap.error("--r57-first-cut requires --r57-diagnostic")
+    if args.r57_diagnostic and args.only != "failover":
+        ap.error("--r57-diagnostic is an R57-only reproduction, not an acceptance replacement")
     if args.delay2_ms is None:
         args.delay2_ms = args.delay_ms
     if not args.relay_bin:
@@ -302,6 +333,8 @@ def main():
         print(f"跳过多路径检查：{why}")
         return 1 if args.require else 0
     phases = set(args.only.split(","))
+    if args.r57_diagnostic and not os.path.exists(args.relay_bin):
+        raise RuntimeError("R57 diagnostic requires fixture relay executable")
     if "relay" in phases and not os.path.exists(args.relay_bin):
         print(f"跳过经中继的检查：没有测试用中继 {args.relay_bin}（cargo build --example local_relay -p nexus-fabric-iroh）")
         if args.require:
@@ -323,7 +356,7 @@ def main():
         except NoNetem:
             print("跳过多路径检查：内核没有 netem，不能加延迟")
             return 1 if args.require else 0
-        if "relay" in phases:
+        if "relay" in phases or args.r57_diagnostic:
             n.start_relay()
         n.start("home")
         n.start("laptop")
@@ -359,6 +392,8 @@ def main():
                         failures.append(f"{cut_before} 恢复 15 秒后还没有重新用上")
                         break
                 busy, before_use = n.busy(1.0)
+                if round_ == 0 and args.r57_first_cut:
+                    busy = args.r57_first_cut
                 if round_ == 1 and busy == cut_before:
                     busy = "link2" if cut_before == "link1" else "link1"
                 cut_wall_ms = int(time.time() * 1000)

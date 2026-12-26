@@ -429,6 +429,8 @@ pub trait Connection {
     fn selected_path(&self) -> (Option<PathKind>, Option<String>) {
         (self.path_kind(), None)
     }
+    /// Optional process-local diagnostics for an exec stream; no payload or protocol changes.
+    fn trace_exec_connection(&self, _direction: &'static str) {}
     fn open_bi(&self) -> impl Future<Output = io::Result<Self::Stream>>;
     /// 对端关闭连接后返回 `Ok(None)`。
     fn accept_bi(&self) -> impl Future<Output = io::Result<Option<Self::Stream>>>;
