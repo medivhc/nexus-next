@@ -1,0 +1,5173 @@
+{
+  "all_execution_requires_fresh": true,
+  "build_shapes": [
+    {
+      "references": [
+        {
+          "filters": [
+            "-D",
+            "warnings"
+          ],
+          "task_id": "3031561d979c84183945803c2965ea88845bfc51d5913389534dc549f1535bb2"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "clippy",
+          "--all-targets",
+          "--quiet"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": []
+      },
+      "shape_key": "2717c7dc3c92f58640416b76dd97d1c3341242ca10172c1b5129d97de9141b80",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "9a500fc74e841d121c2cb465b3e119b3d19f3c8b24ee52c7d00d7cc081a8989e"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "env",
+          "CARGO_TARGET_DIR=target/vendor-iroh",
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "--manifest-path",
+          "vendor/iroh/Cargo.toml",
+          "--lib",
+          "socket::biased_rtt_path_selector::"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [],
+        "targets": []
+      },
+      "shape_key": "620337dce43f4aed9a26b3918759127767fc3a38b7e3268ae77865b6e9c7c965",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "8c8a4fbe8a10cc2dde641c3ee19d97f758880f341ba3b6a26e45e331439e7f7b"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--bin",
+          "nexus"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": []
+      },
+      "shape_key": "877794172c755e18e6aec58595933858c94c038c45cadf07a32e64b20970fc06",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "a28f972dac1cc33329b491612a3f0de36a75692861ccdd70d7270c388d00ee77"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--no-run",
+          "--quiet"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": []
+      },
+      "shape_key": "2078b5db71fae82d7319d80cbf7ac75c2cca9992fe19b390208bffeee7a01b84",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "1648ca5eddf187769f63a235e5f82d06125905f5aabba0ae41a973a59ee8d5e2"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-core-proto",
+          "-p",
+          "nexus-wire",
+          "-p",
+          "nexus-term-proto",
+          "-p",
+          "nexus-net-core",
+          "-p",
+          "nexus-mesh-core",
+          "-p",
+          "nexus-mesh",
+          "-p",
+          "nexus-proxy-core",
+          "-p",
+          "nexus-proxy",
+          "-p",
+          "nexus-dataplane",
+          "--features",
+          "nexus-proxy/insecure-dns-lab,nexus-dataplane/insecure-dataplane-lab",
+          "-p",
+          "nexus-mobile-core",
+          "-p",
+          "nexus-drive-core",
+          "-p",
+          "nexus-sys-sim",
+          "-p",
+          "nexus-web-core"
+        ],
+        "conditional_targets": [],
+        "features": [
+          "nexus-proxy/insecure-dns-lab",
+          "nexus-dataplane/insecure-dataplane-lab"
+        ],
+        "package_scope": [
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-web-core",
+          "nexus-wire"
+        ],
+        "targets": []
+      },
+      "shape_key": "a54467d3ad21b3fb46a43b91964fe798091de7b8816a5c34fffe1e758d3a49c2",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "9fe014a9a44148f88dd09dffb596965b1f86ab998e88c0078d78270a6235ee56"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "unified_route_preview"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::unified_route_preview"
+        ]
+      },
+      "shape_key": "7425303b3c584e87f70720e1e85f40568445ced2f4d8dcc01564d9fe2aa335c0",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "579925f30e12c375f22163f796a1299887670be7644b74f10541d1bec090942f"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "-p",
+          "nexus-runtime",
+          "-p",
+          "nexus-fabric-iroh",
+          "--lib",
+          "--bins"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli",
+          "nexus-fabric-iroh",
+          "nexus-runtime"
+        ],
+        "targets": []
+      },
+      "shape_key": "8ee5a92d60c161694a22d5bfed2c2a4e036222b27d5b06884d16a7e2e379106c",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [
+            "sim"
+          ],
+          "task_id": "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "scenarios",
+          "--test",
+          "agent",
+          "--test",
+          "anchor",
+          "--test",
+          "proxy",
+          "--test",
+          "fullnode",
+          "--test",
+          "drive_sync",
+          "--test",
+          "drive_prefetch",
+          "--test",
+          "recover",
+          "--test",
+          "mcp",
+          "--test",
+          "session_restart",
+          "--test",
+          "open",
+          "--test",
+          "vault",
+          "--test",
+          "web_service",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n6_http_rewrite",
+          "--test",
+          "web_approval",
+          "--test",
+          "exit_policy"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": [
+          "nexus-cli::scenarios",
+          "nexus-cli::agent",
+          "nexus-cli::anchor",
+          "nexus-core-proto::anchor",
+          "nexus-cli::proxy",
+          "nexus-net-core::proxy",
+          "nexus-cli::fullnode",
+          "nexus-cli::drive_sync",
+          "nexus-cli::drive_prefetch",
+          "nexus-cli::recover",
+          "nexus-cli::mcp",
+          "nexus-cli::session_restart",
+          "nexus-cli::open",
+          "nexus-cli::vault",
+          "nexus-cli::web_service",
+          "nexus-cli::network_runtime",
+          "nexus-net-core::network_runtime",
+          "nexus-testkit::network_runtime",
+          "nexus-cli::n6_http_rewrite",
+          "nexus-net-core::n6_http_rewrite",
+          "nexus-cli::web_approval",
+          "nexus-cli::exit_policy"
+        ]
+      },
+      "shape_key": "14ee2a50abfc66aaec315f903a008e8e9fb53ba4341a33f31c7be1bb1d2b24c9",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [
+            "sim"
+          ],
+          "task_id": "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "terminal",
+          "--test",
+          "web",
+          "--test",
+          "services",
+          "--test",
+          "exit",
+          "--test",
+          "drive",
+          "--test",
+          "drive_mount",
+          "--test",
+          "join_short",
+          "--test",
+          "root_rotate",
+          "--test",
+          "versions",
+          "--test",
+          "upgrade",
+          "--test",
+          "web_drive",
+          "--test",
+          "share",
+          "--test",
+          "web_hardware",
+          "--test",
+          "n3_dns_diag",
+          "--test",
+          "approval",
+          "--test",
+          "web_desktop",
+          "--test",
+          "adaptive_path"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": [
+          "nexus-cli::terminal",
+          "nexus-cli::web",
+          "nexus-cli::services",
+          "nexus-cli::exit",
+          "nexus-cli::drive",
+          "nexus-cli::drive_mount",
+          "nexus-cli::join_short",
+          "nexus-cli::root_rotate",
+          "nexus-cli::versions",
+          "nexus-cli::upgrade",
+          "nexus-cli::web_drive",
+          "nexus-cli::share",
+          "nexus-cli::web_hardware",
+          "nexus-cli::n3_dns_diag",
+          "nexus-cli::approval",
+          "nexus-cli::web_desktop",
+          "nexus-cli::adaptive_path"
+        ]
+      },
+      "shape_key": "ea4cf7ef8982133eddb6a820995ee07dad2cb2c1aad7af8335ae6ee21c70a6f2",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "f4329783d026e36327432729077f465836ad56246e6050f4917aece8598706a2"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-testkit",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n3_dns_runtime"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-testkit"
+        ],
+        "targets": [
+          "nexus-testkit::network_runtime",
+          "nexus-testkit::n3_dns_runtime"
+        ]
+      },
+      "shape_key": "bfb0df35cfea78b272ac2b710ffadda27f71d05f70c908f731414a0aaab3ad5a",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "a8dda4d9a1744be9f08d890c693b865b37091f804f42b4564596e5846ed310b8"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "-p",
+          "nexus-testkit",
+          "--test",
+          "enrollment",
+          "--test",
+          "enrollment_runtime"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli",
+          "nexus-testkit"
+        ],
+        "targets": [
+          "nexus-cli::enrollment",
+          "nexus-testkit::enrollment_runtime"
+        ]
+      },
+      "shape_key": "e129d2548239dcf9f5faa0bfa4d7b33d8f99454fd2953441ba0fdee23b9a8d40",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "b9a4d2ff80371d846f4e06b75db0ec427d863a12fbf2beaafbde3178a76dc724"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-fabric-iroh",
+          "--test",
+          "relay"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-fabric-iroh"
+        ],
+        "targets": [
+          "nexus-fabric-iroh::relay"
+        ]
+      },
+      "shape_key": "af5d27f7ec506cc47ba8b3338673106266035b6af72a636743f7be16cd1d8174",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "58d873481e8090c9f57b49b528b1d3ef23b6281644b455ad515ef07423523fd3"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "service_health",
+          "--test",
+          "flow_diagnostics",
+          "--test",
+          "management",
+          "--test",
+          "management_settings"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::service_health",
+          "nexus-cli::flow_diagnostics",
+          "nexus-cli::management",
+          "nexus-cli::management_settings"
+        ]
+      },
+      "shape_key": "a463ed0d8c177c892888383b57f36d4a6d61792577949b569d354028788f0937",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "c2fbc503c5e713859f98ad24bf6f0672686e8fef1b13f205b43276802972aeb7"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "remote_node_management"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::remote_node_management"
+        ]
+      },
+      "shape_key": "32f04bffbc6b13771196322e3fc02aead560b11c162733c8072157c7de65a067",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "c5acbb68bf43e3edfa84d26de75188c4cbf92ff37f3d86cac3b088f5ffc5be6a"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "device_port_groups",
+          "--test",
+          "share_tcp",
+          "--test",
+          "recovery_shares"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::device_port_groups",
+          "nexus-cli::share_tcp",
+          "nexus-cli::recovery_shares"
+        ]
+      },
+      "shape_key": "7198d4e58d924cd21ae30315a722b6aad32ba3d8c33951b6052a8431be1c890c",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "34bcd072640539c362de3aaa33d54f1c05e7eae70039594ba94001ba55644911"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "app_domain_rules",
+          "--test",
+          "app_join",
+          "--test",
+          "approval_reason",
+          "--test",
+          "autostart",
+          "--test",
+          "default_outbound",
+          "--test",
+          "desktop",
+          "--test",
+          "doctor",
+          "--test",
+          "managed_node_enhancements",
+          "--test",
+          "node_host_labels",
+          "--test",
+          "recovery_readiness",
+          "--test",
+          "relay_mesh",
+          "--test",
+          "web_live"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::app_domain_rules",
+          "nexus-cli::app_join",
+          "nexus-cli::approval_reason",
+          "nexus-cli::autostart",
+          "nexus-cli::default_outbound",
+          "nexus-cli::desktop",
+          "nexus-cli::doctor",
+          "nexus-cli::managed_node_enhancements",
+          "nexus-cli::node_host_labels",
+          "nexus-cli::recovery_readiness",
+          "nexus-cli::relay_mesh",
+          "nexus-cli::web_live"
+        ]
+      },
+      "shape_key": "da113533ff616a21500712c7f461e8a1e4ae64d582a06e3cfd43239742df5abb",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "c67a22311da30d310218bf1bedc555a218124a3bf13166a083adda3d58a88df3"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-fabric-iroh",
+          "--test",
+          "connectivity"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-fabric-iroh"
+        ],
+        "targets": [
+          "nexus-fabric-iroh::connectivity"
+        ]
+      },
+      "shape_key": "708c2ad5635e2753a1e90c6f7c66deae1099cd023ffaed66cf7f9ff0f891149c",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "92bba569f00eee83dfafcd36b0cc3fddff0b47b97d8749290ed54f1cb2c4b983"
+        },
+        {
+          "filters": [],
+          "task_id": "568d54bfd213e86936b59cb5d9c893c235c96fc2555db57ecf787aec0d314cbe"
+        },
+        {
+          "filters": [],
+          "task_id": "eaf11c03239443394eac49fc89c11cfd11334bc04f99621e6e8186544f979bcc"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--bin",
+          "nexus"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": []
+      },
+      "shape_key": "a38fa9ee921a811932d8e0e61a9c41cab68d719bbd2f81899776a3db17f5b979",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "2ba79fedfa7e93059be937c5f459d929e4531f97743a787971374bb1d3e5a26d"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "ask_human"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::ask_human"
+        ]
+      },
+      "shape_key": "39a25e98b71009f0876879eea1273226a2abafed2354585d128d9cd1858e618d",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "e2837d541020ab66c1b15bcd879872c561734612e75fc79007d9d600f43c110c"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "recovery_shares_ui"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::recovery_shares_ui"
+        ]
+      },
+      "shape_key": "52fdeaea8e926511a02881ab43ce9dc36c72a273657542d1890a806c5cf17816",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "3b8567acdcad4cf38972f36d5c196b7021225e63890a54f02986ed172c5a9f81"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "agent_inbox"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::agent_inbox"
+        ]
+      },
+      "shape_key": "be63c4dccb4179d90dc3244fcac1e59df5b290b1d2900970a1213cef88ae47c5",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "7a8f9e8632484b08f5a78d4202369217c8501c347fb939cb4dbbfc3b48d208a5"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "signed_approval"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::signed_approval"
+        ]
+      },
+      "shape_key": "835fe48eca908aabe7648b085e9cf8f6114025ff84671d26b966057ad036b9b4",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "b3dbd952363a859fbcc9e24edc87eada0098bdb5a3feb46440e3d5bb1916e88f"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "phone_sensors"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::phone_sensors"
+        ]
+      },
+      "shape_key": "ca8d2d03ed7d23566647b418740f62e6070751233c7a8534bd4addfde5a8d0c9",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "c7b1d0ec874b975dcb10d833db9ee2d1a8098a86eb201e7b6ce1be76cb0f07f7"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "push_wake"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::push_wake"
+        ]
+      },
+      "shape_key": "7e947594991e817581b3a7d9e460a69bada4756ad4f9f84faa8c4f78822f9e7a",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "f6a748971fbf9875f9622fc334c9c96e55fd3ec2690584ba73daffdc1d3a309a"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-web-ssh",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "client",
+          "--test",
+          "share_ssh"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli",
+          "nexus-web-ssh"
+        ],
+        "targets": [
+          "nexus-web-ssh::client",
+          "nexus-cli::share_ssh"
+        ]
+      },
+      "shape_key": "37d2d254fe9734f83bf80f6c9610bd3365dce81be95c7320b6c283c48c03ea4e",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "442192f5ddde3e39ec0906731876a6d6b1ceb8be886bff3ece4bda6a735d7011"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--no-run",
+          "--quiet",
+          "--test",
+          "scenarios",
+          "--test",
+          "agent",
+          "--test",
+          "web",
+          "--test",
+          "services",
+          "--test",
+          "exit",
+          "--test",
+          "drive",
+          "--test",
+          "drive_mount",
+          "--test",
+          "join_short",
+          "--test",
+          "root_rotate",
+          "--test",
+          "versions",
+          "--test",
+          "upgrade",
+          "--test",
+          "web_drive",
+          "--test",
+          "share",
+          "--test",
+          "web_hardware",
+          "--test",
+          "n3_dns_diag",
+          "--test",
+          "approval",
+          "--test",
+          "web_desktop",
+          "--test",
+          "adaptive_path"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": [
+          "nexus-cli::scenarios",
+          "nexus-cli::agent",
+          "nexus-cli::web",
+          "nexus-cli::services",
+          "nexus-cli::exit",
+          "nexus-cli::drive",
+          "nexus-cli::drive_mount",
+          "nexus-cli::join_short",
+          "nexus-cli::root_rotate",
+          "nexus-cli::versions",
+          "nexus-cli::upgrade",
+          "nexus-cli::web_drive",
+          "nexus-cli::share",
+          "nexus-cli::web_hardware",
+          "nexus-cli::n3_dns_diag",
+          "nexus-cli::approval",
+          "nexus-cli::web_desktop",
+          "nexus-cli::adaptive_path"
+        ]
+      },
+      "shape_key": "272cc6521b2a8037eaa79b9ccf6de4f828498ced026a72d4e525d82a902a6ee5",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [
+            "real"
+          ],
+          "task_id": "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "scenarios",
+          "--test",
+          "agent",
+          "--test",
+          "web",
+          "--test",
+          "services",
+          "--test",
+          "exit",
+          "--test",
+          "drive",
+          "--test",
+          "drive_mount",
+          "--test",
+          "join_short",
+          "--test",
+          "root_rotate",
+          "--test",
+          "versions",
+          "--test",
+          "upgrade",
+          "--test",
+          "web_drive",
+          "--test",
+          "share",
+          "--test",
+          "web_hardware",
+          "--test",
+          "n3_dns_diag",
+          "--test",
+          "approval",
+          "--test",
+          "web_desktop",
+          "--test",
+          "adaptive_path"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": [
+          "nexus-cli::scenarios",
+          "nexus-cli::agent",
+          "nexus-cli::web",
+          "nexus-cli::services",
+          "nexus-cli::exit",
+          "nexus-cli::drive",
+          "nexus-cli::drive_mount",
+          "nexus-cli::join_short",
+          "nexus-cli::root_rotate",
+          "nexus-cli::versions",
+          "nexus-cli::upgrade",
+          "nexus-cli::web_drive",
+          "nexus-cli::share",
+          "nexus-cli::web_hardware",
+          "nexus-cli::n3_dns_diag",
+          "nexus-cli::approval",
+          "nexus-cli::web_desktop",
+          "nexus-cli::adaptive_path"
+        ]
+      },
+      "shape_key": "7dd464c7f814b366bd2292c271b6a9323321f15524b4ddf45798e473cc862a4f",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "d9610a347c73b5c136205fd2796208fc55a553cb2d4b89c52d6ba4b9e25fd52f"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--no-run",
+          "--quiet",
+          "--test",
+          "terminal",
+          "--test",
+          "ssh",
+          "--test",
+          "anchor",
+          "--test",
+          "proxy",
+          "--test",
+          "fullnode",
+          "--test",
+          "drive_sync",
+          "--test",
+          "drive_prefetch",
+          "--test",
+          "recover",
+          "--test",
+          "mcp",
+          "--test",
+          "session_restart",
+          "--test",
+          "open",
+          "--test",
+          "vault",
+          "--test",
+          "web_service",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n6_http_rewrite",
+          "--test",
+          "web_approval",
+          "--test",
+          "exit_policy"
+        ],
+        "conditional_targets": [
+          {
+            "guard": "FULLNODE nonempty",
+            "target": "fullnode"
+          }
+        ],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": [
+          "nexus-cli::terminal",
+          "nexus-cli::ssh",
+          "nexus-cli::anchor",
+          "nexus-core-proto::anchor",
+          "nexus-cli::proxy",
+          "nexus-net-core::proxy",
+          "nexus-cli::fullnode",
+          "nexus-cli::drive_sync",
+          "nexus-cli::drive_prefetch",
+          "nexus-cli::recover",
+          "nexus-cli::mcp",
+          "nexus-cli::session_restart",
+          "nexus-cli::open",
+          "nexus-cli::vault",
+          "nexus-cli::web_service",
+          "nexus-cli::network_runtime",
+          "nexus-net-core::network_runtime",
+          "nexus-testkit::network_runtime",
+          "nexus-cli::n6_http_rewrite",
+          "nexus-net-core::n6_http_rewrite",
+          "nexus-cli::web_approval",
+          "nexus-cli::exit_policy"
+        ]
+      },
+      "shape_key": "17ba690e62851938db9f3b5b32a2733b930e00ee5db42053bb8ee5fffea42ed6",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [
+            "real"
+          ],
+          "task_id": "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "terminal",
+          "--test",
+          "ssh",
+          "--test",
+          "anchor",
+          "--test",
+          "proxy",
+          "--test",
+          "fullnode",
+          "--test",
+          "drive_sync",
+          "--test",
+          "drive_prefetch",
+          "--test",
+          "recover",
+          "--test",
+          "mcp",
+          "--test",
+          "session_restart",
+          "--test",
+          "open",
+          "--test",
+          "vault",
+          "--test",
+          "web_service",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n6_http_rewrite",
+          "--test",
+          "web_approval",
+          "--test",
+          "exit_policy"
+        ],
+        "conditional_targets": [
+          {
+            "guard": "FULLNODE nonempty",
+            "target": "fullnode"
+          }
+        ],
+        "features": [],
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "targets": [
+          "nexus-cli::terminal",
+          "nexus-cli::ssh",
+          "nexus-cli::anchor",
+          "nexus-core-proto::anchor",
+          "nexus-cli::proxy",
+          "nexus-net-core::proxy",
+          "nexus-cli::fullnode",
+          "nexus-cli::drive_sync",
+          "nexus-cli::drive_prefetch",
+          "nexus-cli::recover",
+          "nexus-cli::mcp",
+          "nexus-cli::session_restart",
+          "nexus-cli::open",
+          "nexus-cli::vault",
+          "nexus-cli::web_service",
+          "nexus-cli::network_runtime",
+          "nexus-net-core::network_runtime",
+          "nexus-testkit::network_runtime",
+          "nexus-cli::n6_http_rewrite",
+          "nexus-net-core::n6_http_rewrite",
+          "nexus-cli::web_approval",
+          "nexus-cli::exit_policy"
+        ]
+      },
+      "shape_key": "3fe50f424a8d9dacc951ad7255f5d043235948fd55fab743e2c36f3de933971a",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "1e0cfb41a53c148a8cf643d2448b2dfcccb13b6b29348a617f4a9d06e3a989b0"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "drive_delivery"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": [
+          "nexus-cli::drive_delivery"
+        ]
+      },
+      "shape_key": "6cf1c87299dd689044945d4c598d73f8eb9247cc8d5529744fe356b227ddc626",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "3fa81fb14e6fc7efee477807332ba45e1836f7c6b08e16fe10e9812f38d1b1f0"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-fabric-iroh",
+          "--example",
+          "local_relay"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-fabric-iroh"
+        ],
+        "targets": []
+      },
+      "shape_key": "2505ecb7e1788d498814a2523782f70f16436fcdbebce8d304980cfdb3692a2e",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    },
+    {
+      "references": [
+        {
+          "filters": [],
+          "task_id": "fd111ff0c10b3293dbf898db82bca41b55bbed00e77c789861359519b9d707c5"
+        }
+      ],
+      "shape": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "-p",
+          "nexus-cli",
+          "--lib",
+          "--no-run",
+          "--message-format=json"
+        ],
+        "conditional_targets": [],
+        "features": [],
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "targets": []
+      },
+      "shape_key": "707e20ee4155f7c515f9f9b866aa7481660760510358521de43a1418fc64e760",
+      "state": "UNPROVEN_RUNTIME_CONTEXT"
+    }
+  ],
+  "optimization_enabled": false,
+  "overlap_candidates": [
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::adaptive_path"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::agent"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::anchor"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::approval"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::drive"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::drive_mount"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::drive_prefetch"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::drive_sync"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::exit"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::exit_policy"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::fullnode"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::join_short"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::mcp"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::n3_dns_diag"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::n6_http_rewrite"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::network_runtime"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::open"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::proxy"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::recover"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::root_rotate"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::scenarios"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::services"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::session_restart"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::share"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::terminal"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::upgrade"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::vault"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::versions"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::web"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::web_approval"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::web_desktop"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::web_drive"
+    },
+    {
+      "real": [
+        "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::web_hardware"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-cli::web_service"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-core-proto::anchor"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-net-core::n6_http_rewrite"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-net-core::network_runtime"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-net-core::proxy"
+    },
+    {
+      "real": [
+        "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      ],
+      "reason": "same qualified target only; original Cargo invocations differ; producer compatibility proof required",
+      "sim": [
+        "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e"
+      ],
+      "state": "UNPROVEN",
+      "target": "nexus-testkit::network_runtime"
+    }
+  ],
+  "packages": {
+    "nexus-android": {
+      "manifest": "crates/nexus-android/Cargo.toml",
+      "sha256": "771a634783362914f4ec80841a69c3f96456340ef38e7df4e74c562885379092"
+    },
+    "nexus-cli": {
+      "manifest": "crates/nexus-cli/Cargo.toml",
+      "sha256": "0d04d434435902df7d999536c91d42d0b363708084eba0d55d6135a5b547bc5b"
+    },
+    "nexus-core-proto": {
+      "manifest": "crates/nexus-core-proto/Cargo.toml",
+      "sha256": "d8197f59cff529d2e07e31c4c29363141fdba27a8ecce1685405d6712ca4494f"
+    },
+    "nexus-dataplane": {
+      "manifest": "crates/nexus-dataplane/Cargo.toml",
+      "sha256": "7a44dfcb83e73505da358644a90f2ea0483d5d96b25ae76bb2ad557792c9c024"
+    },
+    "nexus-drive-core": {
+      "manifest": "crates/nexus-drive-core/Cargo.toml",
+      "sha256": "58b516bd5c28cd51bdb5d3f4080b15fffacec56dc02ee5f4495d240b63e4672e"
+    },
+    "nexus-fabric": {
+      "manifest": "crates/nexus-fabric/Cargo.toml",
+      "sha256": "3d4aca7c400e48449d4f9a16904e9aecb563d80978fccdeaf122edbe340d4546"
+    },
+    "nexus-fabric-iroh": {
+      "manifest": "crates/nexus-fabric-iroh/Cargo.toml",
+      "sha256": "3db2d7bd61b018e89f3187f760ea430b2c7f626f2e1574c8d6695790a7260f46"
+    },
+    "nexus-fabric-sim": {
+      "manifest": "crates/nexus-fabric-sim/Cargo.toml",
+      "sha256": "a0f8db67abef705745151f22727da73f011295bc2a45b6edebf49803f8e528b5"
+    },
+    "nexus-mesh": {
+      "manifest": "crates/nexus-mesh/Cargo.toml",
+      "sha256": "ee3a95e3f9d3a3a6e02b58769a3330389c9d656f47afda1859d25775110eb7a6"
+    },
+    "nexus-mesh-core": {
+      "manifest": "crates/nexus-mesh-core/Cargo.toml",
+      "sha256": "f81e1e118e7ace8bce77d9a59442eb2f456f49ef8e0501f48e50dbc98cd264fe"
+    },
+    "nexus-mobile-core": {
+      "manifest": "crates/nexus-mobile-core/Cargo.toml",
+      "sha256": "7a2da20c84ad68e492ac0689e29821dad85a89632f475ce7c74c7922cc84933f"
+    },
+    "nexus-net-core": {
+      "manifest": "crates/nexus-net-core/Cargo.toml",
+      "sha256": "408bfdf8172c58f67c6a4c1197013eab6c2369e2de7a2dab953e617e8a456773"
+    },
+    "nexus-proxy": {
+      "manifest": "crates/nexus-proxy/Cargo.toml",
+      "sha256": "20928d522943405ae25a17141f6ffc9af2a9ab2f8752ae572b2d4ee4db55dde4"
+    },
+    "nexus-proxy-core": {
+      "manifest": "crates/nexus-proxy-core/Cargo.toml",
+      "sha256": "09d13d8ac0dcc26865a1262c53622a53aa81e615d7bae3219bcf9e04ff225ea7"
+    },
+    "nexus-runtime": {
+      "manifest": "crates/nexus-runtime/Cargo.toml",
+      "sha256": "0c843b3e406883b5c02af8320a83fadac12b9a1a578a594cbd37455276a917d8"
+    },
+    "nexus-sys": {
+      "manifest": "crates/nexus-sys/Cargo.toml",
+      "sha256": "9b3477f4c615f506824f2ecb323f433eb89453daef1508811997052b326a8743"
+    },
+    "nexus-sys-real": {
+      "manifest": "crates/nexus-sys-real/Cargo.toml",
+      "sha256": "b0360b052aaa5982a2808129ae5b04b140aac5cd79aec4a1710fe255f37fe232"
+    },
+    "nexus-sys-sim": {
+      "manifest": "crates/nexus-sys-sim/Cargo.toml",
+      "sha256": "a82cd9a1064a08877129d90b2aab8b6449175d0e26bf0029149f8c15fd0a8083"
+    },
+    "nexus-term-proto": {
+      "manifest": "crates/nexus-term-proto/Cargo.toml",
+      "sha256": "4fbf00f1ea591883544826c52ca2d66c16dad5992088521ab8e71597a378e979"
+    },
+    "nexus-testkit": {
+      "manifest": "crates/nexus-testkit/Cargo.toml",
+      "sha256": "746484eb2ee97fe8871f840fcad9f7936982480271c4e46bd4245c709ec95f60"
+    },
+    "nexus-web": {
+      "manifest": "crates/nexus-web/Cargo.toml",
+      "sha256": "ce2742d4ee0c2eb3ef7d6b990e6a07430254719a50a254d7162b6a20dba4dbfd"
+    },
+    "nexus-web-core": {
+      "manifest": "crates/nexus-web-core/Cargo.toml",
+      "sha256": "0a14963584e74cf4cf16f2d1134c0c78970bb576440cd6377f8cc876b8cac956"
+    },
+    "nexus-web-ssh": {
+      "manifest": "crates/nexus-web-ssh/Cargo.toml",
+      "sha256": "0245fae7f06a1f2838b49081a29f5d19a0efca9a40fb55cd1b5ae5604278332d"
+    },
+    "nexus-wire": {
+      "manifest": "crates/nexus-wire/Cargo.toml",
+      "sha256": "b2ef78cb15316eaa9ab50a062bbf49f6ff82d97836da3a16395abe3ddf271733"
+    }
+  },
+  "reference_dag": {
+    "edges": [
+      {
+        "from": "f86e954be65f0a483695cba957eaeeecde8c79155f7e1c94cc64a458dbafcd99",
+        "kind": "reference_shard_order",
+        "to": "abe7ab86c9a039b14bf34f601e1cc75bbf8cbcf28aa17965b1eeebce60f13a59"
+      },
+      {
+        "from": "abe7ab86c9a039b14bf34f601e1cc75bbf8cbcf28aa17965b1eeebce60f13a59",
+        "kind": "reference_shard_order",
+        "to": "3031561d979c84183945803c2965ea88845bfc51d5913389534dc549f1535bb2"
+      },
+      {
+        "from": "3031561d979c84183945803c2965ea88845bfc51d5913389534dc549f1535bb2",
+        "kind": "reference_shard_order",
+        "to": "9a500fc74e841d121c2cb465b3e119b3d19f3c8b24ee52c7d00d7cc081a8989e"
+      },
+      {
+        "from": "8c8a4fbe8a10cc2dde641c3ee19d97f758880f341ba3b6a26e45e331439e7f7b",
+        "kind": "reference_shard_order",
+        "to": "a28f972dac1cc33329b491612a3f0de36a75692861ccdd70d7270c388d00ee77"
+      },
+      {
+        "from": "1648ca5eddf187769f63a235e5f82d06125905f5aabba0ae41a973a59ee8d5e2",
+        "kind": "reference_shard_order",
+        "to": "9fe014a9a44148f88dd09dffb596965b1f86ab998e88c0078d78270a6235ee56"
+      },
+      {
+        "from": "9fe014a9a44148f88dd09dffb596965b1f86ab998e88c0078d78270a6235ee56",
+        "kind": "reference_shard_order",
+        "to": "579925f30e12c375f22163f796a1299887670be7644b74f10541d1bec090942f"
+      },
+      {
+        "from": "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e",
+        "kind": "reference_shard_order",
+        "to": "f4329783d026e36327432729077f465836ad56246e6050f4917aece8598706a2"
+      },
+      {
+        "from": "a8dda4d9a1744be9f08d890c693b865b37091f804f42b4564596e5846ed310b8",
+        "kind": "reference_shard_order",
+        "to": "b9a4d2ff80371d846f4e06b75db0ec427d863a12fbf2beaafbde3178a76dc724"
+      },
+      {
+        "from": "b9a4d2ff80371d846f4e06b75db0ec427d863a12fbf2beaafbde3178a76dc724",
+        "kind": "reference_shard_order",
+        "to": "58d873481e8090c9f57b49b528b1d3ef23b6281644b455ad515ef07423523fd3"
+      },
+      {
+        "from": "58d873481e8090c9f57b49b528b1d3ef23b6281644b455ad515ef07423523fd3",
+        "kind": "reference_shard_order",
+        "to": "c2fbc503c5e713859f98ad24bf6f0672686e8fef1b13f205b43276802972aeb7"
+      },
+      {
+        "from": "c2fbc503c5e713859f98ad24bf6f0672686e8fef1b13f205b43276802972aeb7",
+        "kind": "reference_shard_order",
+        "to": "c5acbb68bf43e3edfa84d26de75188c4cbf92ff37f3d86cac3b088f5ffc5be6a"
+      },
+      {
+        "from": "34bcd072640539c362de3aaa33d54f1c05e7eae70039594ba94001ba55644911",
+        "kind": "reference_shard_order",
+        "to": "c67a22311da30d310218bf1bedc555a218124a3bf13166a083adda3d58a88df3"
+      },
+      {
+        "from": "c67a22311da30d310218bf1bedc555a218124a3bf13166a083adda3d58a88df3",
+        "kind": "reference_shard_order",
+        "to": "92bba569f00eee83dfafcd36b0cc3fddff0b47b97d8749290ed54f1cb2c4b983"
+      },
+      {
+        "from": "92bba569f00eee83dfafcd36b0cc3fddff0b47b97d8749290ed54f1cb2c4b983",
+        "kind": "reference_shard_order",
+        "to": "83dce7844a857ef060e08ebc9759dcdd72bb737d628b89cd569730a2025196af"
+      },
+      {
+        "from": "83dce7844a857ef060e08ebc9759dcdd72bb737d628b89cd569730a2025196af",
+        "kind": "reference_shard_order",
+        "to": "2ba79fedfa7e93059be937c5f459d929e4531f97743a787971374bb1d3e5a26d"
+      },
+      {
+        "from": "2ba79fedfa7e93059be937c5f459d929e4531f97743a787971374bb1d3e5a26d",
+        "kind": "reference_shard_order",
+        "to": "e2837d541020ab66c1b15bcd879872c561734612e75fc79007d9d600f43c110c"
+      },
+      {
+        "from": "3b8567acdcad4cf38972f36d5c196b7021225e63890a54f02986ed172c5a9f81",
+        "kind": "reference_shard_order",
+        "to": "7a8f9e8632484b08f5a78d4202369217c8501c347fb939cb4dbbfc3b48d208a5"
+      },
+      {
+        "from": "7a8f9e8632484b08f5a78d4202369217c8501c347fb939cb4dbbfc3b48d208a5",
+        "kind": "reference_shard_order",
+        "to": "b3dbd952363a859fbcc9e24edc87eada0098bdb5a3feb46440e3d5bb1916e88f"
+      },
+      {
+        "from": "b3dbd952363a859fbcc9e24edc87eada0098bdb5a3feb46440e3d5bb1916e88f",
+        "kind": "reference_shard_order",
+        "to": "c7b1d0ec874b975dcb10d833db9ee2d1a8098a86eb201e7b6ce1be76cb0f07f7"
+      },
+      {
+        "from": "c7b1d0ec874b975dcb10d833db9ee2d1a8098a86eb201e7b6ce1be76cb0f07f7",
+        "kind": "reference_shard_order",
+        "to": "f6a748971fbf9875f9622fc334c9c96e55fd3ec2690584ba73daffdc1d3a309a"
+      },
+      {
+        "from": "442192f5ddde3e39ec0906731876a6d6b1ceb8be886bff3ece4bda6a735d7011",
+        "kind": "reference_shard_order",
+        "to": "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c"
+      },
+      {
+        "from": "d9610a347c73b5c136205fd2796208fc55a553cb2d4b89c52d6ba4b9e25fd52f",
+        "kind": "reference_shard_order",
+        "to": "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382"
+      },
+      {
+        "from": "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382",
+        "kind": "reference_shard_order",
+        "to": "1e0cfb41a53c148a8cf643d2448b2dfcccb13b6b29348a617f4a9d06e3a989b0"
+      },
+      {
+        "from": "1e0cfb41a53c148a8cf643d2448b2dfcccb13b6b29348a617f4a9d06e3a989b0",
+        "kind": "reference_shard_order",
+        "to": "568d54bfd213e86936b59cb5d9c893c235c96fc2555db57ecf787aec0d314cbe"
+      },
+      {
+        "from": "568d54bfd213e86936b59cb5d9c893c235c96fc2555db57ecf787aec0d314cbe",
+        "kind": "reference_shard_order",
+        "to": "199682ab005df62f4f8d81953ae29f6df170af6dc6ca9e0cd10ca133448c7d33"
+      },
+      {
+        "from": "eaf11c03239443394eac49fc89c11cfd11334bc04f99621e6e8186544f979bcc",
+        "kind": "reference_shard_order",
+        "to": "372d79a7234f01b79b809d98f56ae2d07af096b14b5a9c6a9c78cc4b2c1f3444"
+      },
+      {
+        "from": "372d79a7234f01b79b809d98f56ae2d07af096b14b5a9c6a9c78cc4b2c1f3444",
+        "kind": "reference_shard_order",
+        "to": "38f6e541babb9a3deb5e9457d96eea4c190d1c44964f2752d2317aaa30550c81"
+      },
+      {
+        "from": "38f6e541babb9a3deb5e9457d96eea4c190d1c44964f2752d2317aaa30550c81",
+        "kind": "reference_shard_order",
+        "to": "de06b9bce05076598e110c9286877af459458ee9a6ced1c238d41c6d3c7be6da"
+      },
+      {
+        "from": "de06b9bce05076598e110c9286877af459458ee9a6ced1c238d41c6d3c7be6da",
+        "kind": "reference_shard_order",
+        "to": "3fa81fb14e6fc7efee477807332ba45e1836f7c6b08e16fe10e9812f38d1b1f0"
+      },
+      {
+        "from": "3fa81fb14e6fc7efee477807332ba45e1836f7c6b08e16fe10e9812f38d1b1f0",
+        "kind": "reference_shard_order",
+        "to": "6dcdf8059c95a5526ccf263b30b5afeb6f7731e0ee9133925fa5be9931a0c6f0"
+      },
+      {
+        "from": "6dcdf8059c95a5526ccf263b30b5afeb6f7731e0ee9133925fa5be9931a0c6f0",
+        "kind": "reference_shard_order",
+        "to": "57d7e52fe08113aa4e11d55bfcfec1c08b92427abc81285d3f4249ea955fedba"
+      },
+      {
+        "from": "57d7e52fe08113aa4e11d55bfcfec1c08b92427abc81285d3f4249ea955fedba",
+        "kind": "reference_shard_order",
+        "to": "fd111ff0c10b3293dbf898db82bca41b55bbed00e77c789861359519b9d707c5"
+      },
+      {
+        "from": "fd111ff0c10b3293dbf898db82bca41b55bbed00e77c789861359519b9d707c5",
+        "kind": "reference_shard_order",
+        "to": "96d1544ea344820eea66ddc39360e7e25dc51b0128423134b92582e539170e2a"
+      },
+      {
+        "from": "96d1544ea344820eea66ddc39360e7e25dc51b0128423134b92582e539170e2a",
+        "kind": "reference_shard_order",
+        "to": "5cb3e01b5ab1092e08c3c08d6e1567980593bccd0d2917a8861f75787cd75930"
+      }
+    ],
+    "nodes": [
+      "f86e954be65f0a483695cba957eaeeecde8c79155f7e1c94cc64a458dbafcd99",
+      "abe7ab86c9a039b14bf34f601e1cc75bbf8cbcf28aa17965b1eeebce60f13a59",
+      "3031561d979c84183945803c2965ea88845bfc51d5913389534dc549f1535bb2",
+      "9a500fc74e841d121c2cb465b3e119b3d19f3c8b24ee52c7d00d7cc081a8989e",
+      "8c8a4fbe8a10cc2dde641c3ee19d97f758880f341ba3b6a26e45e331439e7f7b",
+      "a28f972dac1cc33329b491612a3f0de36a75692861ccdd70d7270c388d00ee77",
+      "1648ca5eddf187769f63a235e5f82d06125905f5aabba0ae41a973a59ee8d5e2",
+      "9fe014a9a44148f88dd09dffb596965b1f86ab998e88c0078d78270a6235ee56",
+      "579925f30e12c375f22163f796a1299887670be7644b74f10541d1bec090942f",
+      "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e",
+      "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77",
+      "f4329783d026e36327432729077f465836ad56246e6050f4917aece8598706a2",
+      "a8dda4d9a1744be9f08d890c693b865b37091f804f42b4564596e5846ed310b8",
+      "b9a4d2ff80371d846f4e06b75db0ec427d863a12fbf2beaafbde3178a76dc724",
+      "58d873481e8090c9f57b49b528b1d3ef23b6281644b455ad515ef07423523fd3",
+      "c2fbc503c5e713859f98ad24bf6f0672686e8fef1b13f205b43276802972aeb7",
+      "c5acbb68bf43e3edfa84d26de75188c4cbf92ff37f3d86cac3b088f5ffc5be6a",
+      "34bcd072640539c362de3aaa33d54f1c05e7eae70039594ba94001ba55644911",
+      "c67a22311da30d310218bf1bedc555a218124a3bf13166a083adda3d58a88df3",
+      "92bba569f00eee83dfafcd36b0cc3fddff0b47b97d8749290ed54f1cb2c4b983",
+      "83dce7844a857ef060e08ebc9759dcdd72bb737d628b89cd569730a2025196af",
+      "2ba79fedfa7e93059be937c5f459d929e4531f97743a787971374bb1d3e5a26d",
+      "e2837d541020ab66c1b15bcd879872c561734612e75fc79007d9d600f43c110c",
+      "3b8567acdcad4cf38972f36d5c196b7021225e63890a54f02986ed172c5a9f81",
+      "7a8f9e8632484b08f5a78d4202369217c8501c347fb939cb4dbbfc3b48d208a5",
+      "b3dbd952363a859fbcc9e24edc87eada0098bdb5a3feb46440e3d5bb1916e88f",
+      "c7b1d0ec874b975dcb10d833db9ee2d1a8098a86eb201e7b6ce1be76cb0f07f7",
+      "f6a748971fbf9875f9622fc334c9c96e55fd3ec2690584ba73daffdc1d3a309a",
+      "442192f5ddde3e39ec0906731876a6d6b1ceb8be886bff3ece4bda6a735d7011",
+      "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c",
+      "d9610a347c73b5c136205fd2796208fc55a553cb2d4b89c52d6ba4b9e25fd52f",
+      "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382",
+      "1e0cfb41a53c148a8cf643d2448b2dfcccb13b6b29348a617f4a9d06e3a989b0",
+      "568d54bfd213e86936b59cb5d9c893c235c96fc2555db57ecf787aec0d314cbe",
+      "199682ab005df62f4f8d81953ae29f6df170af6dc6ca9e0cd10ca133448c7d33",
+      "eaf11c03239443394eac49fc89c11cfd11334bc04f99621e6e8186544f979bcc",
+      "372d79a7234f01b79b809d98f56ae2d07af096b14b5a9c6a9c78cc4b2c1f3444",
+      "38f6e541babb9a3deb5e9457d96eea4c190d1c44964f2752d2317aaa30550c81",
+      "de06b9bce05076598e110c9286877af459458ee9a6ced1c238d41c6d3c7be6da",
+      "3fa81fb14e6fc7efee477807332ba45e1836f7c6b08e16fe10e9812f38d1b1f0",
+      "6dcdf8059c95a5526ccf263b30b5afeb6f7731e0ee9133925fa5be9931a0c6f0",
+      "57d7e52fe08113aa4e11d55bfcfec1c08b92427abc81285d3f4249ea955fedba",
+      "fd111ff0c10b3293dbf898db82bca41b55bbed00e77c789861359519b9d707c5",
+      "96d1544ea344820eea66ddc39360e7e25dc51b0128423134b92582e539170e2a",
+      "5cb3e01b5ab1092e08c3c08d6e1567980593bccd0d2917a8861f75787cd75930"
+    ]
+  },
+  "schema": 1,
+  "selector_arrays": {
+    "L2_SIM_A": [
+      "scenarios",
+      "agent",
+      "anchor",
+      "proxy",
+      "fullnode",
+      "drive_sync",
+      "drive_prefetch",
+      "recover",
+      "mcp",
+      "session_restart",
+      "open",
+      "vault",
+      "web_service",
+      "network_runtime",
+      "n6_http_rewrite",
+      "web_approval",
+      "exit_policy"
+    ],
+    "L2_SIM_B": [
+      "terminal",
+      "web",
+      "services",
+      "exit",
+      "drive",
+      "drive_mount",
+      "join_short",
+      "root_rotate",
+      "versions",
+      "upgrade",
+      "web_drive",
+      "share",
+      "web_hardware",
+      "n3_dns_diag",
+      "approval",
+      "web_desktop",
+      "adaptive_path"
+    ],
+    "L3_REAL_A": [
+      "scenarios",
+      "agent",
+      "web",
+      "services",
+      "exit",
+      "drive",
+      "drive_mount",
+      "join_short",
+      "root_rotate",
+      "versions",
+      "upgrade",
+      "web_drive",
+      "share",
+      "web_hardware",
+      "n3_dns_diag",
+      "approval",
+      "web_desktop",
+      "adaptive_path"
+    ],
+    "L3_REAL_B": [
+      "terminal",
+      "ssh",
+      "anchor",
+      "proxy",
+      "fullnode",
+      "drive_sync",
+      "drive_prefetch",
+      "recover",
+      "mcp",
+      "session_restart",
+      "open",
+      "vault",
+      "web_service",
+      "network_runtime",
+      "n6_http_rewrite",
+      "web_approval",
+      "exit_policy"
+    ]
+  },
+  "source": {
+    "ci_sha256": "fded782fe2590aab6e3ea2ec4a7399abc8dd2a7448ec21d00f803a7de0735bda",
+    "commit": "2690d368f83e648a0ab8fc4b377b561829523dec",
+    "shards_sha256": "4a0fcec8c482daf8f0ef15948ab45e9180347ac127d612cde4b292ad6feda0c6",
+    "tree": "e71a1750ac303c392f7a3420e20eeed4d0a309c0",
+    "workspace_manifest_sha256": "3014f565676b6188b1959ca192be6e5d0264695d989b49debf6959b17775cc99"
+  },
+  "tasks": [
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "f86e954be65f0a483695cba957eaeeecde8c79155f7e1c94cc64a458dbafcd99",
+      "mode": "opaque",
+      "name": "L0 结构、追溯、许可证",
+      "raw_command": "python3 tools/check.py",
+      "risk": "opaque",
+      "shard": "l0",
+      "source_line": 47
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "abe7ab86c9a039b14bf34f601e1cc75bbf8cbcf28aa17965b1eeebce60f13a59",
+      "mode": "opaque",
+      "name": "L0 检查脚本自检",
+      "raw_command": "python3 tools/check.py --self-test",
+      "risk": "opaque",
+      "shard": "l0",
+      "source_line": 48
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "clippy",
+          "--all-targets",
+          "--quiet"
+        ],
+        "command": "clippy",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [
+          "-D",
+          "warnings"
+        ],
+        "no_run": false,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "3031561d979c84183945803c2965ea88845bfc51d5913389534dc549f1535bb2",
+      "mode": "compile_check",
+      "name": "L0 clippy",
+      "raw_command": "cargo clippy --all-targets --quiet -- -D warnings",
+      "risk": "opaque",
+      "shard": "l0",
+      "source_line": 50
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "env",
+          "CARGO_TARGET_DIR=target/vendor-iroh",
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "--manifest-path",
+          "vendor/iroh/Cargo.toml",
+          "--lib",
+          "socket::biased_rtt_path_selector::"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": true,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "9a500fc74e841d121c2cb465b3e119b3d19f3c8b24ee52c7d00d7cc081a8989e",
+      "mode": "execute",
+      "name": "vendor iroh 路径选择单测",
+      "raw_command": "env CARGO_TARGET_DIR=target/vendor-iroh cargo test --locked --quiet --manifest-path vendor/iroh/Cargo.toml --lib socket::biased_rtt_path_selector::",
+      "risk": "opaque",
+      "shard": "l0",
+      "source_line": 51
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--bin",
+          "nexus"
+        ],
+        "command": "build",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "8c8a4fbe8a10cc2dde641c3ee19d97f758880f341ba3b6a26e45e331439e7f7b",
+      "mode": "build",
+      "name": "构建运行二进制",
+      "raw_command": "cargo build --quiet -p nexus-cli --bin nexus",
+      "risk": "opaque",
+      "shard": "build",
+      "source_line": 55
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--no-run",
+          "--quiet"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": true,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "a28f972dac1cc33329b491612a3f0de36a75692861ccdd70d7270c388d00ee77",
+      "mode": "build",
+      "name": "编译测试",
+      "raw_command": "cargo test --no-run --quiet",
+      "risk": "opaque",
+      "shard": "build",
+      "source_line": 57
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-core-proto",
+          "-p",
+          "nexus-wire",
+          "-p",
+          "nexus-term-proto",
+          "-p",
+          "nexus-net-core",
+          "-p",
+          "nexus-mesh-core",
+          "-p",
+          "nexus-mesh",
+          "-p",
+          "nexus-proxy-core",
+          "-p",
+          "nexus-proxy",
+          "-p",
+          "nexus-dataplane",
+          "--features",
+          "nexus-proxy/insecure-dns-lab,nexus-dataplane/insecure-dataplane-lab",
+          "-p",
+          "nexus-mobile-core",
+          "-p",
+          "nexus-drive-core",
+          "-p",
+          "nexus-sys-sim",
+          "-p",
+          "nexus-web-core"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [
+          "nexus-proxy/insecure-dns-lab",
+          "nexus-dataplane/insecure-dataplane-lab"
+        ],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-web-core",
+          "nexus-wire"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "1648ca5eddf187769f63a235e5f82d06125905f5aabba0ae41a973a59ee8d5e2",
+      "mode": "execute",
+      "name": "L1 纯逻辑",
+      "raw_command": "cargo test --quiet -p nexus-core-proto -p nexus-wire -p nexus-term-proto -p nexus-net-core -p nexus-mesh-core -p nexus-mesh -p nexus-proxy-core -p nexus-proxy -p nexus-dataplane --features nexus-proxy/insecure-dns-lab,nexus-dataplane/insecure-dataplane-lab -p nexus-mobile-core -p nexus-drive-core -p nexus-sys-sim -p nexus-web-core",
+      "risk": "opaque",
+      "shard": "l1-core",
+      "source_line": 59
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "unified_route_preview"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::unified_route_preview"
+        ],
+        "test_selectors": [
+          "unified_route_preview"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "9fe014a9a44148f88dd09dffb596965b1f86ab998e88c0078d78270a6235ee56",
+      "mode": "execute",
+      "name": "统一分流预览",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test unified_route_preview",
+      "risk": "opaque",
+      "shard": "l1-core",
+      "source_line": 60
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "-p",
+          "nexus-runtime",
+          "-p",
+          "nexus-fabric-iroh",
+          "--lib",
+          "--bins"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli",
+          "nexus-fabric-iroh",
+          "nexus-runtime"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "579925f30e12c375f22163f796a1299887670be7644b74f10541d1bec090942f",
+      "mode": "execute",
+      "name": "L1 命令行与运行时单元",
+      "raw_command": "cargo test --quiet -p nexus-cli -p nexus-runtime -p nexus-fabric-iroh --lib --bins",
+      "risk": "opaque",
+      "shard": "l1-core",
+      "source_line": 61
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "scenarios",
+          "--test",
+          "agent",
+          "--test",
+          "anchor",
+          "--test",
+          "proxy",
+          "--test",
+          "fullnode",
+          "--test",
+          "drive_sync",
+          "--test",
+          "drive_prefetch",
+          "--test",
+          "recover",
+          "--test",
+          "mcp",
+          "--test",
+          "session_restart",
+          "--test",
+          "open",
+          "--test",
+          "vault",
+          "--test",
+          "web_service",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n6_http_rewrite",
+          "--test",
+          "web_approval",
+          "--test",
+          "exit_policy"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [
+          "sim"
+        ],
+        "no_run": false,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::scenarios",
+          "nexus-cli::agent",
+          "nexus-cli::anchor",
+          "nexus-core-proto::anchor",
+          "nexus-cli::proxy",
+          "nexus-net-core::proxy",
+          "nexus-cli::fullnode",
+          "nexus-cli::drive_sync",
+          "nexus-cli::drive_prefetch",
+          "nexus-cli::recover",
+          "nexus-cli::mcp",
+          "nexus-cli::session_restart",
+          "nexus-cli::open",
+          "nexus-cli::vault",
+          "nexus-cli::web_service",
+          "nexus-cli::network_runtime",
+          "nexus-net-core::network_runtime",
+          "nexus-testkit::network_runtime",
+          "nexus-cli::n6_http_rewrite",
+          "nexus-net-core::n6_http_rewrite",
+          "nexus-cli::web_approval",
+          "nexus-cli::exit_policy"
+        ],
+        "test_selectors": [
+          "scenarios",
+          "agent",
+          "anchor",
+          "proxy",
+          "fullnode",
+          "drive_sync",
+          "drive_prefetch",
+          "recover",
+          "mcp",
+          "session_restart",
+          "open",
+          "vault",
+          "web_service",
+          "network_runtime",
+          "n6_http_rewrite",
+          "web_approval",
+          "exit_policy"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "59521efedc814d6b4af73921644399cef68fd6ea9572972afc73c20155a19a1e",
+      "mode": "execute",
+      "name": "L2 仿真场景 A",
+      "raw_command": "cargo test --quiet \"${L2_SIM_A[@]}\" -- sim",
+      "risk": "simulation",
+      "shard": "l2-sim-a",
+      "source_line": 64
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "terminal",
+          "--test",
+          "web",
+          "--test",
+          "services",
+          "--test",
+          "exit",
+          "--test",
+          "drive",
+          "--test",
+          "drive_mount",
+          "--test",
+          "join_short",
+          "--test",
+          "root_rotate",
+          "--test",
+          "versions",
+          "--test",
+          "upgrade",
+          "--test",
+          "web_drive",
+          "--test",
+          "share",
+          "--test",
+          "web_hardware",
+          "--test",
+          "n3_dns_diag",
+          "--test",
+          "approval",
+          "--test",
+          "web_desktop",
+          "--test",
+          "adaptive_path"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [
+          "sim"
+        ],
+        "no_run": false,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::terminal",
+          "nexus-cli::web",
+          "nexus-cli::services",
+          "nexus-cli::exit",
+          "nexus-cli::drive",
+          "nexus-cli::drive_mount",
+          "nexus-cli::join_short",
+          "nexus-cli::root_rotate",
+          "nexus-cli::versions",
+          "nexus-cli::upgrade",
+          "nexus-cli::web_drive",
+          "nexus-cli::share",
+          "nexus-cli::web_hardware",
+          "nexus-cli::n3_dns_diag",
+          "nexus-cli::approval",
+          "nexus-cli::web_desktop",
+          "nexus-cli::adaptive_path"
+        ],
+        "test_selectors": [
+          "terminal",
+          "web",
+          "services",
+          "exit",
+          "drive",
+          "drive_mount",
+          "join_short",
+          "root_rotate",
+          "versions",
+          "upgrade",
+          "web_drive",
+          "share",
+          "web_hardware",
+          "n3_dns_diag",
+          "approval",
+          "web_desktop",
+          "adaptive_path"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "a3ff451d9997d56d170f7c539b4d655bd3fbf461c8475e0003fb3c4668716e77",
+      "mode": "execute",
+      "name": "L2 仿真场景 B",
+      "raw_command": "cargo test --quiet \"${L2_SIM_B[@]}\" -- sim",
+      "risk": "simulation",
+      "shard": "l2-sim-b",
+      "source_line": 65
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-testkit",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n3_dns_runtime"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-testkit"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-testkit::network_runtime",
+          "nexus-testkit::n3_dns_runtime"
+        ],
+        "test_selectors": [
+          "network_runtime",
+          "n3_dns_runtime"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "f4329783d026e36327432729077f465836ad56246e6050f4917aece8598706a2",
+      "mode": "execute",
+      "name": "L2 运行时网络（出口 UDP、DNS）",
+      "raw_command": "cargo test --quiet -p nexus-testkit --test network_runtime --test n3_dns_runtime",
+      "risk": "simulation",
+      "shard": "l2-sim-a",
+      "source_line": 67
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "-p",
+          "nexus-testkit",
+          "--test",
+          "enrollment",
+          "--test",
+          "enrollment_runtime"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli",
+          "nexus-testkit"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::enrollment",
+          "nexus-testkit::enrollment_runtime"
+        ],
+        "test_selectors": [
+          "enrollment",
+          "enrollment_runtime"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "a8dda4d9a1744be9f08d890c693b865b37091f804f42b4564596e5846ed310b8",
+      "mode": "execute",
+      "name": "设备审批入网与发现服务",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli -p nexus-testkit --test enrollment --test enrollment_runtime",
+      "risk": "network",
+      "shard": "l3-core-a",
+      "source_line": 96
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "-p",
+          "nexus-fabric-iroh",
+          "--test",
+          "relay"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-fabric-iroh"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-fabric-iroh::relay"
+        ],
+        "test_selectors": [
+          "relay"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "b9a4d2ff80371d846f4e06b75db0ec427d863a12fbf2beaafbde3178a76dc724",
+      "mode": "execute",
+      "name": "L3 本机中继",
+      "raw_command": "cargo test --quiet -p nexus-fabric-iroh --test relay",
+      "risk": "network",
+      "shard": "l3-core-a",
+      "source_line": 97
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "service_health",
+          "--test",
+          "flow_diagnostics",
+          "--test",
+          "management",
+          "--test",
+          "management_settings"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::service_health",
+          "nexus-cli::flow_diagnostics",
+          "nexus-cli::management",
+          "nexus-cli::management_settings"
+        ],
+        "test_selectors": [
+          "service_health",
+          "flow_diagnostics",
+          "management",
+          "management_settings"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "58d873481e8090c9f57b49b528b1d3ef23b6281644b455ad515ef07423523fd3",
+      "mode": "execute",
+      "name": "Product V1 服务、流量与本机管理",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test service_health --test flow_diagnostics --test management --test management_settings",
+      "risk": "network",
+      "shard": "l3-core-a",
+      "source_line": 98
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "remote_node_management"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::remote_node_management"
+        ],
+        "test_selectors": [
+          "remote_node_management"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "c2fbc503c5e713859f98ad24bf6f0672686e8fef1b13f205b43276802972aeb7",
+      "mode": "execute",
+      "name": "远程节点管理与策略发布",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test remote_node_management",
+      "risk": "network",
+      "shard": "l3-core-a",
+      "source_line": 99
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "device_port_groups",
+          "--test",
+          "share_tcp",
+          "--test",
+          "recovery_shares"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::device_port_groups",
+          "nexus-cli::share_tcp",
+          "nexus-cli::recovery_shares"
+        ],
+        "test_selectors": [
+          "device_port_groups",
+          "share_tcp",
+          "recovery_shares"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "c5acbb68bf43e3edfa84d26de75188c4cbf92ff37f3d86cac3b088f5ffc5be6a",
+      "mode": "execute",
+      "name": "实测第三批：端口组、分享 TCP 服务与恢复分片",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test device_port_groups --test share_tcp --test recovery_shares",
+      "risk": "network",
+      "shard": "l3-core-a",
+      "source_line": 100
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "app_domain_rules",
+          "--test",
+          "app_join",
+          "--test",
+          "approval_reason",
+          "--test",
+          "autostart",
+          "--test",
+          "default_outbound",
+          "--test",
+          "desktop",
+          "--test",
+          "doctor",
+          "--test",
+          "managed_node_enhancements",
+          "--test",
+          "node_host_labels",
+          "--test",
+          "recovery_readiness",
+          "--test",
+          "relay_mesh",
+          "--test",
+          "web_live"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::app_domain_rules",
+          "nexus-cli::app_join",
+          "nexus-cli::approval_reason",
+          "nexus-cli::autostart",
+          "nexus-cli::default_outbound",
+          "nexus-cli::desktop",
+          "nexus-cli::doctor",
+          "nexus-cli::managed_node_enhancements",
+          "nexus-cli::node_host_labels",
+          "nexus-cli::recovery_readiness",
+          "nexus-cli::relay_mesh",
+          "nexus-cli::web_live"
+        ],
+        "test_selectors": [
+          "app_domain_rules",
+          "app_join",
+          "approval_reason",
+          "autostart",
+          "default_outbound",
+          "desktop",
+          "doctor",
+          "managed_node_enhancements",
+          "node_host_labels",
+          "recovery_readiness",
+          "relay_mesh",
+          "web_live"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "34bcd072640539c362de3aaa33d54f1c05e7eae70039594ba94001ba55644911",
+      "mode": "execute",
+      "name": "补齐：此前未进 CI 的场景",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test app_domain_rules --test app_join --test approval_reason --test autostart --test default_outbound --test desktop --test doctor --test managed_node_enhancements --test node_host_labels --test recovery_readiness --test relay_mesh --test web_live",
+      "risk": "network",
+      "shard": "l3-core-b",
+      "source_line": 102
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-fabric-iroh",
+          "--test",
+          "connectivity"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-fabric-iroh"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-fabric-iroh::connectivity"
+        ],
+        "test_selectors": [
+          "connectivity"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "c67a22311da30d310218bf1bedc555a218124a3bf13166a083adda3d58a88df3",
+      "mode": "execute",
+      "name": "补齐：连通诊断（iroh 后端）",
+      "raw_command": "cargo test --locked --quiet -p nexus-fabric-iroh --test connectivity",
+      "risk": "network",
+      "shard": "l3-core-b",
+      "source_line": 103
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--bin",
+          "nexus"
+        ],
+        "command": "build",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "92bba569f00eee83dfafcd36b0cc3fddff0b47b97d8749290ed54f1cb2c4b983",
+      "mode": "build",
+      "name": "L3 core 发布包二进制校验",
+      "raw_command": "cargo build --locked --quiet -p nexus-cli --bin nexus",
+      "risk": "network",
+      "shard": "l3-core-b",
+      "source_line": 106
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "83dce7844a857ef060e08ebc9759dcdd72bb737d628b89cd569730a2025196af",
+      "mode": "opaque",
+      "name": "nexus ui 发布包布局",
+      "raw_command": "python3 tools/check_release_layout.py --bin target/debug/nexus",
+      "risk": "network",
+      "shard": "l3-core-b",
+      "source_line": 109
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "ask_human"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::ask_human"
+        ],
+        "test_selectors": [
+          "ask_human"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "2ba79fedfa7e93059be937c5f459d929e4531f97743a787971374bb1d3e5a26d",
+      "mode": "execute",
+      "name": "agent 结构化询问 ask_human（R139）",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test ask_human",
+      "risk": "network",
+      "shard": "l3-core-b",
+      "source_line": 110
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "recovery_shares_ui"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::recovery_shares_ui"
+        ],
+        "test_selectors": [
+          "recovery_shares_ui"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "e2837d541020ab66c1b15bcd879872c561734612e75fc79007d9d600f43c110c",
+      "mode": "execute",
+      "name": "管理界面恢复分片页（R165）",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test recovery_shares_ui",
+      "risk": "network",
+      "shard": "l3-core-b",
+      "source_line": 111
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "agent_inbox"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::agent_inbox"
+        ],
+        "test_selectors": [
+          "agent_inbox"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "3b8567acdcad4cf38972f36d5c196b7021225e63890a54f02986ed172c5a9f81",
+      "mode": "execute",
+      "name": "agent 收件箱（R140）",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test agent_inbox",
+      "risk": "network",
+      "shard": "l3-core-c",
+      "source_line": 112
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "signed_approval"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::signed_approval"
+        ],
+        "test_selectors": [
+          "signed_approval"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "7a8f9e8632484b08f5a78d4202369217c8501c347fb939cb4dbbfc3b48d208a5",
+      "mode": "execute",
+      "name": "硬件签名审批与 Vault 签名释放（R137、R138）",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test signed_approval",
+      "risk": "network",
+      "shard": "l3-core-c",
+      "source_line": 113
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "phone_sensors"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::phone_sensors"
+        ],
+        "test_selectors": [
+          "phone_sensors"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "b3dbd952363a859fbcc9e24edc87eada0098bdb5a3feb46440e3d5bb1916e88f",
+      "mode": "execute",
+      "name": "手机传感器（R141）",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test phone_sensors",
+      "risk": "network",
+      "shard": "l3-core-c",
+      "source_line": 114
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "push_wake"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::push_wake"
+        ],
+        "test_selectors": [
+          "push_wake"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "c7b1d0ec874b975dcb10d833db9ee2d1a8098a86eb201e7b6ce1be76cb0f07f7",
+      "mode": "execute",
+      "name": "审批与询问的推送唤醒（R136）",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test push_wake",
+      "risk": "network",
+      "shard": "l3-core-c",
+      "source_line": 115
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-web-ssh",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "client",
+          "--test",
+          "share_ssh"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli",
+          "nexus-web-ssh"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-web-ssh::client",
+          "nexus-cli::share_ssh"
+        ],
+        "test_selectors": [
+          "client",
+          "share_ssh"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "f6a748971fbf9875f9622fc334c9c96e55fd3ec2690584ba73daffdc1d3a309a",
+      "mode": "execute",
+      "name": "分享 SSH 服务：浏览器内终端（R164）",
+      "raw_command": "cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh",
+      "risk": "network",
+      "shard": "l3-core-c",
+      "source_line": 116
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--no-run",
+          "--quiet",
+          "--test",
+          "scenarios",
+          "--test",
+          "agent",
+          "--test",
+          "web",
+          "--test",
+          "services",
+          "--test",
+          "exit",
+          "--test",
+          "drive",
+          "--test",
+          "drive_mount",
+          "--test",
+          "join_short",
+          "--test",
+          "root_rotate",
+          "--test",
+          "versions",
+          "--test",
+          "upgrade",
+          "--test",
+          "web_drive",
+          "--test",
+          "share",
+          "--test",
+          "web_hardware",
+          "--test",
+          "n3_dns_diag",
+          "--test",
+          "approval",
+          "--test",
+          "web_desktop",
+          "--test",
+          "adaptive_path"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": true,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::scenarios",
+          "nexus-cli::agent",
+          "nexus-cli::web",
+          "nexus-cli::services",
+          "nexus-cli::exit",
+          "nexus-cli::drive",
+          "nexus-cli::drive_mount",
+          "nexus-cli::join_short",
+          "nexus-cli::root_rotate",
+          "nexus-cli::versions",
+          "nexus-cli::upgrade",
+          "nexus-cli::web_drive",
+          "nexus-cli::share",
+          "nexus-cli::web_hardware",
+          "nexus-cli::n3_dns_diag",
+          "nexus-cli::approval",
+          "nexus-cli::web_desktop",
+          "nexus-cli::adaptive_path"
+        ],
+        "test_selectors": [
+          "scenarios",
+          "agent",
+          "web",
+          "services",
+          "exit",
+          "drive",
+          "drive_mount",
+          "join_short",
+          "root_rotate",
+          "versions",
+          "upgrade",
+          "web_drive",
+          "share",
+          "web_hardware",
+          "n3_dns_diag",
+          "approval",
+          "web_desktop",
+          "adaptive_path"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "442192f5ddde3e39ec0906731876a6d6b1ceb8be886bff3ece4bda6a735d7011",
+      "mode": "build",
+      "name": "准备 l3-real-a 完整节点二进制",
+      "raw_command": "cargo test --no-run --quiet \"${L3_REAL_A[@]}\"",
+      "risk": "network",
+      "shard": "l3-real-a",
+      "source_line": 126
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "scenarios",
+          "--test",
+          "agent",
+          "--test",
+          "web",
+          "--test",
+          "services",
+          "--test",
+          "exit",
+          "--test",
+          "drive",
+          "--test",
+          "drive_mount",
+          "--test",
+          "join_short",
+          "--test",
+          "root_rotate",
+          "--test",
+          "versions",
+          "--test",
+          "upgrade",
+          "--test",
+          "web_drive",
+          "--test",
+          "share",
+          "--test",
+          "web_hardware",
+          "--test",
+          "n3_dns_diag",
+          "--test",
+          "approval",
+          "--test",
+          "web_desktop",
+          "--test",
+          "adaptive_path"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [
+          "real"
+        ],
+        "no_run": false,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::scenarios",
+          "nexus-cli::agent",
+          "nexus-cli::web",
+          "nexus-cli::services",
+          "nexus-cli::exit",
+          "nexus-cli::drive",
+          "nexus-cli::drive_mount",
+          "nexus-cli::join_short",
+          "nexus-cli::root_rotate",
+          "nexus-cli::versions",
+          "nexus-cli::upgrade",
+          "nexus-cli::web_drive",
+          "nexus-cli::share",
+          "nexus-cli::web_hardware",
+          "nexus-cli::n3_dns_diag",
+          "nexus-cli::approval",
+          "nexus-cli::web_desktop",
+          "nexus-cli::adaptive_path"
+        ],
+        "test_selectors": [
+          "scenarios",
+          "agent",
+          "web",
+          "services",
+          "exit",
+          "drive",
+          "drive_mount",
+          "join_short",
+          "root_rotate",
+          "versions",
+          "upgrade",
+          "web_drive",
+          "share",
+          "web_hardware",
+          "n3_dns_diag",
+          "approval",
+          "web_desktop",
+          "adaptive_path"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "a717df07cba5010d4ef4f09d2c5e4569a4ac581cc6387a081c6538f03af8069c",
+      "mode": "execute",
+      "name": "L3 真实场景 A",
+      "raw_command": "cargo test --quiet \"${L3_REAL_A[@]}\" -- real",
+      "risk": "network",
+      "shard": "l3-real-a",
+      "source_line": 130
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--no-run",
+          "--quiet",
+          "--test",
+          "terminal",
+          "--test",
+          "ssh",
+          "--test",
+          "anchor",
+          "--test",
+          "proxy",
+          "--test",
+          "fullnode",
+          "--test",
+          "drive_sync",
+          "--test",
+          "drive_prefetch",
+          "--test",
+          "recover",
+          "--test",
+          "mcp",
+          "--test",
+          "session_restart",
+          "--test",
+          "open",
+          "--test",
+          "vault",
+          "--test",
+          "web_service",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n6_http_rewrite",
+          "--test",
+          "web_approval",
+          "--test",
+          "exit_policy"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": true,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::terminal",
+          "nexus-cli::ssh",
+          "nexus-cli::anchor",
+          "nexus-core-proto::anchor",
+          "nexus-cli::proxy",
+          "nexus-net-core::proxy",
+          "nexus-cli::fullnode",
+          "nexus-cli::drive_sync",
+          "nexus-cli::drive_prefetch",
+          "nexus-cli::recover",
+          "nexus-cli::mcp",
+          "nexus-cli::session_restart",
+          "nexus-cli::open",
+          "nexus-cli::vault",
+          "nexus-cli::web_service",
+          "nexus-cli::network_runtime",
+          "nexus-net-core::network_runtime",
+          "nexus-testkit::network_runtime",
+          "nexus-cli::n6_http_rewrite",
+          "nexus-net-core::n6_http_rewrite",
+          "nexus-cli::web_approval",
+          "nexus-cli::exit_policy"
+        ],
+        "test_selectors": [
+          "terminal",
+          "ssh",
+          "anchor",
+          "proxy",
+          "fullnode",
+          "drive_sync",
+          "drive_prefetch",
+          "recover",
+          "mcp",
+          "session_restart",
+          "open",
+          "vault",
+          "web_service",
+          "network_runtime",
+          "n6_http_rewrite",
+          "web_approval",
+          "exit_policy"
+        ]
+      },
+      "conditional_targets": [
+        {
+          "guard": "FULLNODE nonempty",
+          "target": "fullnode"
+        }
+      ],
+      "execution_reuse": "fresh_required",
+      "id": "d9610a347c73b5c136205fd2796208fc55a553cb2d4b89c52d6ba4b9e25fd52f",
+      "mode": "build",
+      "name": "准备 l3-real-b 完整节点二进制",
+      "raw_command": "cargo test --no-run --quiet \"${L3_REAL_B[@]}\"",
+      "risk": "network",
+      "shard": "l3-real-b",
+      "source_line": 132
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--quiet",
+          "--test",
+          "terminal",
+          "--test",
+          "ssh",
+          "--test",
+          "anchor",
+          "--test",
+          "proxy",
+          "--test",
+          "fullnode",
+          "--test",
+          "drive_sync",
+          "--test",
+          "drive_prefetch",
+          "--test",
+          "recover",
+          "--test",
+          "mcp",
+          "--test",
+          "session_restart",
+          "--test",
+          "open",
+          "--test",
+          "vault",
+          "--test",
+          "web_service",
+          "--test",
+          "network_runtime",
+          "--test",
+          "n6_http_rewrite",
+          "--test",
+          "web_approval",
+          "--test",
+          "exit_policy"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": false,
+        "external_manifest": false,
+        "features": [],
+        "filters": [
+          "real"
+        ],
+        "no_run": false,
+        "package_scope": [
+          "nexus-android",
+          "nexus-cli",
+          "nexus-core-proto",
+          "nexus-dataplane",
+          "nexus-drive-core",
+          "nexus-fabric",
+          "nexus-fabric-iroh",
+          "nexus-fabric-sim",
+          "nexus-mesh",
+          "nexus-mesh-core",
+          "nexus-mobile-core",
+          "nexus-net-core",
+          "nexus-proxy",
+          "nexus-proxy-core",
+          "nexus-runtime",
+          "nexus-sys",
+          "nexus-sys-real",
+          "nexus-sys-sim",
+          "nexus-term-proto",
+          "nexus-testkit",
+          "nexus-web",
+          "nexus-web-core",
+          "nexus-web-ssh",
+          "nexus-wire"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::terminal",
+          "nexus-cli::ssh",
+          "nexus-cli::anchor",
+          "nexus-core-proto::anchor",
+          "nexus-cli::proxy",
+          "nexus-net-core::proxy",
+          "nexus-cli::fullnode",
+          "nexus-cli::drive_sync",
+          "nexus-cli::drive_prefetch",
+          "nexus-cli::recover",
+          "nexus-cli::mcp",
+          "nexus-cli::session_restart",
+          "nexus-cli::open",
+          "nexus-cli::vault",
+          "nexus-cli::web_service",
+          "nexus-cli::network_runtime",
+          "nexus-net-core::network_runtime",
+          "nexus-testkit::network_runtime",
+          "nexus-cli::n6_http_rewrite",
+          "nexus-net-core::n6_http_rewrite",
+          "nexus-cli::web_approval",
+          "nexus-cli::exit_policy"
+        ],
+        "test_selectors": [
+          "terminal",
+          "ssh",
+          "anchor",
+          "proxy",
+          "fullnode",
+          "drive_sync",
+          "drive_prefetch",
+          "recover",
+          "mcp",
+          "session_restart",
+          "open",
+          "vault",
+          "web_service",
+          "network_runtime",
+          "n6_http_rewrite",
+          "web_approval",
+          "exit_policy"
+        ]
+      },
+      "conditional_targets": [
+        {
+          "guard": "FULLNODE nonempty",
+          "target": "fullnode"
+        }
+      ],
+      "execution_reuse": "fresh_required",
+      "id": "65eb93cd26dab36c4a86872415e71b0668d4a5340b423b49df2939f5c1453382",
+      "mode": "execute",
+      "name": "L3 真实场景 B",
+      "raw_command": "cargo test --quiet \"${L3_REAL_B[@]}\" -- real",
+      "risk": "network",
+      "shard": "l3-real-b",
+      "source_line": 136
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--test",
+          "drive_delivery"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "unproven",
+        "targets": [
+          "nexus-cli::drive_delivery"
+        ],
+        "test_selectors": [
+          "drive_delivery"
+        ]
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "1e0cfb41a53c148a8cf643d2448b2dfcccb13b6b29348a617f4a9d06e3a989b0",
+      "mode": "execute",
+      "name": "Workspace 目录增量交付",
+      "raw_command": "cargo test --locked --quiet -p nexus-cli --test drive_delivery",
+      "risk": "network",
+      "shard": "l3-real-b",
+      "source_line": 138
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--bin",
+          "nexus"
+        ],
+        "command": "build",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "568d54bfd213e86936b59cb5d9c893c235c96fc2555db57ecf787aec0d314cbe",
+      "mode": "build",
+      "name": "L3 real worker 二进制校验",
+      "raw_command": "cargo build --locked --quiet -p nexus-cli --bin nexus",
+      "risk": "network",
+      "shard": "l3-real-b",
+      "source_line": 140
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "199682ab005df62f4f8d81953ae29f6df170af6dc6ca9e0cd10ca133448c7d33",
+      "mode": "opaque",
+      "name": "R261 真实本机 worker 回执",
+      "raw_command": "python3 tools/job_worker_e2e.py --bin target/debug/nexus",
+      "risk": "network",
+      "shard": "l3-real-b",
+      "source_line": 143
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-cli",
+          "--bin",
+          "nexus"
+        ],
+        "command": "build",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "eaf11c03239443394eac49fc89c11cfd11334bc04f99621e6e8186544f979bcc",
+      "mode": "build",
+      "name": "准备 l3-infra 辅助二进制",
+      "raw_command": "cargo build --locked --quiet -p nexus-cli --bin nexus",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 145
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "372d79a7234f01b79b809d98f56ae2d07af096b14b5a9c6a9c78cc4b2c1f3444",
+      "mode": "opaque",
+      "name": "L3 用户手册",
+      "raw_command": "python3 tools/manual_check.py",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 149
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "38f6e541babb9a3deb5e9457d96eea4c190d1c44964f2752d2317aaa30550c81",
+      "mode": "opaque",
+      "name": "L3 新旧混跑（自检）",
+      "raw_command": "python3 tools/compat_check.py --old-bin target/debug/nexus",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 150
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "de06b9bce05076598e110c9286877af459458ee9a6ced1c238d41c6d3c7be6da",
+      "mode": "opaque",
+      "name": "L3 满载测量",
+      "raw_command": "$SUDO python3 tools/sched_bench.py --only-scheduled --attempts 3 \"${REQUIRE_ARGS[@]}\"",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 152
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "build",
+          "--locked",
+          "--quiet",
+          "-p",
+          "nexus-fabric-iroh",
+          "--example",
+          "local_relay"
+        ],
+        "command": "build",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": false,
+        "package_scope": [
+          "nexus-fabric-iroh"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "3fa81fb14e6fc7efee477807332ba45e1836f7c6b08e16fe10e9812f38d1b1f0",
+      "mode": "build",
+      "name": "编译测试用中继",
+      "raw_command": "cargo build --locked --quiet -p nexus-fabric-iroh --example local_relay",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 153
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "6dcdf8059c95a5526ccf263b30b5afeb6f7731e0ee9133925fa5be9931a0c6f0",
+      "mode": "opaque",
+      "name": "L3 多路径",
+      "raw_command": "$SUDO python3 tools/multipath_check.py \"${REQUIRE_ARGS[@]}\"",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 157
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "57d7e52fe08113aa4e11d55bfcfec1c08b92427abc81285d3f4249ea955fedba",
+      "mode": "opaque",
+      "name": "HTTP 显式网卡绑定实验",
+      "raw_command": "$SUDO python3 tools/drive_http_bound_paths.py",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 162
+    },
+    {
+      "cargo": {
+        "build_argv": [
+          "cargo",
+          "test",
+          "--locked",
+          "-p",
+          "nexus-cli",
+          "--lib",
+          "--no-run",
+          "--message-format=json"
+        ],
+        "command": "test",
+        "dynamic_tokens": [],
+        "explicit_package_scope": true,
+        "external_manifest": false,
+        "features": [],
+        "filters": [],
+        "no_run": true,
+        "package_scope": [
+          "nexus-cli"
+        ],
+        "proof": "opaque_non_target_inventory",
+        "targets": [],
+        "test_selectors": []
+      },
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "fd111ff0c10b3293dbf898db82bca41b55bbed00e77c789861359519b9d707c5",
+      "mode": "build",
+      "name": "HTTP Rust 测试程序构建",
+      "raw_command": "cargo test --locked -p nexus-cli --lib --no-run --message-format=json",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 164
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "96d1544ea344820eea66ddc39360e7e25dc51b0128423134b92582e539170e2a",
+      "mode": "opaque",
+      "name": "Rust HTTP 显式网卡绑定实验",
+      "raw_command": "$SUDO python3 tools/drive_http_bound_paths.py --directory-bin \"$NX_HTTP_TEST_BIN\" target/debug/nexus",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 166
+    },
+    {
+      "cargo": null,
+      "conditional_targets": [],
+      "execution_reuse": "fresh_required",
+      "id": "5cb3e01b5ab1092e08c3c08d6e1567980593bccd0d2917a8861f75787cd75930",
+      "mode": "opaque",
+      "name": "L3 多路径（延迟）",
+      "raw_command": "$SUDO python3 tools/multipath_check.py --delay-ms 20 --only failover,redundancy,relay,bulk \"${REQUIRE_ARGS[@]}\"",
+      "risk": "network",
+      "shard": "l3-infra",
+      "source_line": 172
+    }
+  ],
+  "test_targets": {
+    "nexus-cli::adaptive_path": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/adaptive_path.rs",
+      "target": "adaptive_path"
+    },
+    "nexus-cli::agent": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/agent.rs",
+      "target": "agent"
+    },
+    "nexus-cli::agent_inbox": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/agent_inbox.rs",
+      "target": "agent_inbox"
+    },
+    "nexus-cli::anchor": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/anchor.rs",
+      "target": "anchor"
+    },
+    "nexus-cli::app_domain_rules": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/app_domain_rules.rs",
+      "target": "app_domain_rules"
+    },
+    "nexus-cli::app_join": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/app_join.rs",
+      "target": "app_join"
+    },
+    "nexus-cli::approval": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/approval.rs",
+      "target": "approval"
+    },
+    "nexus-cli::approval_reason": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/approval_reason.rs",
+      "target": "approval_reason"
+    },
+    "nexus-cli::ask_human": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/ask_human.rs",
+      "target": "ask_human"
+    },
+    "nexus-cli::autostart": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/autostart.rs",
+      "target": "autostart"
+    },
+    "nexus-cli::ci_l2_sim": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/ci/l2_sim.rs",
+      "target": "ci_l2_sim"
+    },
+    "nexus-cli::default_outbound": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/default_outbound.rs",
+      "target": "default_outbound"
+    },
+    "nexus-cli::desktop": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/desktop.rs",
+      "target": "desktop"
+    },
+    "nexus-cli::device_port_groups": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/device_port_groups.rs",
+      "target": "device_port_groups"
+    },
+    "nexus-cli::doctor": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/doctor.rs",
+      "target": "doctor"
+    },
+    "nexus-cli::drive": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive.rs",
+      "target": "drive"
+    },
+    "nexus-cli::drive_delete": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive_delete.rs",
+      "target": "drive_delete"
+    },
+    "nexus-cli::drive_delivery": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive_delivery.rs",
+      "target": "drive_delivery"
+    },
+    "nexus-cli::drive_file_ops": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive_file_ops.rs",
+      "target": "drive_file_ops"
+    },
+    "nexus-cli::drive_mount": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive_mount.rs",
+      "target": "drive_mount"
+    },
+    "nexus-cli::drive_prefetch": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive_prefetch.rs",
+      "target": "drive_prefetch"
+    },
+    "nexus-cli::drive_sync": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/drive_sync.rs",
+      "target": "drive_sync"
+    },
+    "nexus-cli::enrollment": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/enrollment.rs",
+      "target": "enrollment"
+    },
+    "nexus-cli::exit": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/exit.rs",
+      "target": "exit"
+    },
+    "nexus-cli::exit_policy": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/exit_policy.rs",
+      "target": "exit_policy"
+    },
+    "nexus-cli::flow_diagnostics": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/flow_diagnostics.rs",
+      "target": "flow_diagnostics"
+    },
+    "nexus-cli::fullnode": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/fullnode.rs",
+      "target": "fullnode"
+    },
+    "nexus-cli::join_short": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/join_short.rs",
+      "target": "join_short"
+    },
+    "nexus-cli::local_forward": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/local_forward.rs",
+      "target": "local_forward"
+    },
+    "nexus-cli::managed_node_enhancements": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/managed_node_enhancements.rs",
+      "target": "managed_node_enhancements"
+    },
+    "nexus-cli::management": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/management.rs",
+      "target": "management"
+    },
+    "nexus-cli::management_settings": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/management_settings.rs",
+      "target": "management_settings"
+    },
+    "nexus-cli::mcp": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/mcp.rs",
+      "target": "mcp"
+    },
+    "nexus-cli::n3_dns_diag": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/n3_dns_diag.rs",
+      "target": "n3_dns_diag"
+    },
+    "nexus-cli::n6_http_rewrite": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/n6_http_rewrite.rs",
+      "target": "n6_http_rewrite"
+    },
+    "nexus-cli::network_runtime": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/network_runtime.rs",
+      "target": "network_runtime"
+    },
+    "nexus-cli::node_host_labels": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/node_host_labels.rs",
+      "target": "node_host_labels"
+    },
+    "nexus-cli::open": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/open.rs",
+      "target": "open"
+    },
+    "nexus-cli::phone_sensors": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/phone_sensors.rs",
+      "target": "phone_sensors"
+    },
+    "nexus-cli::proxy": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/proxy.rs",
+      "target": "proxy"
+    },
+    "nexus-cli::push_wake": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/push_wake.rs",
+      "target": "push_wake"
+    },
+    "nexus-cli::recover": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/recover.rs",
+      "target": "recover"
+    },
+    "nexus-cli::recovery_readiness": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/recovery_readiness.rs",
+      "target": "recovery_readiness"
+    },
+    "nexus-cli::recovery_shares": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/recovery_shares.rs",
+      "target": "recovery_shares"
+    },
+    "nexus-cli::recovery_shares_ui": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/recovery_shares_ui.rs",
+      "target": "recovery_shares_ui"
+    },
+    "nexus-cli::relay_mesh": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/relay_mesh.rs",
+      "target": "relay_mesh"
+    },
+    "nexus-cli::remote_node_management": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/remote_node_management.rs",
+      "target": "remote_node_management"
+    },
+    "nexus-cli::root_rotate": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/root_rotate.rs",
+      "target": "root_rotate"
+    },
+    "nexus-cli::scenarios": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/scenarios.rs",
+      "target": "scenarios"
+    },
+    "nexus-cli::service_health": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/service_health.rs",
+      "target": "service_health"
+    },
+    "nexus-cli::services": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/services.rs",
+      "target": "services"
+    },
+    "nexus-cli::session_restart": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/session_restart.rs",
+      "target": "session_restart"
+    },
+    "nexus-cli::share": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/share.rs",
+      "target": "share"
+    },
+    "nexus-cli::share_ssh": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/share_ssh.rs",
+      "target": "share_ssh"
+    },
+    "nexus-cli::share_tcp": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/share_tcp.rs",
+      "target": "share_tcp"
+    },
+    "nexus-cli::signed_approval": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/signed_approval.rs",
+      "target": "signed_approval"
+    },
+    "nexus-cli::speedtest": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/speedtest.rs",
+      "target": "speedtest"
+    },
+    "nexus-cli::ssh": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/ssh.rs",
+      "target": "ssh"
+    },
+    "nexus-cli::status_revisions": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/status_revisions.rs",
+      "target": "status_revisions"
+    },
+    "nexus-cli::terminal": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/terminal.rs",
+      "target": "terminal"
+    },
+    "nexus-cli::unified_route_preview": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/unified_route_preview.rs",
+      "target": "unified_route_preview"
+    },
+    "nexus-cli::upgrade": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/upgrade.rs",
+      "target": "upgrade"
+    },
+    "nexus-cli::vault": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/vault.rs",
+      "target": "vault"
+    },
+    "nexus-cli::versions": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/versions.rs",
+      "target": "versions"
+    },
+    "nexus-cli::web": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web.rs",
+      "target": "web"
+    },
+    "nexus-cli::web_approval": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_approval.rs",
+      "target": "web_approval"
+    },
+    "nexus-cli::web_desktop": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_desktop.rs",
+      "target": "web_desktop"
+    },
+    "nexus-cli::web_drive": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_drive.rs",
+      "target": "web_drive"
+    },
+    "nexus-cli::web_hardware": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_hardware.rs",
+      "target": "web_hardware"
+    },
+    "nexus-cli::web_inbox": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_inbox.rs",
+      "target": "web_inbox"
+    },
+    "nexus-cli::web_live": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_live.rs",
+      "target": "web_live"
+    },
+    "nexus-cli::web_push": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_push.rs",
+      "target": "web_push"
+    },
+    "nexus-cli::web_service": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_service.rs",
+      "target": "web_service"
+    },
+    "nexus-cli::web_signed_approval": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_signed_approval.rs",
+      "target": "web_signed_approval"
+    },
+    "nexus-cli::web_upload": {
+      "package": "nexus-cli",
+      "path": "crates/nexus-cli/tests/web_upload.rs",
+      "target": "web_upload"
+    },
+    "nexus-core-proto::anchor": {
+      "package": "nexus-core-proto",
+      "path": "crates/nexus-core-proto/tests/anchor.rs",
+      "target": "anchor"
+    },
+    "nexus-core-proto::authz_matrix": {
+      "package": "nexus-core-proto",
+      "path": "crates/nexus-core-proto/tests/authz_matrix.rs",
+      "target": "authz_matrix"
+    },
+    "nexus-core-proto::properties": {
+      "package": "nexus-core-proto",
+      "path": "crates/nexus-core-proto/tests/properties.rs",
+      "target": "properties"
+    },
+    "nexus-core-proto::web_principal": {
+      "package": "nexus-core-proto",
+      "path": "crates/nexus-core-proto/tests/web_principal.rs",
+      "target": "web_principal"
+    },
+    "nexus-core-proto::webauthn": {
+      "package": "nexus-core-proto",
+      "path": "crates/nexus-core-proto/tests/webauthn.rs",
+      "target": "webauthn"
+    },
+    "nexus-dataplane::dataplane_spec": {
+      "package": "nexus-dataplane",
+      "path": "crates/nexus-dataplane/tests/dataplane_spec.rs",
+      "target": "dataplane_spec"
+    },
+    "nexus-dataplane::m32_udp_e2e": {
+      "package": "nexus-dataplane",
+      "path": "crates/nexus-dataplane/tests/m32_udp_e2e.rs",
+      "target": "m32_udp_e2e"
+    },
+    "nexus-drive-core::history": {
+      "package": "nexus-drive-core",
+      "path": "crates/nexus-drive-core/tests/history.rs",
+      "target": "history"
+    },
+    "nexus-drive-core::merge_model": {
+      "package": "nexus-drive-core",
+      "path": "crates/nexus-drive-core/tests/merge_model.rs",
+      "target": "merge_model"
+    },
+    "nexus-drive-core::model": {
+      "package": "nexus-drive-core",
+      "path": "crates/nexus-drive-core/tests/model.rs",
+      "target": "model"
+    },
+    "nexus-fabric-iroh::connectivity": {
+      "package": "nexus-fabric-iroh",
+      "path": "crates/nexus-fabric-iroh/tests/connectivity.rs",
+      "target": "connectivity"
+    },
+    "nexus-fabric-iroh::egress_dial": {
+      "package": "nexus-fabric-iroh",
+      "path": "crates/nexus-fabric-iroh/tests/egress_dial.rs",
+      "target": "egress_dial"
+    },
+    "nexus-fabric-iroh::egress_proxy": {
+      "package": "nexus-fabric-iroh",
+      "path": "crates/nexus-fabric-iroh/tests/egress_proxy.rs",
+      "target": "egress_proxy"
+    },
+    "nexus-fabric-iroh::public_rendezvous": {
+      "package": "nexus-fabric-iroh",
+      "path": "crates/nexus-fabric-iroh/tests/public_rendezvous.rs",
+      "target": "public_rendezvous"
+    },
+    "nexus-fabric-iroh::relay": {
+      "package": "nexus-fabric-iroh",
+      "path": "crates/nexus-fabric-iroh/tests/relay.rs",
+      "target": "relay"
+    },
+    "nexus-mesh-core::core_spec": {
+      "package": "nexus-mesh-core",
+      "path": "crates/nexus-mesh-core/tests/core_spec.rs",
+      "target": "core_spec"
+    },
+    "nexus-mesh::experimental_quarantine": {
+      "package": "nexus-mesh",
+      "path": "crates/nexus-mesh/tests/experimental_quarantine.rs",
+      "target": "experimental_quarantine"
+    },
+    "nexus-mesh::m13_runtime_e2e": {
+      "package": "nexus-mesh",
+      "path": "crates/nexus-mesh/tests/m13_runtime_e2e.rs",
+      "target": "m13_runtime_e2e"
+    },
+    "nexus-mesh::m14_daemon_e2e": {
+      "package": "nexus-mesh",
+      "path": "crates/nexus-mesh/tests/m14_daemon_e2e.rs",
+      "target": "m14_daemon_e2e"
+    },
+    "nexus-mesh::transport_e2e": {
+      "package": "nexus-mesh",
+      "path": "crates/nexus-mesh/tests/transport_e2e.rs",
+      "target": "transport_e2e"
+    },
+    "nexus-mobile-core::mobile_core_spec": {
+      "package": "nexus-mobile-core",
+      "path": "crates/nexus-mobile-core/tests/mobile_core_spec.rs",
+      "target": "mobile_core_spec"
+    },
+    "nexus-net-core::n3_policy_dns_diag": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/n3_policy_dns_diag.rs",
+      "target": "n3_policy_dns_diag"
+    },
+    "nexus-net-core::n5_adaptive_path": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/n5_adaptive_path.rs",
+      "target": "n5_adaptive_path"
+    },
+    "nexus-net-core::n6_http_rewrite": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/n6_http_rewrite.rs",
+      "target": "n6_http_rewrite"
+    },
+    "nexus-net-core::names": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/names.rs",
+      "target": "names"
+    },
+    "nexus-net-core::network_runtime": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/network_runtime.rs",
+      "target": "network_runtime"
+    },
+    "nexus-net-core::proxy": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/proxy.rs",
+      "target": "proxy"
+    },
+    "nexus-net-core::proxy_engine": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/proxy_engine.rs",
+      "target": "proxy_engine"
+    },
+    "nexus-net-core::publish_host": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/publish_host.rs",
+      "target": "publish_host"
+    },
+    "nexus-net-core::upstream": {
+      "package": "nexus-net-core",
+      "path": "crates/nexus-net-core/tests/upstream.rs",
+      "target": "upstream"
+    },
+    "nexus-proxy-core::path_planner_spec": {
+      "package": "nexus-proxy-core",
+      "path": "crates/nexus-proxy-core/tests/path_planner_spec.rs",
+      "target": "path_planner_spec"
+    },
+    "nexus-proxy-core::policy_sync_spec": {
+      "package": "nexus-proxy-core",
+      "path": "crates/nexus-proxy-core/tests/policy_sync_spec.rs",
+      "target": "policy_sync_spec"
+    },
+    "nexus-proxy-core::proxy_core_spec": {
+      "package": "nexus-proxy-core",
+      "path": "crates/nexus-proxy-core/tests/proxy_core_spec.rs",
+      "target": "proxy_core_spec"
+    },
+    "nexus-proxy::dns_upstreams_e2e": {
+      "package": "nexus-proxy",
+      "path": "crates/nexus-proxy/tests/dns_upstreams_e2e.rs",
+      "target": "dns_upstreams_e2e"
+    },
+    "nexus-proxy::m24_dns_groups_e2e": {
+      "package": "nexus-proxy",
+      "path": "crates/nexus-proxy/tests/m24_dns_groups_e2e.rs",
+      "target": "m24_dns_groups_e2e"
+    },
+    "nexus-proxy::mesh_bridge_e2e": {
+      "package": "nexus-proxy",
+      "path": "crates/nexus-proxy/tests/mesh_bridge_e2e.rs",
+      "target": "mesh_bridge_e2e"
+    },
+    "nexus-proxy::path_planner_wiring_e2e": {
+      "package": "nexus-proxy",
+      "path": "crates/nexus-proxy/tests/path_planner_wiring_e2e.rs",
+      "target": "path_planner_wiring_e2e"
+    },
+    "nexus-proxy::proxy_e2e": {
+      "package": "nexus-proxy",
+      "path": "crates/nexus-proxy/tests/proxy_e2e.rs",
+      "target": "proxy_e2e"
+    },
+    "nexus-proxy::standalone_quarantine": {
+      "package": "nexus-proxy",
+      "path": "crates/nexus-proxy/tests/standalone_quarantine.rs",
+      "target": "standalone_quarantine"
+    },
+    "nexus-sys-real::holder_compat": {
+      "package": "nexus-sys-real",
+      "path": "crates/nexus-sys-real/tests/holder_compat.rs",
+      "target": "holder_compat"
+    },
+    "nexus-sys-real::holder_transport": {
+      "package": "nexus-sys-real",
+      "path": "crates/nexus-sys-real/tests/holder_transport.rs",
+      "target": "holder_transport"
+    },
+    "nexus-term-proto::session": {
+      "package": "nexus-term-proto",
+      "path": "crates/nexus-term-proto/tests/session.rs",
+      "target": "session"
+    },
+    "nexus-testkit::enrollment_runtime": {
+      "package": "nexus-testkit",
+      "path": "crates/nexus-testkit/tests/enrollment_runtime.rs",
+      "target": "enrollment_runtime"
+    },
+    "nexus-testkit::n3_dns_runtime": {
+      "package": "nexus-testkit",
+      "path": "crates/nexus-testkit/tests/n3_dns_runtime.rs",
+      "target": "n3_dns_runtime"
+    },
+    "nexus-testkit::network_runtime": {
+      "package": "nexus-testkit",
+      "path": "crates/nexus-testkit/tests/network_runtime.rs",
+      "target": "network_runtime"
+    },
+    "nexus-web-ssh::client": {
+      "package": "nexus-web-ssh",
+      "path": "crates/nexus-web-ssh/tests/client.rs",
+      "target": "client"
+    },
+    "nexus-wire::class": {
+      "package": "nexus-wire",
+      "path": "crates/nexus-wire/tests/class.rs",
+      "target": "class"
+    },
+    "nexus-wire::compat": {
+      "package": "nexus-wire",
+      "path": "crates/nexus-wire/tests/compat.rs",
+      "target": "compat"
+    },
+    "nexus-wire::framing_properties": {
+      "package": "nexus-wire",
+      "path": "crates/nexus-wire/tests/framing_properties.rs",
+      "target": "framing_properties"
+    },
+    "nexus-wire::local_service_v2": {
+      "package": "nexus-wire",
+      "path": "crates/nexus-wire/tests/local_service_v2.rs",
+      "target": "local_service_v2"
+    }
+  }
+}
