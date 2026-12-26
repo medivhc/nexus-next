@@ -22,6 +22,7 @@ from change_plan import (  # noqa: F401
     classify,
     is_document,
 )
+from ci_impact import groups_for_paths
 
 
 def main() -> None:
@@ -37,11 +38,22 @@ def main() -> None:
         else changed_files(args.base, args.head) if args.event == "pull_request" else []
     )
     plan = classify(paths, args.event)
-    print(json.dumps({"event": args.event, "paths": paths, "plan": asdict(plan)}, ensure_ascii=False))
+    groups = list(groups_for_paths(paths, args.event))
+    # ``groups`` is the real selection for gates/tests; ``matrix_groups`` keeps
+    # GitHub's dynamic matrix non-empty when no Full-CI shard is selected.
+    matrix_groups = groups or ["__none__"]
+    print(json.dumps({
+        "event": args.event,
+        "paths": paths,
+        "plan": asdict(plan),
+        "groups": groups,
+    }, ensure_ascii=False))
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
             for name, enabled in asdict(plan).items():
                 f.write(f"{name}={str(enabled).lower()}\n")
+            f.write("groups=" + json.dumps(groups, separators=(",", ":")) + "\n")
+            f.write("matrix_groups=" + json.dumps(matrix_groups, separators=(",", ":")) + "\n")
 
 
 if __name__ == "__main__":

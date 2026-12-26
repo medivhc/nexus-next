@@ -33,11 +33,13 @@ import tomllib
 
 from change_plan import (
     EXECUTED_DOCS,
+    NON_NATIVE_APP_DIRS,
     WEB_DIRS,
     WIRE_CRATES,
     Plan,
     classify,
     is_document,
+    is_non_product_workflow,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -153,6 +155,8 @@ def affected_crates(paths: list[str], root: Path) -> tuple[set[str], set[str]]:
     global_change = False
     for path in paths:
         if is_document(path) or path in EXECUTED_DOCS:
+            continue
+        if path.startswith(NON_NATIVE_APP_DIRS) or is_non_product_workflow(path):
             continue
         parts = PurePosixPath(path).parts
         if parts[0] == "crates" and len(parts) >= 3 and parts[1] in workspace:

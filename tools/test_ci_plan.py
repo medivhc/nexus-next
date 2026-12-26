@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """No-network, no-compiler tests for CI selection and its required gate."""
+import json
 import unittest
 
 from ci_gate import check
@@ -63,6 +64,17 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(classify([".github/workflows/ci.yml"], "pull_request"), Plan(True, True, True, True, True))
         self.assertEqual(classify(["tools/ci_plan.py"], "pull_request"), Plan(True, True, True, True, True))
 
+    def test_non_product_workflow_and_android_app_only_need_sanity(self):
+        self.assertEqual(classify([".github/workflows/android-forest.yml"], "pull_request"), Plan())
+        self.assertEqual(classify(["android-forest/app/src/Main.kt"], "pull_request"), Plan())
+        self.assertEqual(classify([".github/workflows/mesh-v2-netns-bench.yml"], "pull_request"), Plan())
+
+    def test_standalone_crates_do_not_trigger_compat_or_web(self):
+        for crate in ("nexus-proxy-core", "nexus-proxy", "nexus-dataplane", "nexus-mesh", "nexus-mesh-core", "nexus-mobile-core"):
+            with self.subTest(crate=crate):
+                self.assertEqual(classify([f"crates/{crate}/src/lib.rs"], "pull_request"),
+                                 Plan(True, True, False, False, False))
+
     def test_unknown_fails_closed(self):
         self.assertEqual(classify(["some-new-dir/file.bin"], "pull_request"), Plan(True, True, True, True, True))
 
@@ -86,8 +98,10 @@ class GateTests(unittest.TestCase):
     def make_needs(self, *, smoke=False, full=False, compat=False, web=False, platforms=False):
         flags = {"smoke": smoke, "full": full, "compat": compat, "web": web, "platforms": platforms}
         full_jobs = ("ci-lint", "ci-build", "ci-test")
+        outputs = {k: str(v).lower() for k, v in flags.items()}
+        outputs["groups"] = json.dumps(["l1-core"], separators=(",", ":")) if full else "[]"
         return {
-            "plan": {"result": "success", "outputs": {k: str(v).lower() for k, v in flags.items()}},
+            "plan": {"result": "success", "outputs": outputs},
             "sanity": {"result": "success"},
             **{
                 job: {"result": "success" if active else "skipped"}
@@ -132,6 +146,31 @@ class GateTests(unittest.TestCase):
     def test_full_build_failure_fails_even_if_test_success(self):
         needs = self.make_needs(full=True, compat=True, platforms=True)
         needs["ci-build"]["result"] = "failure"
+        self.assertTrue(check(needs))
+
+    def test_targeted_groups_must_match_ci_test_result(self):
+        needs = self.make_needs(full=True)
+        needs["ci-test"]["result"] = "success"
+        self.assertEqual(check(needs), [])
+        needs["ci-test"]["result"] = "skipped"
+        self.assertTrue(check(needs))
+
+    def test_full_with_empty_groups_skips_ci_test(self):
+        needs = self.make_needs(full=True)
+        needs["plan"]["outputs"]["groups"] = "[]"
+        needs["ci-test"]["result"] = "skipped"
+        self.assertEqual(check(needs), [])
+        needs["ci-test"]["result"] = "success"
+        self.assertTrue(check(needs))
+
+    def test_invalid_groups_fail_closed(self):
+        needs = self.make_needs(full=True)
+        for bad in ("not-json", "{}", '["unknown-shard"]', '["l1-core","l1-core"]'):
+            with self.subTest(bad=bad):
+                needs["plan"]["outputs"]["groups"] = bad
+                self.assertTrue(check(needs))
+        needs = self.make_needs(full=False)
+        needs["plan"]["outputs"]["groups"] = '["l1-core"]'
         self.assertTrue(check(needs))
 
     def test_pull_request_skips_compile_only_job(self):

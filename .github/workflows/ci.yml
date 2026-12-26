@@ -43,6 +43,8 @@ jobs:
       compat: ${{ steps.select.outputs.compat }}
       web: ${{ steps.select.outputs.web }}
       platforms: ${{ steps.select.outputs.platforms }}
+      groups: ${{ steps.select.outputs.groups }}
+      matrix_groups: ${{ steps.select.outputs.matrix_groups }}
     steps:
       - name: Check out with full history for PR merge-base diff
         uses: actions/checkout@v4
@@ -71,6 +73,7 @@ jobs:
           python3 tools/ci_shards.py verify-coverage
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
+          python3 -m unittest discover -s tools -p 'test_ci_impact.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_cache_preflight.py' -q
           bash -n tools/ci_cache_preflight.sh
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
@@ -296,13 +299,13 @@ jobs:
   ci-test:
     name: Full CI test (${{ matrix.group }})
     needs: [plan]
-    if: ${{ needs.plan.outputs.full == 'true' }}
+    if: ${{ needs.plan.outputs.full == 'true' && needs.plan.outputs.groups != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        group: [l1-core, l2-sim-a, l2-sim-b, l3-core-a, l3-core-b, l3-core-c, l3-real-a, l3-real-b, l3-infra]
+        group: ${{ fromJSON(needs.plan.outputs.matrix_groups) }}
     env:
       NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
       NEXUS_CI_GROUP: ${{ matrix.group }}

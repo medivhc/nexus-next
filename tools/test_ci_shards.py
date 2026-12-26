@@ -28,12 +28,12 @@ class ShardMapTests(unittest.TestCase):
         self.assertEqual(ci_shards.STEP_TO_SHARD["L0 clippy"], "l0")
 
     def test_workflow_matrix_matches_shards(self):
-        import re
+        import ci_impact
         workflow = (ci_shards.ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        groups = re.findall(r"^\s*group:\s*\[([^\]]+)\]\s*$", workflow, re.M)
-        self.assertEqual(len(groups), 1)
-        self.assertEqual([group.strip() for group in groups[0].split(",")],
-                         [name for name in ci_shards.SHARD_NAMES if name not in ("build", "l0")])
+        self.assertIn("group: ${{ fromJSON(needs.plan.outputs.matrix_groups) }}", workflow)
+        self.assertIn("needs.plan.outputs.groups != '[]'", workflow)
+        self.assertEqual(ci_impact.TEST_SHARDS,
+                         tuple(name for name in ci_shards.SHARD_NAMES if name not in ("build", "l0")))
 
     def test_split_target_inventory_unchanged(self):
         import re

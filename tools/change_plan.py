@@ -26,6 +26,20 @@ class Plan:
 
 
 DOC_DIRS = ("docs/", "tasks/")
+# Standalone non-Rust application directories are checked by their own workflows.
+NON_NATIVE_APP_DIRS = ("android-forest/",)
+# Workflows that define the native CI/acceptance gate; other standalone
+# workflows (release, Android app, benchmark, etc.) do not exercise Rust
+# product lanes and only need the always-on sanity/gate checks.
+CORE_CI_WORKFLOWS = {
+    ".github/workflows/ci.yml",
+    ".github/workflows/fast-acceptance.yml",
+    ".github/workflows/ci-l2-fast.yml",
+}
+
+
+def is_non_product_workflow(path: str) -> bool:
+    return path.startswith(".github/workflows/") and path not in CORE_CI_WORKFLOWS
 DOC_SUFFIXES = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".svg", ".webp")
 # 只有浏览器才用的部分：不影响原生的 L2/L3。nexus-web-core 不在这里：testkit 的浏览器场景
 # （web、web_drive、web_service，在 L2/L3 里）直接跑它。
@@ -45,7 +59,13 @@ WIRE_CRATES = {
 NATIVE_CRATES = {"nexus-drive-core", "nexus-sys-real", "nexus-sys"}
 # Crates that only need the full lane: test-only or platform-only code that
 # neither the compat binaries nor the browser page exercise.
-FULL_ONLY_CRATES = {"nexus-sys-sim", "nexus-testkit", "nexus-android"}
+FULL_ONLY_CRATES = {
+    "nexus-sys-sim", "nexus-testkit", "nexus-android",
+    # Standalone libraries / dev-only crates not linked into the nexus binary
+    # or the browser page; their package tests live in l1-core.
+    "nexus-proxy-core", "nexus-proxy", "nexus-dataplane", "nexus-mesh",
+    "nexus-mesh-core", "nexus-mobile-core", "nexus-fabric-sim",
+}
 
 
 def is_document(path: str) -> bool:
@@ -72,6 +92,8 @@ def classify(paths: list[str], event: str) -> Plan:
             raise ValueError(f"invalid changed path: {path!r}")
         if is_document(path):
             continue
+        if path.startswith(NON_NATIVE_APP_DIRS) or is_non_product_workflow(path):
+            continue
         smoke = True
         if path in EXECUTED_DOCS:
             full = True
@@ -79,7 +101,7 @@ def classify(paths: list[str], event: str) -> Plan:
         if path.startswith(WEB_DIRS) or path == "tools/build-web.sh":
             web = True
             continue
-        # A workflow/lockfile change must verify every CI lane.
+        # A core workflow/lockfile change must verify every CI lane.
         if path.startswith(".github/") or path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain"}:
             full = compat = web = True
             continue

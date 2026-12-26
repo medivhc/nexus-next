@@ -6,6 +6,10 @@ import json
 import os
 import sys
 
+from ci_shards import SHARD_NAMES
+
+TEST_SHARDS = tuple(name for name in SHARD_NAMES if name not in ("build", "l0"))
+
 # The exact set of jobs the gate job declares in needs:. Anything else means
 # the workflow changed without updating this gate, which must fail closed.
 EXPECTED_JOBS = {
@@ -22,9 +26,10 @@ def check(needs: dict, event_name: str = "") -> list[str]:
         )
     if needs.get("plan", {}).get("result") != "success":
         return errors + ["CI plan failed; cannot trust selective skips"]
+    plan_outputs = needs["plan"].get("outputs", {})
     for job, key in (
         ("sanity", None), ("smoke", "smoke"),
-        ("ci-lint", "full"), ("ci-build", "full"), ("ci-test", "full"),
+        ("ci-lint", "full"), ("ci-build", "full"),
         ("compat", "compat"), ("web", "web"), ("platforms", "platforms"),
     ):
         actual = needs.get(job, {}).get("result")
@@ -40,6 +45,26 @@ def check(needs: dict, event_name: str = "") -> list[str]:
             expected = "success" if value == "true" else "skipped"
         if actual != expected:
             errors.append(f"{job}: expected {expected}, got {actual}")
+
+    groups_raw = plan_outputs.get("groups")
+    try:
+        groups = json.loads(groups_raw) if isinstance(groups_raw, str) else None
+    except (TypeError, ValueError):
+        groups = None
+    if (
+        not isinstance(groups, list)
+        or any(not isinstance(group, str) or group not in TEST_SHARDS for group in groups)
+        or len(set(groups)) != len(groups)
+    ):
+        errors.append(f"ci-test: invalid plan output groups={groups_raw!r}")
+    else:
+        full_value = plan_outputs.get("full")
+        if full_value == "false" and groups:
+            errors.append(f"ci-test: groups={groups!r} selected while full=false")
+        expected = "success" if groups else "skipped"
+        actual = needs.get("ci-test", {}).get("result")
+        if actual != expected:
+            errors.append(f"ci-test: expected {expected} for groups={groups!r}, got {actual}")
     return errors
 
 
