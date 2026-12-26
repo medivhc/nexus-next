@@ -17,7 +17,7 @@ ROLES = ("traditional-sim", "traditional-real", "grouped")
 MODES = ("sim", "real")
 
 
-def identity():
+def identity(local=False):
     env = {k: os.environ.get(k) for k in p.ENV_KEYS}
     for key, value in p.REQUIRED_ENV.items():
         if env[key] != value:
@@ -31,8 +31,8 @@ def identity():
         raise RuntimeError("unrecorded cargo profile/target override")
     if not os.environ.get("ImageOS") or not os.environ.get("ImageVersion"):
         raise RuntimeError("hosted image identity required")
-    if os.environ.get("SCCACHE_GHA_ENABLED") != "true":
-        raise RuntimeError("production compiler-cache environment missing")
+    if os.environ.get("SCCACHE_GHA_ENABLED") != (None if local else "true"):
+        raise RuntimeError("unexpected compiler-cache backend configuration")
     if p.checked(["git", "status", "--porcelain", "--untracked-files=no"]):
         raise RuntimeError("tracked checkout dirty")
     # Normalize only equivalent unset/empty wrapper; never erase enabled wrapper.
@@ -45,7 +45,7 @@ def identity():
         "machine": platform.machine(), "libc": list(platform.libc_ver()),
         "runner_os": os.environ["ImageOS"], "runner_image": os.environ["ImageVersion"],
         "cargo_command": p.CARGO, "profile": "dev/default workspace, no feature override",
-        "environment": env, "sccache_config": os.environ["SCCACHE_GHA_ENABLED"],
+        "environment": env, "sccache_config": os.environ.get("SCCACHE_GHA_ENABLED"),
         "sccache_version": p.checked(["sccache", "--version"]) if env["RUSTC_WRAPPER"] else None,
     }
 
@@ -92,8 +92,8 @@ def assert_unchanged(m):
         raise RuntimeError("artifact changed during execution")
 
 
-def execute(role, report):
-    ident = identity()
+def execute(role, report, identity_fn=None):
+    ident = (identity_fn or identity)()
     report["identity"] = ident
     report["cache_policy"] = {
         "registry_restore_hit": os.environ.get("SHADOW_REGISTRY_HIT", "unknown"),

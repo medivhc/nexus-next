@@ -1,0 +1,48 @@
+name: CI controlled local warm shadow
+on:
+  push:
+    branches: [test/ci-evidence-local-warm-shadow]
+    paths:
+      - '.github/workflows/ci-evidence-local-warm-shadow.yml'
+      - 'tools/ci_local_warm_shadow.py'
+      - 'tools/test_ci_local_warm_shadow.py'
+      - 'tools/ci_grouped_shadow.py'
+permissions:
+  contents: read
+concurrency:
+  group: ci-local-warm-shadow-${{ github.run_id }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+jobs:
+  paired:
+    if: github.ref == 'refs/heads/test/ci-evidence-local-warm-shadow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install local compiler cache binary
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Validate measured comparison contract
+        run: |
+          set -euo pipefail
+          python3 tools/test_ci_grouped_shadow.py
+          python3 tools/test_ci_local_warm_shadow.py
+      - name: Seed once and measure isolated local warm roles
+        run: |
+          set -euo pipefail
+          python3 tools/ci_local_warm_shadow.py --report "$RUNNER_TEMP/local-warm-shadow.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload complete evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-warm-shadow
+          path: ${{ runner.temp }}/local-warm-shadow.json
+          retention-days: 7
+          if-no-files-found: error
