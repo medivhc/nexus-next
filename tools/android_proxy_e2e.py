@@ -243,12 +243,17 @@ class Emulator:
     def top_activity(self):
         return self.shell("dumpsys activity activities | grep topResumedActivity", check=False)
 
-    def text_position(self, text, resource_id=None, content_description=None, pattern=None):
-        dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
-                          check=False)
+    def ui_tree(self, timeout=60):
         try:
-            root = ET.fromstring(dump)
-        except ET.ParseError:
+            dump = self.shell(f"uiautomator dump {self.remote}/management.xml >/dev/null && cat {self.remote}/management.xml",
+                              check=False, timeout=timeout)
+            return ET.fromstring(dump)
+        except (ET.ParseError, subprocess.TimeoutExpired):
+            return None
+
+    @staticmethod
+    def tree_position(root, text, resource_id=None, content_description=None, pattern=None):
+        if root is None:
             return None
         for node in root.iter("node"):
             if text is not None and node.get("text") != text:
@@ -266,10 +271,119 @@ class Emulator:
                     return (x1 + x2) // 2, (y1 + y2) // 2
         return None
 
+    def text_position(self, text, resource_id=None, content_description=None, pattern=None):
+        return self.tree_position(self.ui_tree(), text, resource_id, content_description, pattern)
+
+    def wait_scroll_control(self, description, *, page, text=None, content_description=None,
+                            container_class, direction, timeout, max_swipes=6):
+        """Find a real accessible control; only scroll the current pane on new viewport evidence."""
+        deadline = time.monotonic() + timeout
+        attempted = set()
+        root = None
+        while time.monotonic() < deadline:
+            root = self.ui_tree(timeout=min(15, max(0.1, deadline - time.monotonic())))
+            # A bottom-tab tap can race Activity recreation. A visible nav
+            # button doesn't prove the requested native page was selected.
+            if root is None or not self.tree_position(root, page, content_description="m1_subtitle"):
+                time.sleep(0.5)
+                continue
+            containers = []
+            for node in root.iter("node"):
+                if node.get("class") != container_class:
+                    continue
+                bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(bounds) != 4:
+                    continue
+                x1, y1, x2, y2 = map(int, bounds)
+                if x2 <= x1 or y2 - y1 < 60:
+                    continue
+                containers.append(((x2 - x1) * (y2 - y1), (x1, y1, x2, y2), node))
+            if not containers:
+                # A WebView that has not attached cannot be scrolled. Wait for
+                # real accessibility content instead of gesturing at the shell.
+                time.sleep(0.5)
+                continue
+            _, (x1, y1, x2, y2), pane = max(containers, key=lambda item: item[0])
+            parents = {child: parent for parent in pane.iter() for child in parent}
+            visible_match = False
+            for node in pane.iter("node"):
+                if (text is not None and node.get("text") != text
+                        or content_description is not None and node.get("content-desc") != content_description):
+                    continue
+                node_bounds = re.findall(r"\d+", node.get("bounds", ""))
+                if len(node_bounds) == 4:
+                    a, b, c, d = map(int, node_bounds)
+                    visible_match |= min(x2, c) > max(x1, a) and min(y2, d) > max(y1, b)
+                target = node
+                while target is not None and target is not pane and target.get("clickable") != "true":
+                    target = parents.get(target)
+                if target is None or target is pane or target.get("enabled") != "true":
+                    continue
+                bounds = re.findall(r"\d+", target.get("bounds", ""))
+                if len(bounds) != 4:
+                    continue
+                a, b, c, d = map(int, bounds)
+                a, b, c, d = max(x1, a), max(y1, b), min(x2, c), min(y2, d)
+                if c > a and d > b:
+                    print(f"通过  {description}（滚动 {len(attempted)} 次）", flush=True)
+                    return (a + c) // 2, (b + d) // 2
+            if visible_match:
+                # The exact label is already in-view but disabled/non-clickable;
+                # wait for it to become usable instead of scrolling past it.
+                time.sleep(0.5)
+                continue
+            # A loading/empty WebView is not evidence that a control is
+            # off-screen. Require actual children before moving its viewport.
+            if not any(child.get("text") or child.get("content-desc")
+                       for child in pane.iter("node") if child is not pane):
+                time.sleep(0.5)
+                continue
+            signature = tuple((node.get("class"), node.get("resource-id"), node.get("content-desc"),
+                               node.get("text"), node.get("bounds"))
+                              for node in pane.iter("node"))
+            if signature not in attempted and len(attempted) < max_swipes:
+                attempted.add(signature)
+                x = (x1 + x2) // 2
+                low, high = y1 + (y2-y1)//4, y1 + 3*(y2-y1)//4
+                start, end = (high, low) if direction == "down" else (low, high)
+                self.shell(f"input swipe {x} {start} {x} {end} 400",
+                           timeout=min(5, max(0.1, deadline - time.monotonic())))
+            # No further gestures at a stationary viewport or after budget.
+            time.sleep(0.6)
+        identifiers = []
+        if root is not None:
+            identifiers = [(node.get("class"), node.get("resource-id"), node.get("content-desc"))
+                           for node in root.iter("node")
+                           if node.get("resource-id") or (node.get("content-desc") or "").startswith(("m1_", "tab_", "route_"))
+                           or node.get("class") in ("android.webkit.WebView", "android.widget.ScrollView")]
+        print(f"失败  {description}：页面 {page}，滚动 {len(attempted)} 次；控件标识 {identifiers[:80]}", flush=True)
+        raise RuntimeError(f"等待超时：{description}")
+
     def select_primary_tab(self, index, label):
-        x, y = wait_for(f"底部导航显示 {label}",
-                        lambda: self.text_position(label, content_description=f"tab_{index}"))
-        self.shell(f"input tap {x} {y}")
+        # A located tab is not proof of navigation. Theme recreation in
+        # particular may consume the first tap; only re-tap after two fresh
+        # snapshots explicitly show a different native page.
+        deadline = time.monotonic() + 90
+        taps = 0
+        observed_other = 0
+        while time.monotonic() < deadline:
+            root = self.ui_tree(timeout=min(15, max(0.1, deadline - time.monotonic())))
+            position = self.tree_position(root, label, content_description=f"tab_{index}")
+            on_page = self.tree_position(root, label, content_description="m1_subtitle")
+            if taps and on_page:
+                print(f"通过  底部导航进入 {label}（点击 {taps} 次）", flush=True)
+                return
+            other_page = self.tree_position(root, None, content_description="m1_subtitle") and not on_page
+            observed_other = observed_other + 1 if position and other_page else 0
+            if position and (taps == 0 or (taps == 1 and observed_other >= 2)):
+                x, y = position
+                self.shell(f"input tap {x} {y}", timeout=min(5, max(0.1, deadline - time.monotonic())))
+                taps += 1
+                observed_other = 0
+            time.sleep(0.6)
+        visible_page = next((name for name in ("连接", "设备", "路由", "安全", "诊断", "设置")
+                             if self.tree_position(root, name, content_description="m1_subtitle")), "未识别")
+        raise RuntimeError(f"底部导航未进入 {label}（当前 {visible_page}，点击 {taps} 次）")
 
     def open_management(self):
         self.select_primary_tab(1, "设备")
@@ -347,7 +461,8 @@ class Emulator:
 
     def check_primary_navigation(self, vpn):
         self.select_primary_tab(1, "设备")
-        wait_for("设备栏内嵌终端入口", lambda: self.text_position("终端"))
+        self.wait_scroll_control("设备栏内嵌终端入口", page="设备", text="终端",
+                                 container_class="android.webkit.WebView", direction="up", timeout=90)
         self.select_primary_tab(2, "路由")
         x, y = wait_for("分流规则内显示本机规则", lambda: self.text_position(None, content_description="route_rules"))
         self.shell(f"input tap {x} {y}")
@@ -698,29 +813,10 @@ def check_disconnected_network_selection(device, evidence_dir=None):
             raise RuntimeError(f"未能启动测试首页：{launch}")
         wait_for("首页所选网络名称与档案一致",
                  lambda: device.text_position(expected_name, content_description="selected_network"))
-        try:
-            x, y = wait_for("首页显示已保存的网络按钮",
-                            lambda: device.text_position(None, content_description="switch_network"),
-                            timeout=20)
-        except RuntimeError:
-            # Compact emulator profiles can place the control below the initial fold.
-            size = re.findall(r"(\d+)x(\d+)", device.shell("wm size"))
-            if not size:
-                raise
-            width, height = map(int, size[-1])
-            device.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 4} 300")
-            try:
-                x, y = wait_for("滚动后显示已保存的网络按钮",
-                                lambda: device.text_position(None, content_description="switch_network"),
-                                timeout=20)
-            except RuntimeError:
-                print(device.shell("dumpsys activity activities | grep topResumedActivity; "
-                                   "logcat -d -t 100 -s AndroidRuntime:E", check=False), flush=True)
-                xml = device.shell(f"uiautomator dump {device.remote}/management.xml; "
-                                   f"cat {device.remote}/management.xml", check=False)
-                # Only identifiers, not input, names, join codes, or profile data.
-                print("AOSP 控件标识:", re.findall(r'(?:content-desc|resource-id)="([^"]+)"', xml)[:80], flush=True)
-                raise
+        x, y = device.wait_scroll_control("首页显示已保存的网络按钮", page="连接",
+                                           content_description="switch_network",
+                                           container_class="android.widget.ScrollView",
+                                           direction="down", timeout=40)
         device.shell(f"input tap {x} {y}")
 
     def active(profile):
