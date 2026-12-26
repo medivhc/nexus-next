@@ -97,6 +97,22 @@ pub enum JobCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Experimental pinned Task Authority worker; only the pure echo capability is supported.
+    WorkAuthorityEcho {
+        /// Exact enrolled network root public key (full ID)
+        #[arg(long)]
+        root: String,
+        /// Exact Task Authority device ID (full ID)
+        #[arg(long)]
+        authority: String,
+        /// Exact local target device ID (full ID)
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "authority-echo")]
+        worker: String,
+        #[arg(long)]
+        once: bool,
+    },
     /// 作为 worker 领取并执行任务：执行给定命令，任务输入走标准输入，标准输出作为结果
     Work {
         /// 领取哪个能力的任务
@@ -457,6 +473,66 @@ pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, s
                 _ => fail(sink, EXIT_INTERNAL, "internal", "不支持任务分页的回应；请升级常驻程序，不退回旧版列表"),
             }
         }
+        JobCmd::WorkAuthorityEcho { root, authority, target, worker, once } => {
+            use nexus_core_proto::{NodeId, PublicKey};
+            use nexus_core_proto::task_authority::{TargetFence, TargetReply, TargetRequest};
+            let (Ok(root), Ok(authority), Ok(target)) = (
+                root.parse::<NodeId>(), authority.parse::<NodeId>(), target.parse::<NodeId>()
+            ) else {
+                return fail(sink, EXIT_USAGE, "usage", "必须指定完整且有效的 root、authority 和 target ID");
+            };
+            if worker.is_empty() || worker.chars().count() > nexus_core_proto::job::MAX_NAME_CHARS {
+                return fail(sink, EXIT_USAGE, "usage", "worker 名称长度无效");
+            }
+            let root = PublicKey(root.0);
+            let request = |request| CtlRequest::TaskAuthorityTarget { root, authority, request };
+            loop {
+                // Check the local identity before claiming; validate the authenticated receipt
+                // again before producing a result (never trust a hostname or an alias).
+                let status = tokio::time::timeout(Duration::from_secs(5), call(ctl, CtlRequest::Status)).await;
+                if !matches!(status, Ok(Ok(CtlResponse::Status(ref report))) if report.online && report.node_id == target) {
+                    return fail(sink, EXIT_INTERNAL, "target_mismatch", "本机身份无法确认；未领取任务");
+                }
+                let started = Instant::now();
+                let claim = tokio::time::timeout(Duration::from_secs(10), call(ctl,
+                    request(TargetRequest::ClaimNext { capability: "echo".into(), worker: worker.clone(),
+                        lease_ms: DEFAULT_LEASE_MS }))).await;
+                let claim = match claim {
+                    Ok(Ok(CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(Some(claim))))) => claim,
+                    Ok(Ok(CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(None)))) => {
+                        if *once { return 0; }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Ok(Ok(CtlResponse::Error(e))) => return fail_wire(sink, &e),
+                    _ => return fail(sink, EXIT_INTERNAL, "outcome_unknown", "领取回执未确认；未执行任务，不降级"),
+                };
+                let job = &claim.receipt.job;
+                if claim.receipt.authority != authority || claim.receipt.target != target
+                    || job.capability != "echo" || job.status != JobStatus::Running
+                    || job.worker.as_deref() != Some(worker.as_str()) || job.attempts != 1
+                    || job.id.is_empty() || job.input.len() > MAX_RESULT_BYTES
+                    || !receipt_deadline(job, started).is_some_and(|d| d > Instant::now())
+                {
+                    return fail(sink, EXIT_INTERNAL, "invalid_claim", "领取回执不匹配或已过期；未执行任务");
+                }
+                // Only identity transformation, not a process, file write, arbitrary shell,
+                // callback or external effect. No local execution ledger is needed for this
+                // pure function; side-effectful capabilities MUST NOT be added here.
+                let result = job.input.clone();
+                let fence = TargetFence { job_id: job.id.clone(), worker: worker.clone(),
+                    attempt: job.attempts, token: claim.token };
+                let ack = tokio::time::timeout(Duration::from_secs(10),
+                    call(ctl, request(TargetRequest::Complete { fence, result }))).await;
+                // The authority durably commits before returning Accepted. No retry of
+                // uncertain claim/completion or fallback to the legacy job worker.
+                if !matches!(ack, Ok(Ok(CtlResponse::TaskAuthorityTarget(TargetReply::Accepted)))) {
+                    return fail(sink, EXIT_INTERNAL, "outcome_unknown", "完成回执未确认；请由提交方查询，不重新执行");
+                }
+                sink.out(format!("完成任务 {}\n", job.id).as_bytes());
+                if *once { return 0; }
+            }
+        }
         JobCmd::Work { capability, worker, lease, once, command } => {
             let Some(lease_ms) = parse_ttl(lease) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--lease 的格式应为 数字加单位（s、m、h、d），例如 60s：{lease}"));
@@ -640,6 +716,50 @@ mod fenced_worker_tests {
         let code = run(&cmd, &ctl, &mut tokio::io::empty(), &mut sink).await;
         assert!(ctl.replies.borrow().is_empty());
         (code, sink, ctl.requests.into_inner())
+    }
+
+    #[tokio::test]
+    async fn authority_echo_exact_pin_and_no_ambiguous_retry() {
+        use nexus_core_proto::{NodeId, PublicKey};
+        use nexus_core_proto::task_authority::{Claim, Receipt, TargetReply, TargetRequest};
+        let target = NodeId([1;32]);
+        let authority = NodeId([2;32]);
+        let root = NodeId([3;32]);
+        let status = CtlResponse::Status(nexus_wire::StatusReport {
+            name: "target".into(), node_id: target, info: None, online: true,
+            rtt_ms: None, path: None, role: None, profile: None, last_seen: None, degraded: false,
+        });
+        let mut job = Job::new("id".into(), "echo".into(), "owner".into(), b"payload".to_vec(),
+            None, Timestamp(1000), DEFAULT_TTL_MS).unwrap();
+        job.claim("worker".into(), Timestamp(1100), DEFAULT_LEASE_MS).unwrap();
+        let claim = |target| CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(Some(Box::new(Claim {
+            receipt: Receipt { authority, target, job: job.clone() }, token: [7;32],
+        }))));
+        for (replies, expected_count, expected_ok) in [
+            (vec![Some(status.clone()), Some(claim(target)), Some(CtlResponse::TaskAuthorityTarget(TargetReply::Accepted))], 3, true),
+            (vec![Some(status.clone()), Some(claim(target)), None], 3, false),
+            (vec![Some(status.clone()), Some(claim(NodeId([4;32])))], 2, false),
+            (vec![Some(status.clone()), None], 2, false),
+        ] {
+            let ctl = Replies { replies: RefCell::new(replies.into()), requests: RefCell::new(Vec::new()) };
+            let cmd = JobCmd::WorkAuthorityEcho { root: root.to_string(), authority: authority.to_string(),
+                target: target.to_string(), worker: "worker".into(), once: true };
+            let mut sink = Captured::default();
+            let code = run(&cmd, &ctl, &mut tokio::io::empty(), &mut sink).await;
+            assert_eq!(code == 0, expected_ok);
+            let req = ctl.requests.borrow();
+            assert_eq!(req.len(), expected_count);
+            assert!(ctl.replies.borrow().is_empty());
+            assert!(matches!(&req[1], CtlRequest::TaskAuthorityTarget { root: r, authority: a,
+                request: TargetRequest::ClaimNext { capability, .. } }
+                if *r == PublicKey(root.0) && *a == authority && capability == "echo"));
+            if expected_count == 3 {
+                assert!(matches!(&req[2], CtlRequest::TaskAuthorityTarget {
+                    request: TargetRequest::Complete { fence, result }, ..
+                } if fence.token == [7;32] && fence.attempt == 1 && result == b"payload"));
+            }
+            assert_eq!(!sink.stdout.is_empty(), expected_ok);
+        }
     }
 
     #[tokio::test]

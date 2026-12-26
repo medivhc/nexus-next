@@ -228,11 +228,31 @@ scenario! {
             authority_ctl(&w,"owner",status(second.job.id)).await else {panic!("expiry receipt")};
         assert_eq!(unknown.job.status,JobStatus::Failed);
         assert_eq!(unknown.job.error.unwrap().code,"outcome_unknown");
+        // Submit a different job while the target is still truly offline.
+        let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(worker_job)) =
+            authority_ctl(&w,"owner",submit("fixture-autonomous")).await else {panic!("worker receipt")};
+        assert_eq!(worker_job.job.status, JobStatus::Queued);
+        assert_eq!(worker_job.job.attempts,0);
         // Third deliberate kill of target also activates the startup backoff.
         w.restart_with_ready_timeout("target", &daemon_args, Duration::from_secs(45)).await;
         w.wait_for_peer_status("target", "authority", Duration::from_secs(20)).await;
+        // This time a real native CLI process, not the test driver, claims and completes.
+        let root_id = NodeId(root.0).to_string();
+        let authority_id = authority.to_string();
+        let target_id = target.to_string();
+        let worker_output = w.cli("target", &["job", "work-authority-echo", "--root", &root_id,
+            "--authority", &authority_id, "--target", &target_id, "--once"]).await;
+        assert_eq!(worker_output.code, 0, "worker failed: {}", worker_output.stderr);
+        let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(worker_done)) =
+            authority_ctl(&w,"owner",status(worker_job.job.id.clone())).await else {panic!("worker result")};
+        assert_eq!(worker_done.job.status, JobStatus::Succeeded);
+        assert_eq!(worker_done.job.attempts,1);
+        assert_eq!(worker_done.job.result,Some(b"isolated-echo".to_vec()));
+        let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(still_unknown)) =
+            authority_ctl(&w,"owner",status(second.job.id.clone())).await else {panic!("unknown result")};
+        assert_eq!(still_unknown,unknown);
         assert!(matches!(authority_ctl(&w,"target",target_ctl(request(30_000))).await,
             CtlResponse::TaskAuthorityTarget(TargetReply::Claimed(None))));
-        eprintln!("R261 native transport fixture: target absent, authority reopened, fenced echo and expiry passed");
+        eprintln!("R261 native transport fixture: target absent, authority reopened, fenced echo, expiry and autonomous CLI worker passed");
     },
 }
