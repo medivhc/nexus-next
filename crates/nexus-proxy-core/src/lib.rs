@@ -6,5 +6,6 @@
 pub mod dns;
 pub mod path_planner;
 pub mod pipeline;
+pub mod policy_sync;
 pub mod rules;
 pub mod sniff;
