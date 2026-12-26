@@ -569,5 +569,49 @@ async fn signed_policy_sync_hot_reloads_live_listener_and_rejects_tamper_rollbac
         http_connect_status_and_echo(engine.listen_addr(), "127.0.0.1", target.port(), b"v2").await;
     assert!(s_still_v2.contains("403"));
 
+    // A correctly signed but malformed next revision must not replace the
+    // active rejection with DIRECT, nor consume that revision on failure.
+    for malformed_rule in [
+        SyncedRule {
+            kind: "IP-CIDR".to_string(),
+            pattern: "invalid-cidr".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: true,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "()".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "example.invalid,DIRECT".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+    ] {
+        let mut malformed = signed2.snapshot.clone();
+        malformed.revision = 3;
+        malformed.proxy_rules = vec![malformed_rule];
+        let signed_bad = SignedPolicyEnvelope::sign(malformed, &signer).unwrap();
+        assert_eq!(engine.apply_signed_policy(&signed_bad).await.unwrap_err(),
+                   SyncError::InvalidPolicy);
+        assert_eq!(engine.synced_policy_revision().await, 2);
+        let (status, _) = http_connect_status_and_echo(
+            engine.listen_addr(), "127.0.0.1", target.port(), b"still-v2",
+        ).await;
+        assert!(status.contains("403"));
+    }
+    let mut corrected = signed2.snapshot.clone();
+    corrected.revision = 3;
+    let signed3 = SignedPolicyEnvelope::sign(corrected, &signer).unwrap();
+    engine.apply_signed_policy(&signed3).await.unwrap();
+    assert_eq!(engine.synced_policy_revision().await, 3);
+    let (status, _) = http_connect_status_and_echo(
+        engine.listen_addr(), "127.0.0.1", target.port(), b"now-v3",
+    ).await;
+    assert!(status.contains("403"));
+
     Ok(())
 }
