@@ -94,20 +94,22 @@ def read_iface_bytes(node: str, iface: str) -> int:
     return int(out) + int(out_tx)
 
 
-def count_tls_client_hello_on_iface(node: str, iface: str, duration_s: float) -> int:
-    """在指定 netns 接口上抓取 TCP 载荷并统计 TLS ClientHello 次数（无需 tcpdump）。"""
+def count_tls_client_hello_on_iface(node: str, iface: str, duration_s: float) -> tuple[int, int]:
+    """在指定 netns 接口上抓取 TCP 载荷并统计 TLS ClientHello 次数与总抓包数（无需 tcpdump）。"""
     script = f"""
-import socket, struct, time
+import json, socket, struct, time
 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
 s.bind(({iface!r}, 0))
 s.settimeout(0.25)
 end = time.monotonic() + {duration_s!r}
 count = 0
+total_pkts = 0
 while time.monotonic() < end:
     try:
         frame = s.recv(65535)
     except socket.timeout:
         continue
+    total_pkts += 1
     if len(frame) < 54:
         continue
     eth_type = struct.unpack('!H', frame[12:14])[0]
@@ -126,14 +128,15 @@ while time.monotonic() < end:
     if len(payload) >= 6 and payload[0] == 0x16 and payload[1] == 0x03 and payload[5] == 0x01:
         count += 1
 s.close()
-print(count)
+print(json.dumps({{"client_hello": count, "total_packets": total_pkts}}))
 """
     proc = sh(*in_ns(node, sys.executable, "-c", script))
-    return int(proc.stdout.strip() or "0")
+    data = json.loads(proc.stdout.strip() or "{}")
+    return int(data.get("client_hello", 0)), int(data.get("total_packets", 0))
 
 
 def setup_nat_scenario(scenario: str) -> None:
-    """在路由器命名空间 R 上配置目标 NAT 规则组合。"""
+    """在路由器命名空间 R 上配置严格且对等的 NAT 规则组合（A/C 均仅能主动访问公网 B 或回复已建连流量）。"""
     sh(*in_ns("R", "iptables", "-t", "nat", "-F"))
     sh(*in_ns("R", "iptables", "-F", "FORWARD"))
     if scenario == "cone_cone":
@@ -148,10 +151,13 @@ def setup_nat_scenario(scenario: str) -> None:
         sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['A']}.0/24", "-j", "MASQUERADE", "--random-fully"))
         sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['C']}.0/24", "-j", "MASQUERADE"))
         sh(*in_ns("R", "iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
+        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['C']}.0/24", "-d", f"{NET['A']}.0/24", "-j", "DROP"))
     elif scenario == "symmetric_symmetric":
         sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['A']}.0/24", "-j", "MASQUERADE", "--random-fully"))
         sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['C']}.0/24", "-j", "MASQUERADE", "--random-fully"))
         sh(*in_ns("R", "iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
+        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['A']}.0/24", "-d", f"{NET['C']}.0/24", "-j", "DROP"))
+        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['C']}.0/24", "-d", f"{NET['A']}.0/24", "-j", "DROP"))
     else:
         raise ValueError(f"unknown NAT scenario: {scenario}")
 
@@ -222,6 +228,15 @@ def main() -> int:
         procs.append(p)
         return p
 
+    def wait_ping(node: str, target_ip: str, timeout_s: float = 20.0) -> bool:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            r = sh(*in_ns(node, "ping", "-c", "1", "-W", "1", target_ip), check=False)
+            if r.returncode == 0:
+                return True
+            time.sleep(0.25)
+        return False
+
     def probe_idle_tls() -> dict[str, object]:
         net_up()
         try:
@@ -239,15 +254,26 @@ def main() -> int:
             )
             # Warmup handshake settles before entering idle observation window
             time.sleep(3.0)
-            observed = count_tls_client_hello_on_iface("A", "c1Ae", args.idle_secs)
-            return compute_idle_tls_metric(observed, args.idle_secs)
+            observed, total_pkts = count_tls_client_hello_on_iface("A", "c1Ae", args.idle_secs)
+            m = compute_idle_tls_metric(observed, args.idle_secs)
+            m["total_packets_seen"] = total_pkts
+            return m
         finally:
             cleanup()
 
-    def probe_direct_transfer(target_ip: str, payload_bytes: int = 1048576) -> bool:
+    def probe_direct_transfer(target_ip: str, payload_bytes: int = 1048576) -> dict[str, object]:
+        if not wait_ping("A", target_ip, 20.0):
+            return {
+                "direct": False,
+                "transfer_ok": False,
+                "relay_delta_bytes": 0,
+                "reason": "unreachable",
+            }
+        # Allow punch/path optimization briefly after first reachability
+        time.sleep(1.5)
         srv_code = (
             "import socket; s=socket.socket(); s.setsockopt(1,2,1); s.bind(('0.0.0.0',9300)); "
-            "s.listen(1); c,_=s.accept(); "
+            "s.listen(1); s.settimeout(15); c,_=s.accept(); "
             "d=c.recv(65536)\n"
             "while d: d=c.recv(65536)\n"
             "c.close(); s.close()"
@@ -263,15 +289,28 @@ def main() -> int:
         srv.terminate()
         srv.wait(timeout=3)
         after = read_iface_bytes("B", "c1Be")
+        relay_delta = max(0, after - before)
         if r.returncode != 0:
-            return False
-        return detect_direct_by_relay_bytes(payload_bytes, after - before)
+            return {
+                "direct": False,
+                "transfer_ok": False,
+                "relay_delta_bytes": relay_delta,
+                "reason": "transfer_failed",
+            }
+        is_direct = detect_direct_by_relay_bytes(payload_bytes, relay_delta)
+        return {
+            "direct": is_direct,
+            "transfer_ok": True,
+            "relay_delta_bytes": relay_delta,
+            "reason": "direct" if is_direct else "relayed",
+        }
 
     nx_results: dict[str, bool] = {}
     et_results: dict[str, bool] = {}
+    details: dict[str, dict[str, object]] = {}
     try:
         for sc in NAT_SCENARIOS:
-            # nexus-mesh
+            # nexus-mesh (bootstrap-only via B, identical peer knowledge to EasyTier)
             net_up()
             setup_nat_scenario(sc)
             nx = str(args.nexus_mesh_bin)
@@ -286,13 +325,13 @@ def main() -> int:
             spawn(
                 "A", nx, "--insecure-isolated-lab", "--network", f"c1-{sc}", "--node", "alice",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob,charlie",
-                "--peer", f"bob={NET['B']}.2:34500", "--peer", f"charlie={NET['C']}.2:34500",
+                "--peer", f"bob={NET['B']}.2:34500", "--peer", "charlie=relay",
                 "--tun", "nm0", name=f"nxA-{sc}",
             )
             spawn(
                 "C", nx, "--insecure-isolated-lab", "--network", f"c1-{sc}", "--node", "charlie",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob,charlie",
-                "--peer", f"bob={NET['B']}.2:34500", "--peer", f"alice={NET['A']}.2:34500",
+                "--peer", f"bob={NET['B']}.2:34500", "--peer", "alice=relay",
                 "--tun", "nm0", "--status-file", str(st_c), name=f"nxC-{sc}",
             )
             vip_c = None
@@ -305,10 +344,13 @@ def main() -> int:
                     except Exception:
                         pass
                 time.sleep(0.2)
-            nx_results[sc] = probe_direct_transfer(vip_c) if vip_c else False
+            nx_det = probe_direct_transfer(vip_c) if vip_c else {
+                "direct": False, "transfer_ok": False, "relay_delta_bytes": 0, "reason": "no_status"
+            }
+            nx_results[sc] = bool(nx_det["direct"])
             cleanup()
 
-            # easytier
+            # easytier (bootstrap-only via B)
             net_up()
             setup_nat_scenario(sc)
             et = str(args.easytier_bin)
@@ -319,8 +361,9 @@ def main() -> int:
                   "-p", f"udp://{NET['B']}.2:11010", "--ipv4", "10.127.127.1", name=f"etA-{sc}")
             spawn("C", et, "--network-name", f"c1-{sc}", "--network-secret", "bench123",
                   "-p", f"udp://{NET['B']}.2:11010", "--ipv4", "10.127.127.3", name=f"etC-{sc}")
-            time.sleep(4.0)
-            et_results[sc] = probe_direct_transfer("10.127.127.3")
+            et_det = probe_direct_transfer("10.127.127.3")
+            et_results[sc] = bool(et_det["direct"])
+            details[sc] = {"nexus": nx_det, "easytier": et_det}
             cleanup()
 
         idle_metric = probe_idle_tls()
@@ -329,6 +372,7 @@ def main() -> int:
 
     bundle = {
         "env": "netns",
+        "details": details,
         "metrics": {
             "mesh_nat_punch_rate_delta": compute_nat_delta_metric(nx_results, et_results),
             "mobile_idle_tls_handshakes_per_hour": idle_metric,
