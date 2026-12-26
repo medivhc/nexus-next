@@ -318,6 +318,20 @@ class PushSelectionTests(unittest.TestCase):
                 self.assertEqual(plan, Plan(True, True, True, True, True))
                 self.assertEqual(groups, list(TEST_SHARDS))
 
+    def test_noop_endpoint_still_requires_main_smoke(self):
+        sha = "b"*40
+        responses = [subprocess.CompletedProcess([],0,sha+"\n",""),
+                     subprocess.CompletedProcess([],0,b"",b""),
+                     subprocess.CompletedProcess([],0,b"",b""),
+                     subprocess.CompletedProcess([],0,b"",b""),
+                     subprocess.CompletedProcess([],0,b"",b"")]
+        with patch("ci_plan.subprocess.run", side_effect=responses), \
+             patch("ci_plan.classify_with_dependencies", return_value=Plan()), \
+             patch("ci_plan.groups_for_paths", return_value=[]):
+            mode, reason, paths, plan, groups = select_plan("push", before=sha, after=sha, enabled=True)
+        self.assertEqual((mode,reason,paths,plan,groups),
+                         ("push_impact","push_endpoint_diff",[],Plan(smoke=True),[]))
+
     def test_push_diff_error_falls_back_full(self):
         before, after = "a"*40, "b"*40
         responses = [subprocess.CompletedProcess([], 0, after+"\n", ""),
