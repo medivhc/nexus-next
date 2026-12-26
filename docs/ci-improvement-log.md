@@ -26,3 +26,9 @@ Phased backlog: (1) controlled single target proof, (2) small compatible build g
 ### Experiment submitted
 
 Exact test commit `3388a5b572cca051efd55f0f50a357f818adce3e`, [isolated hosted run 51955245171](https://github.com/medivhc/nexus-next/actions/runs/51955245171) queued (2026-12-26). Two local in-memory contract tests passed, workflow YAML and shell syntax passed. Archive tempfile regression is in hosted producer; actual native compile/execution and worker timings not yet available. Branch-only trigger limits this experiment and excludes docs-only evidence updates; no broader CI started. Existing CI untouched.
+
+### Independent review hold
+
+The initial run 51955245171 was still queued when review identified a shell pipeline issue: without explicit pipefail, a failed comparison piped to tee might return green. This old result must not be accepted as an overall PASS. The correction explicitly requires pipefail and a comparison artifact on success, compares traditional runtime library digests with producer, records registry hit differences and derives post-run job/transfer durations from actual GitHub job timestamps. No duplicate corrected run started while obsolete run remains queued. Connector has no cancel-workflow capability; preserve any executed evidence and run corrected exact when available. No performance claims yet.
+
+Obsolete run 51955245171 was cancelled via the authorized GitHub UI before execution; final GitHub API status completed/cancelled, all acceptance results NOT_RUN. Corrected run may now be submitted without overlapping the obsolete attempt. Three in-memory tests passed (inventory/comparison/timing), actual bash pipeline failure returned nonzero and YAML/shell syntax checks passed; file-backed archive/workflow tests remain for hosted producer. Runtime library equality and registry restore differences included in comparison; actual job/transfer times will be fetched after completion.

@@ -45,7 +45,8 @@ jobs:
           FILTER: ${{ matrix.filter }}
         run: |
           python3 tools/ci_artifact_pilot.py traditional --filter "$FILTER" --report "$RUNNER_TEMP/pilot-traditional-$FILTER.json"
-      - uses: actions/upload-artifact@v4
+      - name: Upload pilot traditional receipt
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pilot-receipt-traditional-${{ matrix.filter }}
@@ -83,14 +84,16 @@ jobs:
         run: |
           python3 tools/ci_artifact_pilot.py producer --bundle "$RUNNER_TEMP/pilot-bundle.tar.gz" --report "$RUNNER_TEMP/pilot-producer.json"
           echo "bundle_sha=$(sha256sum "$RUNNER_TEMP/pilot-bundle.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - name: Upload pilot bundle
+        uses: actions/upload-artifact@v4
         with:
           name: pilot-bundle
           path: ${{ runner.temp }}/pilot-bundle.tar.gz
           retention-days: 7
           if-no-files-found: error
           compression-level: 0
-      - uses: actions/upload-artifact@v4
+      - name: Upload pilot producer receipt
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pilot-receipt-producer
@@ -112,7 +115,8 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - name: Download pilot producer bundle
+        uses: actions/download-artifact@v4
         with:
           name: pilot-bundle
           path: ${{ runner.temp }}/pilot-download
@@ -124,7 +128,8 @@ jobs:
           bundle="$RUNNER_TEMP/pilot-download/pilot-bundle.tar.gz"
           test "$(sha256sum "$bundle" | cut -d' ' -f1)" = "$EXPECTED_BUNDLE_SHA"
           python3 tools/ci_artifact_pilot.py consumer --filter "$FILTER" --bundle "$bundle" --report "$RUNNER_TEMP/pilot-consumer-$FILTER.json"
-      - uses: actions/upload-artifact@v4
+      - name: Upload pilot consumer receipt
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pilot-receipt-consumer-${{ matrix.filter }}
@@ -142,7 +147,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - name: Download pilot receipts
+        uses: actions/download-artifact@v4
         with:
           pattern: pilot-receipt-*
           path: ${{ runner.temp }}/pilot-receipts
@@ -152,13 +158,15 @@ jobs:
           PRODUCER_RESULT: ${{ needs.producer.result }}
           CONSUMER_RESULT: ${{ needs.consumer.result }}
         run: |
+          set -euo pipefail
           test "$TRADITIONAL_RESULT:$PRODUCER_RESULT:$CONSUMER_RESULT" = success:success:success
           mapfile -t receipts < <(find "$RUNNER_TEMP/pilot-receipts" -name '*.json' -type f | sort)
           python3 tools/ci_artifact_pilot.py compare --reports "${receipts[@]}" --report "$RUNNER_TEMP/pilot-comparison.json" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Upload pilot comparison
+        uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: pilot-comparison
           path: ${{ runner.temp }}/pilot-comparison.json
           retention-days: 7
-          if-no-files-found: warn
+          if-no-files-found: error

@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import tarfile
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 import ci_artifact_pilot as pilot
-from ci_artifact_pilot import expected_names, parse_inventory, parse_results, compare
+from ci_artifact_pilot import expected_names, parse_inventory, parse_results, compare, job_metrics
 
 class ContractTests(unittest.TestCase):
     def test_exact_inventory_and_execution(self):
@@ -23,9 +24,9 @@ class ContractTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 parse_inventory("\n".join(n+": test" for n in names+names[:1]),mode)
     def reports(self):
-        manifest={"inventory":{m:expected_names(m) for m in ("sim","real")}}
+        manifest={"inventory":{m:expected_names(m) for m in ("sim","real")},"runtime_libraries":{"lib":"fixture"}}
         ident={"checkout":"fixture"}
-        common={"identity":ident,"manifest":manifest,"status":"PASS","wall_s":1.0}
+        common={"identity":ident,"manifest":manifest,"status":"PASS","wall_s":1.0,"cache_policy":{"registry_cache_hit":"true"}}
         producer={**common,"kind":"producer","filter":None,"cargo":[{}],"bundle_sha256":"abc","bundle_bytes":1}
         reports=[producer]
         for mode in ("sim","real"):
@@ -36,7 +37,10 @@ class ContractTests(unittest.TestCase):
     def test_compare_denies_missing_failure_mismatch_and_recompile(self):
         good=self.reports()
         self.assertEqual(compare(good)["shared_build_invocations"],1)
-        for kind in ("missing","fail","hash","compile","inventory","identity","failed_test"):
+        self.assertTrue(compare(good)["registry_cache_comparable"])
+        altered=copy.deepcopy(good);altered[1]["cache_policy"]={"registry_cache_hit":"false"}
+        self.assertFalse(compare(altered)["registry_cache_comparable"])
+        for kind in ("missing","fail","hash","compile","inventory","identity","failed_test","runtime_libraries"):
             r=copy.deepcopy(good)
             if kind=="missing": r.pop()
             if kind=="fail": r[-1]["status"]="FAIL"
@@ -45,8 +49,35 @@ class ContractTests(unittest.TestCase):
             if kind=="inventory": r[-1]["results"].pop()
             if kind=="identity": r[-1]["identity"]={"checkout":"other"}
             if kind=="failed_test": r[-1]["results"][0][1]="FAILED"; r[-2]["results"][0][1]="FAILED"
+            if kind=="runtime_libraries": r[1]["manifest"]={**r[1]["manifest"],"runtime_libraries":{"lib":"different"}}
             with self.subTest(kind=kind), self.assertRaises(RuntimeError):
                 compare(r)
+
+    def test_compare_pipeline_failure_is_not_masked(self):
+        result=subprocess.run(["bash","-c","set -euo pipefail; false | tee /dev/null"], capture_output=True)
+        self.assertNotEqual(result.returncode,0)
+        workflow=(Path(__file__).resolve().parent.parent/".github/workflows/ci-evidence-artifact-pilot.yml").read_text()
+        self.assertIn("set -euo pipefail\n          test",workflow)
+        self.assertIn("if-no-files-found: error",workflow.split("name: Upload pilot comparison",1)[1])
+
+    def test_actual_job_and_transfer_metrics(self):
+        steps={"traditional (sim)":["Upload pilot traditional receipt"],
+               "traditional (real)":["Upload pilot traditional receipt"],
+               "producer":["Upload pilot bundle","Upload pilot producer receipt"],
+               "consumer (sim)":["Download pilot producer bundle","Upload pilot consumer receipt"],
+               "consumer (real)":["Download pilot producer bundle","Upload pilot consumer receipt"],
+               "compare":["Download pilot receipts","Upload pilot comparison"]}
+        a,b="2026-12-26T00:00:00Z","2026-12-26T00:01:00Z"
+        jobs=[{"name":name,"status":"completed","id":i,"conclusion":"success","started_at":a,"completed_at":b,
+               "steps":[{"name":s,"started_at":a,"completed_at":b} for s in transfer]}
+              for i,(name,transfer) in enumerate(steps.items())]
+        result=job_metrics(jobs)
+        self.assertEqual(result["traditional"]["runner_minutes"],2)
+        self.assertEqual(result["shared"]["runner_minutes"],3)
+        self.assertEqual(result["jobs"]["producer"]["artifact_transfer_steps_s"]["Upload pilot bundle"],60)
+        with self.assertRaises(ValueError):job_metrics(jobs[:-1])
+        jobs[2]["steps"].pop()
+        with self.assertRaises(ValueError):job_metrics(jobs)
 
     def test_archive_fresh_restore_hash_and_extra_member_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

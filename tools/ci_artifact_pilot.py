@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -281,9 +282,15 @@ def compare(reports):
         a,b=by[("traditional",mode)],by[("consumer",mode)]
         if a["results"]!=b["results"] or sorted(x[0] for x in b["results"])!=expected_names(mode) or any(x[1]!="ok" for x in b["results"]):
             raise RuntimeError("test execution evidence differs")
+        if a["manifest"]["runtime_libraries"]!=prod["manifest"]["runtime_libraries"]:
+            raise RuntimeError("traditional and shared runtime libraries differ")
         if b["manifest"]!=prod["manifest"] or b["bundle_sha256"]!=prod["bundle_sha256"]:
             raise RuntimeError("consumer artifact evidence differs from producer")
+    build_reports=[prod]+[by[("traditional",mode)] for mode in ("sim","real")]
+    registry_hits={r["kind"]+":"+str(r.get("filter")):r.get("cache_policy",{}).get("registry_cache_hit","unknown") for r in build_reports}
+    cache_comparable=len(set(registry_hits.values()))==1 and next(iter(registry_hits.values())) in ("true","false")
     return {"status":"PASS","checkout":prod["identity"]["checkout"],
+            "registry_restore_hits":registry_hits,"registry_cache_comparable":cache_comparable,
             "inventory":prod["manifest"]["inventory"],
             "traditional_build_invocations":sum(len(by[("traditional",m)]["cargo"]) for m in ("sim","real")),
             "shared_build_invocations":len(prod["cargo"]),
@@ -294,14 +301,76 @@ def compare(reports):
             "bundle_bytes":prod["bundle_bytes"],"bundle_sha256":prod["bundle_sha256"],
             "reports":reports}
 
+def job_metrics(jobs):
+    """Post-run actual GitHub job/step times; not estimates from script wall time."""
+    def timestamp(value):
+        if not isinstance(value,str):
+            raise ValueError("missing job/step timestamp")
+        t=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if t.tzinfo is None:
+            raise ValueError("timezone missing")
+        return t
+    expected={"traditional (sim)","traditional (real)","producer","consumer (sim)","consumer (real)","compare"}
+    names=[j["name"] for j in jobs]
+    if len(names)!=len(set(names)) or set(names)!=expected:
+        raise ValueError("actual job inventory incomplete")
+    result={}
+    intervals={}
+    for job in jobs:
+        if job.get("status")!="completed":
+            raise ValueError("job not completed")
+        start,end=timestamp(job.get("started_at")),timestamp(job.get("completed_at"))
+        wall=(end-start).total_seconds()
+        if wall<0:
+            raise ValueError("negative job wall duration")
+        transfers={}
+        for step in job.get("steps",[]):
+            name=step.get("name","")
+            if name.startswith(("Upload pilot ","Download pilot ")):
+                if name in transfers:
+                    raise ValueError("duplicate artifact transfer step")
+                transfers[name]=(timestamp(step.get("completed_at"))-timestamp(step.get("started_at"))).total_seconds()
+                if transfers[name]<0:
+                    raise ValueError("negative artifact transfer duration")
+        if job.get("conclusion")=="success":
+            needed={"producer":{"Upload pilot bundle","Upload pilot producer receipt"},
+                    "traditional (sim)":{"Upload pilot traditional receipt"},
+                    "traditional (real)":{"Upload pilot traditional receipt"},
+                    "consumer (sim)":{"Download pilot producer bundle","Upload pilot consumer receipt"},
+                    "consumer (real)":{"Download pilot producer bundle","Upload pilot consumer receipt"},
+                    "compare":{"Download pilot receipts","Upload pilot comparison"}}
+            if set(transfers)!=needed[job["name"]]:
+                raise ValueError("missing successful job's artifact transfer timings")
+        result[job["name"]]={"job_id":job["id"],"conclusion":job.get("conclusion"),"wall_s":wall,
+                             "runner_minutes":wall/60,"artifact_transfer_steps_s":transfers}
+        intervals[job["name"]]=(start,end)
+    traditional=("traditional (sim)","traditional (real)")
+    shared=("producer","consumer (sim)","consumer (real)")
+    def measured(group):
+        return {"worker_s":sum(result[n]["wall_s"] for n in group),
+                "runner_minutes":sum(result[n]["runner_minutes"] for n in group),
+                "observed_elapsed_s":(max(intervals[n][1] for n in group)-min(intervals[n][0] for n in group)).total_seconds()}
+    return {"jobs":result,"traditional":measured(traditional),"shared":measured(shared),
+            "compare_wall_s":result["compare"]["wall_s"],
+            "all_jobs_success":all(x["conclusion"]=="success" for x in result.values())}
+
+
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument("kind",choices=("traditional","producer","consumer","compare"))
+    ap.add_argument("kind",choices=("traditional","producer","consumer","compare","job-metrics"))
     ap.add_argument("--filter",choices=("sim","real"))
     ap.add_argument("--bundle",type=Path)
     ap.add_argument("--report",type=Path,required=True)
     ap.add_argument("--reports",type=Path,nargs="*")
+    ap.add_argument("--jobs-json",type=Path)
     args=ap.parse_args()
+    if args.kind=="job-metrics":
+        if args.jobs_json is None: ap.error("actual GitHub jobs JSON required")
+        data=json.loads(args.jobs_json.read_text())
+        result=job_metrics(data["jobs"] if isinstance(data,dict) else data)
+        args.report.write_text(json.dumps(result,indent=2)+"\n")
+        print(json.dumps(result,indent=2))
+        return
     if args.kind=="compare":
         result=compare([json.loads(p.read_text()) for p in args.reports or []])
         args.report.write_text(json.dumps(result,indent=2)+"\n")
