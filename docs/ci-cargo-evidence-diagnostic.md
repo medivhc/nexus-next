@@ -1,6 +1,6 @@
 # Optional full-backstop compile census
 
-Status: unreferenced follow-up candidate based on standalone #377 exact `ef0f631d1a9b88c322b8e6b514bf645c58661fdd`. Do not push into #377 while its integration is in progress. Rebase independently after #377 merges; require review and actual normal gates. No hosted run requested, no reuse authorized.
+Status: unreferenced follow-up candidate based on verified post-#377 main `79836f073b0e39c8f8d7d4a704e9ae9ddad58809`; source integration `ab32959f3dfcfa27d26478c4fbda1cf8ae0753c7` preserves the Android capture sanity check and existing tools/ci.sh executable mode. Require review and actual normal gates. No hosted run requested, no reuse authorized.
 
 The actual fixture branch `e2ef995ff096961360c6ed3059437aff36587016`, [run 51989289275](https://github.com/medivhc/nexus-next/actions/runs/51989289275), verified 7/7 dependency-free cases on Cargo/Rustc 1.101.0: build and binary output, passing/failing tests, compile-only, compiler failure, unsupported refusal, dirty source. Actual 9 executable rows recomputed; no Nexus project build. This establishes small supported-command compatibility, not real project closure or performance.
 
@@ -20,4 +20,4 @@ New per-run mktemp directory outside target cache prevents stale receipt restora
 
 17 local offline contracts (13 wrapper including two hostile hosted-log/failure cases, 4 shell route parity) passed; YAML/bash syntax parsed and structural comparison confirmed unchanged workflow event/schedule, concurrency, permissions, selection/gate and all jobs except sanity (add tests) and existing ci-build steps. Original test/shard maps unchanged. The optional flag and full-backstop step need actual hosted evidence before claims of real project compatibility. If a compile observation is incomplete or missing, preserve and report normal build result separately. No second broad build, no feature-equivalence claim, no cache activation.
 
-Hosted-safe output mode is a post-microfixture offline correction, not part of the actual 7/7 microfixture result. No real project or new hosted run yet; only the exact reviewed integration may be activated later.
+Hosted-safe output mode was subsequently verified in dependency-free fixture `8f8260`, [run 51990576182](https://github.com/medivhc/nexus-next/actions/runs/51990576182): 7/7 actual Cargo cases, 20 unit tests, 9 executable digests rehashed. This remains fixture-only; no actual Nexus compile telemetry and no new hosted run for the rebased integration. Only an exact reviewed integration may be activated later.
