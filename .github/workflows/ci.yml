@@ -21,16 +21,14 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: '17 2 * * *' # nightly UTC, all lanes
+    - cron: '17 19 * * *' # 03:17 UTC+8 next day, all lanes
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # Only PR runs cancel their predecessors: push-to-main and the nightly
-  # schedule share refs/heads/main, and cancelling a full run there would
-  # silently drop the all-lane backstop.
+  # Non-PR run_id prevents GitHub from replacing even pending pushes/nightlies.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -45,6 +43,8 @@ jobs:
       platforms: ${{ steps.select.outputs.platforms }}
       groups: ${{ steps.select.outputs.groups }}
       matrix_groups: ${{ steps.select.outputs.matrix_groups }}
+      selection_mode: ${{ steps.select.outputs.selection_mode }}
+      selection_reason: ${{ steps.select.outputs.selection_reason }}
     steps:
       - name: Check out with full history for PR merge-base diff
         uses: actions/checkout@v4
@@ -55,7 +55,13 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 tools/ci_plan.py --event "$GITHUB_EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA"
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          PUSH_FORCED: ${{ github.event.forced || false }}
+          MAIN_IMPACT_ENABLED: ${{ vars.NEXUS_MAIN_IMPACT_ENABLED == 'true' && 'true' || 'false' }}
+        run: |
+          python3 tools/ci_plan.py --event "$GITHUB_EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --before "$PUSH_BEFORE" --after "$PUSH_AFTER" --forced "$PUSH_FORCED" --main-impact-enabled "$MAIN_IMPACT_ENABLED"
 
   sanity:
     # First feedback without a compiler. A failure here is visible while Rust builds run.
@@ -74,6 +80,9 @@ jobs:
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_impact.py' -q
+          python3 -m unittest discover -s tools -p 'test_android_proxy_navigation.py' -q
+          python3 -m unittest discover -s tools -p 'test_product_ci_plan.py' -q
+          python3 -m unittest discover -s tools -p 'test_product_v1_acceptance.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_cache_preflight.py' -q
           bash -n tools/ci_cache_preflight.sh
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
@@ -114,7 +123,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      NEXUS_CI_PR_MODE: ${{ needs.plan.outputs.selection_mode != 'full_backstop' && '1' || '0' }}
       NEXUS_CI_GROUP: l0
       NEXUS_CI_LOG: /tmp/nexus-ci-l0.log
       NEXUS_CI_TIMINGS: target/ci/timings-l0.jsonl
@@ -202,11 +211,11 @@ jobs:
     needs: plan
     # PR full CI keeps the original policy: shards compile the targets they
     # execute; compile-only coverage stays on main/nightly/manual runs.
-    if: ${{ needs.plan.outputs.full == 'true' && github.event_name != 'pull_request' }}
+    if: ${{ needs.plan.outputs.full == 'true' && needs.plan.outputs.selection_mode == 'full_backstop' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      NEXUS_CI_PR_MODE: ${{ needs.plan.outputs.selection_mode != 'full_backstop' && '1' || '0' }}
       NEXUS_CI_GROUP: build
       NEXUS_CI_LOG: /tmp/nexus-ci-build.log
       NEXUS_CI_TIMINGS: target/ci/timings-build.jsonl
@@ -307,7 +316,7 @@ jobs:
       matrix:
         group: ${{ fromJSON(needs.plan.outputs.matrix_groups) }}
     env:
-      NEXUS_CI_PR_MODE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      NEXUS_CI_PR_MODE: ${{ needs.plan.outputs.selection_mode != 'full_backstop' && '1' || '0' }}
       NEXUS_CI_GROUP: ${{ matrix.group }}
       NEXUS_CI_LOG: /tmp/nexus-ci-${{ matrix.group }}.log
       NEXUS_CI_TIMINGS: target/ci/timings-${{ matrix.group }}.jsonl
@@ -607,8 +616,17 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Verify all expected jobs succeeded
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
+          CI_MAIN_IMPACT_ENABLED: ${{ vars.NEXUS_MAIN_IMPACT_ENABLED == 'true' && 'true' || 'false' }}
+          CI_EXPECTED_SHA: ${{ github.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_PUSH_BEFORE: ${{ github.event.before }}
+          CI_PUSH_AFTER: ${{ github.event.after }}
+          CI_PUSH_FORCED: ${{ github.event.forced || false }}
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci_gate.py
