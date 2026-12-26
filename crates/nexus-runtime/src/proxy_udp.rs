@@ -10,9 +10,70 @@ use nexus_net_core::{socks5, Host, Target};
 use nexus_sys::{System, UdpConn};
 use nexus_wire::flow::{FlowOutcome, FlowProtocol};
 use nexus_wire::{ErrorCode, Request, Response, WireError};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// 出口 UDP 去重窗口。Nexus 内部有两处故意冗余：转接 UDP 数据面对 ≤300B 的
+/// QUIC 包双发（`nexus-fabric-iroh` 的 `send_udp`，靠接收端 QUIC 按包号去重），
+/// 交互优先级流的帧在另一条路径上再发一份（靠接收端按流偏移去重）。这两份
+/// 冗余在 Nexus 内部是无害的，但出口边界外是外部服务器：它只看到原始 UDP，
+/// 同一份载荷背靠背到达两次会让对端 QUIC/TURN 握手 stall（2026-12-26 anchor
+/// pcap：1674 个唯一载荷中 1360 个恰好出现 2 遍、时间戳相同）。
+///
+/// 窗口取 100ms：双份副本背靠背到达（pcap 同时间戳），100ms 覆盖副本走不同
+/// 路径的到达差；合法的同载荷重发间隔远大于此——STUN 初始 RTO 500ms 起
+/// （RFC 5389），DNS 重试 ≥1s 量级，QUIC/WireGuard 重传的载荷不逐字节相同
+/// （包号/加密不同）或间隔数秒。即使误杀一次合法重发，代价也只是等应用的
+/// 下一次重传，不会断流；重复载荷打到外部服务器的代价则是握手 stall。
+const EGRESS_DEDUP_WINDOW: Duration = Duration::from_millis(100);
+/// 每条出口流保留的去重条目上限。满了先清过期条目，仍满则整体重置
+/// （fail-open：宁可放行一份重复，也不让状态无界增长或误杀新载荷）。
+const EGRESS_DEDUP_CAP: usize = 1024;
+
+/// 一条出口 UDP 流的去重状态：载荷指纹 → 首次发送时刻。
+/// 指纹是两个独立的 64 位哈希加长度；碰撞的后果至多是丢一个 UDP 数据报，
+/// 由应用重传兜底。重复到达不刷新时刻，避免周期性同载荷被无限抑制。
+#[derive(Default)]
+struct EgressDedup {
+    seen: HashMap<(u64, u64, usize), Instant>,
+}
+
+fn payload_fingerprint(data: &[u8]) -> (u64, u64, usize) {
+    // FNV-1a 与一个不同种子的多项式哈希，足够区分非对抗载荷。
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x8422_2325_cbf2_9ce4;
+    for &byte in data {
+        a = (a ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b.wrapping_mul(0x0000_0100_0000_01b3)) ^ u64::from(byte).rotate_left(23);
+    }
+    (a, b, data.len())
+}
+
+impl EgressDedup {
+    /// 这个载荷现在该不该发往外部服务器。窗口内见过逐字节相同的载荷则不发。
+    fn should_send(&mut self, data: &[u8], now: Instant) -> bool {
+        let key = payload_fingerprint(data);
+        if let Some(first) = self.seen.get(&key) {
+            if now.duration_since(*first) < EGRESS_DEDUP_WINDOW {
+                return false;
+            }
+        }
+        self.seen.insert(key, now);
+        if self.seen.len() > EGRESS_DEDUP_CAP {
+            self.seen
+                .retain(|_, first| now.duration_since(*first) < EGRESS_DEDUP_WINDOW);
+            if self.seen.len() > EGRESS_DEDUP_CAP {
+                self.seen.clear();
+                self.seen.insert(key, now);
+            }
+        }
+        true
+    }
+}
 
 pub(crate) enum UdpOutbound<Tcp, Remote> {
     Direct(UdpConn),
@@ -278,9 +339,17 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         if write_response(&mut stream, &Response::Ok).await.is_ok() {
+            // 出口边界去重（R102）：内部冗余的第二份副本不发往外部服务器。
+            let dedup = RefCell::new(EgressDedup::default());
             let result = datagrams::relay(
                 stream,
-                async |b: &[u8]| udp.send(b).await,
+                async |b: &[u8]| {
+                    if dedup.borrow_mut().should_send(b, Instant::now()) {
+                        udp.send(b).await
+                    } else {
+                        Ok(b.len())
+                    }
+                },
                 async |b: &mut [u8]| udp.recv(b).await.map(Some),
             )
             .await;
@@ -470,6 +539,68 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             Poll::Ready(Err(self.0.into()))
         }
+    }
+
+    // covers: R102
+    #[test]
+    fn egress_dedup_sends_duplicate_payload_once() {
+        let mut dedup = EgressDedup::default();
+        let t0 = Instant::now();
+        let payload = [7u8; 200];
+        assert!(dedup.should_send(&payload, t0));
+        // 双发副本背靠背到达：第二份不发。
+        assert!(!dedup.should_send(&payload, t0 + Duration::from_millis(1)));
+        assert!(!dedup.should_send(&payload, t0 + EGRESS_DEDUP_WINDOW / 2));
+        // 不同载荷不受影响，哪怕只差一个字节或长度不同。
+        let mut other = payload;
+        other[0] = 8;
+        assert!(dedup.should_send(&other, t0 + Duration::from_millis(1)));
+        assert!(dedup.should_send(&payload[..199], t0 + Duration::from_millis(1)));
+        assert!(dedup.should_send(&[], t0));
+        assert!(!dedup.should_send(&[], t0 + Duration::from_millis(1)));
+    }
+
+    // covers: R102
+    #[test]
+    fn egress_dedup_allows_legit_retransmit_after_window() {
+        let mut dedup = EgressDedup::default();
+        let t0 = Instant::now();
+        let payload = b"stun binding request";
+        assert!(dedup.should_send(payload, t0));
+        // 合法重传间隔远大于窗口（STUN RTO 500ms 起）：不误杀。
+        assert!(dedup.should_send(payload, t0 + Duration::from_millis(500)));
+        // 窗口过期后同载荷可再发，且以这次发送重新计时。
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(!dedup.should_send(payload, t1 + Duration::from_millis(10)));
+        assert!(dedup.should_send(payload, t1 + EGRESS_DEDUP_WINDOW));
+    }
+
+    // covers: R102
+    #[test]
+    fn egress_dedup_duplicate_does_not_extend_window() {
+        let mut dedup = EgressDedup::default();
+        let t0 = Instant::now();
+        let payload = b"periodic identical payload";
+        assert!(dedup.should_send(payload, t0));
+        // 周期性同载荷在窗口内被抑制，但不刷新计时：窗口一过就能再发，
+        // 不会被无限抑制。
+        assert!(!dedup.should_send(payload, t0 + Duration::from_millis(90)));
+        assert!(dedup.should_send(payload, t0 + Duration::from_millis(110)));
+    }
+
+    // covers: R102
+    #[test]
+    fn egress_dedup_state_is_bounded() {
+        let mut dedup = EgressDedup::default();
+        let t0 = Instant::now();
+        for i in 0..(EGRESS_DEDUP_CAP as u32 * 3) {
+            assert!(dedup.should_send(&i.to_be_bytes(), t0));
+            assert!(dedup.seen.len() <= EGRESS_DEDUP_CAP);
+        }
+        // 过期条目会被清掉，状态不随流时长增长。
+        let later = t0 + EGRESS_DEDUP_WINDOW * 2;
+        assert!(dedup.should_send(b"fresh", later));
+        assert!(dedup.seen.len() <= EGRESS_DEDUP_CAP);
     }
 
     #[tokio::test]
