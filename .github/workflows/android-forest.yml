@@ -37,6 +37,35 @@ jobs:
         with:
           gradle-version: '8.8'
 
+      - name: Bundle verified libnexus_android.so from v0.6.13 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nexus-so
+          gh release download v0.6.13 -R "${{ github.repository }}" \
+            -p "nexus-0.6.13-android.apk" -p "SHA256SUMS" -D /tmp/nexus-so
+          cd /tmp/nexus-so
+          grep "nexus-0.6.13-android.apk" SHA256SUMS | sha256sum -c -
+          python3 - <<'PY'
+          import os, zipfile
+          out_root = os.path.join(os.environ["GITHUB_WORKSPACE"], "android-forest/app/src/main/jniLibs")
+          found = []
+          with zipfile.ZipFile("/tmp/nexus-so/nexus-0.6.13-android.apk") as z:
+              for name in z.namelist():
+                  if name.startswith("lib/") and name.endswith("/libnexus_android.so"):
+                      abi = name.split("/")[1]
+                      if abi in ("arm64-v8a", "x86_64"):
+                          dst = os.path.join(out_root, abi, "libnexus_android.so")
+                          os.makedirs(os.path.dirname(dst), exist_ok=True)
+                          with open(dst, "wb") as f:
+                              f.write(z.read(name))
+                          found.append(f"{abi} ({os.path.getsize(dst)} bytes)")
+          if not found:
+              raise SystemExit("No libnexus_android.so found in v0.6.13 APK")
+          print("Extracted:", ", ".join(found))
+          PY
+
       - name: Run unit tests and build debug APK
         working-directory: android-forest
         run: gradle --no-daemon testDebugUnitTest assembleDebug

@@ -87,6 +87,7 @@ import link.bewith.nexus.forest.ui.theme.ForestTheme
 @Composable
 fun HomeScreen(
     state: ForestUiState,
+    onToggleVpn: (Boolean) -> Unit,
     onRunSpeedTest: () -> Unit,
     onSelectPowerMode: (PowerMode) -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -195,10 +196,8 @@ fun HomeScreen(
                     )
                 }
                 Switch(
-                    checked = state.vpnRunning && state.nativeAvailable,
-                    onCheckedChange = {
-                        onShowMessage("当前外壳尚未绑定 VpnService 隧道，放入 libnexus_android.so 后启用")
-                    },
+                    checked = (state.vpnRunning || state.vpnConnecting) && state.nativeAvailable,
+                    onCheckedChange = onToggleVpn,
                     enabled = state.nativeAvailable,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,

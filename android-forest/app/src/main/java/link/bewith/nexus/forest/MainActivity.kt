@@ -1,12 +1,15 @@
 package link.bewith.nexus.forest
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.VpnService
 import android.os.Bundle
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -75,6 +78,31 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.CreateDocument("text/plain"),
             ) { uri: Uri? ->
                 if (uri != null) vm.writeDiagToUri(uri)
+            }
+
+            val vpnConsentLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult(),
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK) {
+                    ContextCompat.startForegroundService(this@MainActivity, vm.startVpnIntent())
+                } else {
+                    vm.showMessage("已取消 VPN 授权")
+                }
+            }
+
+            val toggleVpn: (Boolean) -> Unit = { enable ->
+                if (!state.nativeAvailable) {
+                    vm.showMessage("未打包 libnexus_android.so，无法启动 VPN")
+                } else if (enable) {
+                    val prepareIntent = VpnService.prepare(this@MainActivity)
+                    if (prepareIntent != null) {
+                        vpnConsentLauncher.launch(prepareIntent)
+                    } else {
+                        ContextCompat.startForegroundService(this@MainActivity, vm.startVpnIntent())
+                    }
+                } else {
+                    startService(vm.stopVpnIntent())
+                }
             }
 
             LaunchedEffect(state.snackbarMessage) {
@@ -157,6 +185,7 @@ class MainActivity : ComponentActivity() {
                             composable("u001_home") {
                                 HomeScreen(
                                     state = state,
+                                    onToggleVpn = toggleVpn,
                                     onRunSpeedTest = vm::runSpeedTest,
                                     onSelectPowerMode = vm::setPowerMode,
                                     onOpenDiagnostics = { navController.navigate("u005_diag") },

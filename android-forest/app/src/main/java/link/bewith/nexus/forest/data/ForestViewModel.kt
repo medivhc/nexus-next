@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import link.bewith.nexus.NexusCore
+import link.bewith.nexus.NexusVpnService
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -35,6 +36,33 @@ class ForestViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<ForestUiState> = _uiState.asStateFlow()
 
+    private val vpnStateListener = NexusVpnService.StateListener { state, error ->
+        val running = state == NexusVpnService.STATE_CONNECTED
+        val connecting = state == NexusVpnService.STATE_CONNECTING
+        val title = when {
+            !NexusCore.isNativeAvailable() -> "核心未加载"
+            running -> "已连接 · VPN"
+            connecting -> "正在连接…"
+            else -> "未连接"
+        }
+        val subtitle = when {
+            error.isNotBlank() -> error
+            running -> "本机：${_uiState.value.currentDeviceName} · 流量受保护"
+            connecting -> "正在建立隧道并连接中继…"
+            else -> "本机：${_uiState.value.currentDeviceName} · 同一时间仅保持一个 VPN"
+        }
+        _uiState.update {
+            it.copy(
+                vpnRunning = running,
+                vpnConnecting = connecting,
+                statusTitle = title,
+                statusSubtitle = subtitle,
+                snackbarMessage = if (error.isNotBlank()) error else it.snackbarMessage,
+            )
+        }
+        if (running) refreshAll()
+    }
+
     init {
         if (NexusCore.isNativeAvailable()) {
             try {
@@ -43,7 +71,25 @@ class ForestViewModel(application: Application) : AndroidViewModel(application) 
                 // Keep UI usable even if optional native lib path registration fails.
             }
         }
+        NexusVpnService.addStateListener(vpnStateListener)
+        vpnStateListener.onVpnStateChanged(NexusVpnService.getVpnState(), NexusVpnService.getLastError())
         refreshAll()
+    }
+
+    override fun onCleared() {
+        NexusVpnService.removeStateListener(vpnStateListener)
+        super.onCleared()
+    }
+
+    fun startVpnIntent(): Intent = Intent(appContext, NexusVpnService::class.java).apply {
+        action = NexusVpnService.ACTION_START
+        putExtra(NexusVpnService.EXTRA_DEVICE_NAME, _uiState.value.currentDeviceName)
+        putExtra(NexusVpnService.EXTRA_POWER_MODE, _uiState.value.powerMode.id)
+        putExtra(NexusVpnService.EXTRA_DATA_DIR, dataDir)
+    }
+
+    fun stopVpnIntent(): Intent = Intent(appContext, NexusVpnService::class.java).apply {
+        action = NexusVpnService.ACTION_STOP
     }
 
     private fun loadInitialState(): ForestUiState {
