@@ -5,5 +5,6 @@
 
 pub mod dns;
 pub mod pipeline;
+pub mod policy_sync;
 pub mod rules;
 pub mod sniff;
