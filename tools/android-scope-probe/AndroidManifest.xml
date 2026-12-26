@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="link.bewith.nexus.scopeprobe">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28" />
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+  <application android:label="Disposable Nexus network scope test" android:debuggable="true">
+    <service android:name="link.bewith.nexus.ScopeProbe$TestVpn" android:exported="true" android:permission="android.permission.BIND_VPN_SERVICE">
+      <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+    </service>
+  </application>
+  <instrumentation android:name="link.bewith.nexus.ScopeProbe" android:targetPackage="link.bewith.nexus.scopeprobe"/>
+</manifest>
