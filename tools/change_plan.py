@@ -28,18 +28,16 @@ class Plan:
 DOC_DIRS = ("docs/", "tasks/")
 # Standalone non-Rust application directories are checked by their own workflows.
 NON_NATIVE_APP_DIRS = ("android-forest/",)
-# Workflows that define the native CI/acceptance gate; other standalone
-# workflows (release, Android app, benchmark, etc.) do not exercise Rust
-# product lanes and only need the always-on sanity/gate checks.
-CORE_CI_WORKFLOWS = {
-    ".github/workflows/ci.yml",
-    ".github/workflows/fast-acceptance.yml",
-    ".github/workflows/ci-l2-fast.yml",
+# Explicit exemptions only: changes to any new or unreviewed workflow must
+# take the full native gate, including release/security/acceptance workflows.
+NON_PRODUCT_WORKFLOWS = {
+    ".github/workflows/android-forest.yml",
+    ".github/workflows/mesh-v2-netns-bench.yml",
 }
 
 
 def is_non_product_workflow(path: str) -> bool:
-    return path.startswith(".github/workflows/") and path not in CORE_CI_WORKFLOWS
+    return path in NON_PRODUCT_WORKFLOWS
 DOC_SUFFIXES = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".svg", ".webp")
 # 只有浏览器才用的部分：不影响原生的 L2/L3。nexus-web-core 不在这里：testkit 的浏览器场景
 # （web、web_drive、web_service，在 L2/L3 里）直接跑它。

@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from ci_gate import check
+from ci_gate import check, TEST_SHARDS
 from ci_plan import Plan, classify
 
 
@@ -74,6 +74,10 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(crate=crate):
                 self.assertEqual(classify([f"crates/{crate}/src/lib.rs"], "pull_request"),
                                  Plan(True, True, False, False, False))
+
+    def test_unknown_workflow_fails_closed(self):
+        self.assertEqual(classify([".github/workflows/new-security-gate.yml"], "pull_request"),
+                         Plan(True, True, True, True, True))
 
     def test_unknown_fails_closed(self):
         self.assertEqual(classify(["some-new-dir/file.bin"], "pull_request"), Plan(True, True, True, True, True))
@@ -186,6 +190,19 @@ class GateTests(unittest.TestCase):
         needs = self.make_needs(full=False)
         needs["plan"]["outputs"]["matrix_groups"] = '["__none__"]'
         self.assertEqual(check(needs), [])
+
+    def test_non_pr_gate_requires_all_lanes_and_shards(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                needs = self.make_needs(smoke=True, full=True, compat=True, web=True, platforms=True)
+                self.assertTrue(check(needs, event))  # incomplete shard list
+                outputs = needs["plan"]["outputs"]
+                outputs["groups"] = outputs["matrix_groups"] = json.dumps(TEST_SHARDS)
+                self.assertEqual(check(needs, event), [])
+                outputs["groups"], outputs["matrix_groups"] = "[]", '["__none__"]'
+                needs["ci-test"]["result"] = "skipped"
+                self.assertTrue(check(needs, event))
+                self.assertTrue(check(self.make_needs(), event))
 
     def test_pull_request_skips_compile_only_job(self):
         needs = self.make_needs(full=True)

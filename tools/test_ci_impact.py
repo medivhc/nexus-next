@@ -43,21 +43,20 @@ class ImpactSelectionTests(unittest.TestCase):
                     ALL,
                 )
 
-    def test_drive_core_selects_drive_shards_only(self):
+    def test_drive_core_reaches_core_consumers(self):
         self.assertEqual(
             ci_impact.groups_for_paths(["crates/nexus-drive-core/src/lib.rs"], "pull_request"),
-            ("l1-core", "l2-sim-a", "l2-sim-b", "l3-real-a", "l3-real-b", "l3-infra"),
+            ALL,
         )
 
     def test_web_core_covers_share_tcp_and_share_ssh_shards(self):
         groups = ci_impact.groups_for_paths(["crates/nexus-web-core/src/share.rs"], "pull_request")
-        self.assertIn("l3-core-a", groups)
-        self.assertIn("l3-core-c", groups)
+        self.assertEqual(groups, ALL)
 
-    def test_web_ssh_only_needs_share_ssh_shard(self):
+    def test_web_ssh_reaches_core_dev_consumer(self):
         self.assertEqual(
             ci_impact.groups_for_paths(["crates/nexus-web-ssh/src/lib.rs"], "pull_request"),
-            ("l3-core-c",),
+            ALL,
         )
 
     def test_manual_doc_only_needs_l3_infra(self):
@@ -85,6 +84,15 @@ class ImpactSelectionTests(unittest.TestCase):
                 ALL,
             )
 
+    def test_new_reverse_dependency_to_core_promotes_targeted_crate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for crate, deps in (("nexus-proxy-core", ""), ("nexus-cli", '[dev-dependencies]\nnexus-proxy-core = { path = "../nexus-proxy-core" }\n')):
+                d = root / "crates" / crate
+                d.mkdir(parents=True)
+                (d / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\nversion = "0.1.0"\n{deps}', encoding="utf-8")
+            self.assertEqual(ci_impact.groups_for_paths(["crates/nexus-proxy-core/src/lib.rs"], "pull_request", root), ALL)
+
     def test_unknown_android_tool_falls_back_to_all_shards(self):
         self.assertEqual(
             ci_impact.groups_for_paths(["tools/android_new.py"], "pull_request"),
@@ -97,6 +105,7 @@ class ImpactSelectionTests(unittest.TestCase):
             ["Cargo.lock"],
             ["tools/new_tool.py"],
             [".github/workflows/ci.yml"],
+            [".github/workflows/new-security-gate.yml"],
             ["vendor/iroh/src/lib.rs"],
         ):
             with self.subTest(paths=paths):
@@ -108,7 +117,7 @@ class ImpactSelectionTests(unittest.TestCase):
                 ["crates/nexus-proxy-core/src/lib.rs", "crates/nexus-web-ssh/src/lib.rs"],
                 "pull_request",
             ),
-            ("l1-core", "l3-core-c"),
+            ALL,
         )
 
     def test_non_pull_request_runs_all_shards(self):
