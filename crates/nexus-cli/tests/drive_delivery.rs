@@ -375,7 +375,7 @@ fn private_download_recovers_verified_files_after_interruption() {
 
 #[test]
 fn scoped_source_uses_native_manifest_and_private_publication() {
-    use nexus_cli::{Ctl, drive::{PrivateSourceRequest, PrivateStreamSource, download_private_from_source}};
+    use nexus_cli::{Ctl, drive::{PrivateSourceIdentity, PrivateSourceRequest, PrivateStreamSource, download_private_from_source}};
     use nexus_runtime::CtlClient;
     use nexus_wire::{CtlRequest, DriveRequest};
     use std::{cell::Cell, io, sync::{Mutex, MutexGuard}};
@@ -390,11 +390,11 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
     }
     struct Source<'a> {
         job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize>,
-        revoked: Mutex<bool>,
+        revoked: Mutex<bool>, identity: PrivateSourceIdentity,
     }
     impl<'a> Source<'a> {
         fn new(job: &'a str, pin: &'a str, mode: &'a str) -> Self {
-            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), revoked: Mutex::new(false) }
+            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), revoked: Mutex::new(false), identity: PrivateSourceIdentity::new("fixture-source", 1).unwrap() }
         }
         fn check_request(&self, req: &PrivateSourceRequest<'_>) {
             assert_eq!(req.job, self.job);
@@ -405,6 +405,7 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         }
     }
     impl PrivateStreamSource for Source<'_> {
+        fn identity(&self) -> &PrivateSourceIdentity { &self.identity }
         type Reader = io::Cursor<Vec<u8>>;
         type PublicationGuard<'a> = MutexGuard<'a, bool> where Self: 'a;
         fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
@@ -470,6 +471,27 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         assert!(!denied_owner.join("content").exists());
         assert_eq!(fs::read(denied_owner.join(".partial/a")).unwrap(), b"old!");
         assert_eq!(fs::read(denied_owner.join(".partial/z")).unwrap(), b"tail");
+        // Restart with all bytes staged must still obtain a fresh publication guard.
+        let retry = Source::new("publish-denied", pin, "publish-denied");
+        let denied = download_private_from_source(&no_cat, dir.path(), "publish-denied", "work:/", pin, &retry).await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(retry.opens.get(), 0);
+        assert!(!denied_owner.join("content").exists());
+        // Cat resume and a different registered source cannot adopt this stage.
+        let local = nexus_cli::drive::download_private(&no_cat, dir.path(), "publish-denied", "work:/", pin).await;
+        assert_eq!(local["ok"], false);
+        let mut different = Source::new("publish-denied", pin, "good");
+        different.identity = PrivateSourceIdentity::new("different-source", 1).unwrap();
+        let denied = download_private_from_source(&no_cat, dir.path(), "publish-denied", "work:/", pin, &different).await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(different.opens.get(), 0);
+        assert!(PrivateSourceIdentity::new("fixture-source", 2).is_err());
+        // The same registered source with a fresh authorized guard can publish.
+        let retry = Source::new("publish-denied", pin, "good");
+        let recovered = download_private_from_source(&no_cat, dir.path(), "publish-denied", "work:/", pin, &retry).await;
+        assert_eq!(recovered["ok"], true, "{recovered}");
+        assert_eq!(retry.opens.get(), 0);
+        assert_eq!(recovered["reused_payload_bytes"], 8);
         let source = Source::new("resume", pin, "tail-denied");
         let interrupted = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
         assert_eq!(interrupted["ok"], false);
@@ -486,17 +508,19 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         assert_eq!(source.opens.get(), 1);
         assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old!");
         assert_eq!(fs::read(owner.join("content/z")).unwrap(), b"tail");
-        let duplicate = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
+        let revoked_after_publish = Source::new("resume", pin, "publish-denied");
+        let duplicate = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &revoked_after_publish).await;
         assert_eq!(duplicate["ok"], true);
         assert_eq!(source.opens.get(), 1);
         assert_eq!(duplicate["materialized_payload_bytes"], 0);
+        assert_eq!(revoked_after_publish.opens.get(), 0);
     });
 }
 
 #[test]
 fn owner_source_registry_real_cli() {
-    use nexus_cli::source_authority::{Descriptor, hold_current, hold_current_batch};
-    use nexus_cli::drive::PrivateSourceRequest;
+    use nexus_cli::source_authority::{Descriptor, PinnedSourceAuthority, hold_current, hold_current_batch};
+    use nexus_cli::drive::{PrivateSourceIdentity, PrivateSourceRequest};
     run_real(&["laptop", "other"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
         w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
         w.cli_ok("other", &["init", "--skip-recovery-check"]).await;
@@ -552,6 +576,17 @@ fn owner_source_registry_real_cli() {
         let request = PrivateSourceRequest { job: "job", path: "work:/asset", commit: pin,
             content: manifest.parse().unwrap(), size: 3 };
         let other = PrivateSourceRequest { commit: pin2, ..request.clone() };
+        // Actual local owner control socket and exact pinned directory FD,
+        // without trusting a caller-supplied owner or path alias.
+        let context = PinnedSourceAuthority::open(fs::File::open(&data_dir).unwrap()).await.unwrap();
+        let identity = PrivateSourceIdentity::new("s1", 1).unwrap();
+        assert_eq!(context.resolve(&identity, "work:/asset", pin).await.unwrap(), record);
+        assert!(context.resolve(&identity, "work:/asset", pin2).await.is_err());
+        assert!(context.resolve(&identity, "work:/missing", pin).await.is_err());
+        assert!(context.owner_current().await.is_ok());
+        let guarded = context.hold_current(&record, &request).unwrap();
+        assert_eq!(guarded.descriptors(), &[record.clone()]);
+        drop(guarded);
         let registry = data_dir.join("workspace-source-authority-v1");
         let record_path = registry.join("s1.json");
         let restore = fs::read(&record_path).unwrap();
@@ -563,6 +598,9 @@ fn owner_source_registry_real_cli() {
         fs::set_permissions(&copied, fs::Permissions::from_mode(0o600)).unwrap();
         assert_ne!(w.cli("other", &["drive", "source", "inspect", "s1"]).await.code, 0);
         assert!(hold_current(&other_dir, record.owner, &record, &request).is_err());
+        let other_context = PinnedSourceAuthority::open(fs::File::open(&other_dir).unwrap()).await.unwrap();
+        assert!(other_context.resolve(&identity, "work:/asset", pin).await.is_err());
+        assert!(other_context.hold_current(&record, &request).is_err());
 
         // A path-based local CLI invocation rejects profile and registry symlinks.
         let link_parent = tempfile::tempdir().unwrap();
@@ -610,6 +648,8 @@ fn owner_source_registry_real_cli() {
         let output = w.cli("laptop", &["drive", "source", "revoke", "s1", "--revision", "1", "--approve"]).await;
         assert_eq!(output.code, 0, "{}", output.stderr);
         assert!(hold_current(&data_dir, record.owner, &record, &request).is_err());
+        assert!(context.resolve(&identity, "work:/asset", pin).await.is_err());
+        assert!(context.hold_current(&record, &request).is_err());
         w.restart("laptop", &["--local-only"]).await;
         let inspect = w.cli("laptop", &["drive", "source", "inspect", "s1"]).await;
         assert_eq!(inspect.code, 0);

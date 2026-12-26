@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
+import uuid
 import tempfile
 import time
 
@@ -203,6 +205,15 @@ def check_ui(device, ws, pin, expected_hash, relay):
     assert_payload(0, payload_bytes)
     # Verify real process-death recovery of the already published receipt. Its
     # immutable ID and contents survive, and an explicit retry is idempotent.
+    # Convert the persisted v2 local job to the exact old (unversioned)
+    # record shape while the app is stopped, then exercise real UI recovery.
+    request_record = f"{DATA}/workspace-download.request"
+    persisted = device.shell("cat", request_record)
+    assert "version=2" in persisted and "mode=workspace" in persisted
+    legacy = "\n".join(line for line in persisted.splitlines()
+                       if line not in ("version=2", "mode=workspace")) + "\n"
+    device.shell("am", "force-stop", APP)
+    device.adb("shell", f"printf %s {shlex.quote(legacy)} > {request_record}")
     force_stop_reconnect()
     resume(dir_job)
     assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
@@ -243,6 +254,26 @@ def check_ui(device, ws, pin, expected_hash, relay):
     bad_job = submit(ws + ":/not-present", "下载失败")
     # test -e prints no output; explicitly ask the shell to report the result.
     assert device.adb("shell", f"test ! -e {bad_job}/content && echo absent") == "absent"
+    assert_file(device, file_job + "/content/payload.bin", expected_hash)
+
+    # Inject only the durable future-mode request, not a source transfer.
+    # The same file is known retrievable via Cat, so any silent downgrade
+    # would publish content and this real Activity acceptance would fail.
+    registered_job = str(uuid.uuid4())
+    registered_record = (f"version=2\nmode=registered-source\nnetwork=legacy\n"
+                         f"path={ws}:/nested/payload.bin\ncommit={pin}\njob={registered_job}\n"
+                         f"source_id={source_id}\nsource_revision=1\n")
+    device.shell("am", "force-stop", APP)
+    device.adb("shell", f"printf %s {shlex.quote(registered_record)} > {request_record}")
+    force_stop_reconnect()
+    wait_for("registered-source job restored",
+             lambda: field_text(device, "workspace_download_job") == registered_job
+             and field_text(device, "workspace_download_state") == "下载失败", timeout=35)
+    device.wait_tap("resume explicit source job", lambda item: item == "workspace_download_resume")
+    wait_for("unavailable source path fails closed without Cat",
+             lambda: "不会回退到 Workspace" in field_text(device, "workspace_download_detail"), timeout=35)
+    assert device.adb("shell", f"test ! -e {DATA}/downloads/{registered_job}/content && echo absent") == "absent"
+    assert "mode=registered-source" in device.shell("cat", request_record)
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
 
 

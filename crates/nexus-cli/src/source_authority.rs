@@ -243,12 +243,17 @@ pub fn hold_current(profile: &Path, owner: NodeId, expected: &Descriptor,
     hold_current_batch(profile, owner, &[(expected, request)])
 }
 
-/// Validate all newly fetched files under a single registry lock. Acquiring
+/// Validate all staged files under a single registry lock. Acquiring
 /// one lock per file would conflict with this process's own earlier lock.
 pub fn hold_current_batch(profile: &Path, owner: NodeId,
     requests: &[(&Descriptor, &crate::drive::PrivateSourceRequest<'_>)]) -> io::Result<SourceGuard> {
-    if requests.is_empty() || requests.len() > MAX_RECORDS { return Err(denied()); }
     let pinned = trusted_profile(profile)?;
+    hold_current_batch_pinned(pinned, owner, requests)
+}
+
+fn hold_current_batch_pinned(pinned: fs::File, owner: NodeId,
+    requests: &[(&Descriptor, &crate::drive::PrivateSourceRequest<'_>)]) -> io::Result<SourceGuard> {
+    if requests.is_empty() || requests.len() > MAX_RECORDS { return Err(denied()); }
     let store = Store::open(&pinned, false)?;
     let lock = store.lock()?;
     let mut records = Vec::new();
@@ -262,6 +267,59 @@ pub fn hold_current_batch(profile: &Path, owner: NodeId,
         records.push(record);
     }
     Ok(SourceGuard { _lock: lock, _profile: pinned, _registry: store.dir, records })
+}
+
+/// Local app adapter context. A live owner is derived from the already-pinned
+/// private profile control socket, never from a caller ID or descriptor JSON.
+/// The context retains the directory FD for all descriptor reads and locking.
+pub struct PinnedSourceAuthority {
+    profile: fs::File,
+    ctl: UnixCtl,
+    owner: NodeId,
+}
+impl PinnedSourceAuthority {
+    pub async fn open(profile: fs::File) -> io::Result<Self> {
+        let m = profile.metadata()?;
+        if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw()
+            || m.permissions().mode() & 0o7777 != 0o700 { return Err(denied()); }
+        let socket = PathBuf::from(format!("/proc/self/fd/{}/ctl.sock", profile.as_raw_fd()));
+        let ctl = UnixCtl::at_socket(socket, None);
+        let owner = enrolled_owner(&ctl).await?;
+        Ok(Self { profile, ctl, owner })
+    }
+
+    pub fn control(&self) -> &UnixCtl { &self.ctl }
+
+    /// Resolve the explicitly selected ID/revision against live pinned Workspace
+    /// metadata before any external network operation. Registration URL and
+    /// certificate identity come exclusively from the trusted local registry.
+    pub async fn resolve(&self, identity: &crate::drive::PrivateSourceIdentity, path: &str, commit: &str)
+        -> io::Result<Descriptor> {
+        let commit = full_hash(commit)?;
+        let (manifest, size) = pinned_file(&self.ctl, path, &commit).await?;
+        if enrolled_owner(&self.ctl).await? != self.owner { return Err(denied()); }
+        let store = Store::open(&self.profile, false)?;
+        let _guard = store.lock()?;
+        let record = store.read(self.owner, identity.id())?;
+        if record.revoked || record.revision != identity.revision() || record.path != path
+            || record.commit != commit || record.manifest != manifest || record.size != size {
+            return Err(denied());
+        }
+        Ok(record)
+    }
+
+    /// Exact descriptor recheck under the pinned registry's mutation lock.
+    /// Caller must additionally hold its network/service generation guard
+    /// across final publication and revalidate the live owner before acquiring it.
+    pub fn hold_current(&self, expected: &Descriptor,
+        request: &crate::drive::PrivateSourceRequest<'_>) -> io::Result<SourceGuard> {
+        hold_current_batch_pinned(self.profile.try_clone()?, self.owner, &[(expected, request)])
+    }
+
+    pub async fn owner_current(&self) -> io::Result<()> {
+        if enrolled_owner(&self.ctl).await? != self.owner { return Err(denied()); }
+        Ok(())
+    }
 }
 
 async fn enrolled_owner(ctl: &UnixCtl) -> io::Result<NodeId> {
@@ -298,23 +356,19 @@ pub async fn run_owner(profile: &Path, cmd: &SourceCmd, as_agent: bool, sink: &m
 /// Recheck its UID/mode before even contacting its owner control socket.
 pub async fn run_owner_pinned(pinned: fs::File, cmd: &SourceCmd, sink: &mut impl Sink) -> i32 {
     let run = async {
-        let m = pinned.metadata()?;
-        if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw()
-            || m.permissions().mode() & 0o7777 != 0o700 { return Err(denied()); }
-        // Unix socket lookup also uses the pinned profile inode. This owner
-        // entry intentionally fails closed on platforms without procfs fd paths.
-        let socket = PathBuf::from(format!("/proc/self/fd/{}/ctl.sock", pinned.as_raw_fd()));
-        let ctl = UnixCtl::at_socket(socket, None);
-        let owner = enrolled_owner(&ctl).await?;
+        let context = PinnedSourceAuthority::open(pinned).await?;
+        let ctl = context.control();
+        let owner = context.owner;
+        let pinned = &context.profile;
         match cmd {
             SourceCmd::Register { id, path, at, https, cert_sha256, approve } => {
                 if !approve || !valid_id(id) { return Err(denied()); }
                 let commit = full_hash(at)?;
                 let (https, tls_dns_name) = https_identity(https)?;
                 let cert_sha256 = full_hash(cert_sha256)?;
-                let (manifest, size) = pinned_file(&ctl, path, &commit).await?;
-                if enrolled_owner(&ctl).await? != owner { return Err(denied()); }
-                let store = Store::open(&pinned, true)?;
+                let (manifest, size) = pinned_file(ctl, path, &commit).await?;
+                if enrolled_owner(ctl).await? != owner { return Err(denied()); }
+                let store = Store::open(pinned, true)?;
                 let _guard = store.lock()?;
                 let record = Descriptor { owner, profile_device: store.profile_device, profile_inode: store.profile_inode,
                     id: id.clone(), revision: 1, revoked: false, path: path.clone(),
@@ -324,13 +378,13 @@ pub async fn run_owner_pinned(pinned: fs::File, cmd: &SourceCmd, sink: &mut impl
                 Ok(record)
             }
             SourceCmd::Inspect { id } => {
-                let store = Store::open(&pinned, false)?;
+                let store = Store::open(pinned, false)?;
                 let _guard = store.lock()?;
                 store.read(owner, id)
             }
             SourceCmd::Revoke { id, revision, approve } => {
                 if !approve { return Err(denied()); }
-                let store = Store::open(&pinned, false)?;
+                let store = Store::open(pinned, false)?;
                 let _guard = store.lock()?;
                 let mut record = store.read(owner, id)?;
                 if record.revoked || record.revision != *revision { return Err(denied()); }
