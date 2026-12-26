@@ -31,6 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut listen_udp: SocketAddr = "0.0.0.0:34400".parse()?;
     let mut relay_udp: Option<SocketAddr> = None;
     let mut relay_wss: Option<SocketAddr> = None;
+    let mut relay_wss_sni: Option<String> = None;
+    let mut relay_wss_path: Option<String> = None;
     let mut role = NodeRole::Router;
     let mut public_backbone = false;
     let mut tun_name: Option<String> = Some("nm0".to_string());
@@ -62,6 +64,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--relay-wss" => {
                 i += 1;
                 relay_wss = Some(args[i].parse()?);
+            }
+            "--relay-wss-sni" => {
+                i += 1;
+                relay_wss_sni = Some(args[i].clone());
+            }
+            "--relay-wss-path" => {
+                i += 1;
+                relay_wss_path = Some(args[i].clone());
             }
             "--role" => {
                 i += 1;
@@ -194,7 +204,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status_file,
     };
 
-    let daemon = MeshDaemon::start(cfg, tun).await?;
+    let daemon =
+        MeshDaemon::start_with_wss_options(cfg, tun, relay_wss_sni, relay_wss_path).await?;
     let st = daemon.status().await;
     eprintln!(
         "nexus-mesh node={} vip4={} vip6={} udp={}",

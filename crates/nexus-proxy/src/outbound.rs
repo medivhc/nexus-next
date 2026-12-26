@@ -150,6 +150,24 @@ pub enum OutboundSpec {
     },
 }
 
+impl OutboundSpec {
+    /// 返回代理服务器监听地址（`Direct` 无上游服务器地址）。
+    pub fn server_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Direct => None,
+            Self::Socks5 { addr, .. }
+            | Self::HttpConnect { addr, .. }
+            | Self::Trojan { addr, .. }
+            | Self::ShadowsocksAead { addr, .. }
+            | Self::Vless { addr, .. } => Some(*addr),
+        }
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        matches!(self, Self::Trojan { .. } | Self::ShadowsocksAead { .. })
+    }
+}
+
 /// 统一的异步字节流（供 `tokio::io::copy_bidirectional` 零封装转发）。
 pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for T {}
@@ -172,13 +190,86 @@ pub async fn dial_outbound(
     spec: &OutboundSpec,
     target: &TargetAddr,
 ) -> io::Result<BoxedProxyStream> {
-    if matches!(spec, OutboundSpec::Trojan { .. } | OutboundSpec::ShadowsocksAead { .. }) {
+    if spec.is_quarantined() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "experimental Trojan/Shadowsocks quarantined pending authentication and interoperability",
         ));
     }
     dial_outbound_unchecked(spec, target).await
+}
+
+/// 有序多跳代理链拨号（`hop_0 -> hop_1 -> ... -> target`）。
+///
+/// 在打开任何套接字前预检全链合法性：拒绝空链、拒绝链内含隔离协议或 `Direct`，绝不静默缩成单跳。
+pub async fn dial_outbound_chain(
+    specs: &[OutboundSpec],
+    target: &TargetAddr,
+) -> io::Result<BoxedProxyStream> {
+    if specs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty outbound chain",
+        ));
+    }
+    if specs.len() == 1 {
+        return dial_outbound(&specs[0], target).await;
+    }
+    for spec in specs {
+        if spec.is_quarantined() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "quarantined outbound is not allowed in proxy chain",
+            ));
+        }
+        if spec.server_addr().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Direct outbound cannot appear inside a multi-hop proxy chain",
+            ));
+        }
+    }
+
+    // 第 0 跳连接至第 1 跳代理地址
+    let hop1_addr = specs[1].server_addr().expect("validated above");
+    let first_target = TargetAddr::new(hop1_addr.ip().to_string(), hop1_addr.port());
+    let mut stream = dial_outbound(&specs[0], &first_target).await?;
+
+    // 后续每一跳在既有隧道流上执行协议握手，指向下一跳地址或最终目标
+    for idx in 1..specs.len() {
+        let next_target = if idx + 1 < specs.len() {
+            let next_addr = specs[idx + 1].server_addr().expect("validated above");
+            TargetAddr::new(next_addr.ip().to_string(), next_addr.port())
+        } else {
+            target.clone()
+        };
+        match &specs[idx] {
+            OutboundSpec::Socks5 {
+                username, password, ..
+            } => {
+                socks5_handshake(
+                    &mut stream,
+                    &next_target,
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await?;
+            }
+            OutboundSpec::HttpConnect { basic_auth, .. } => {
+                http_connect_handshake(&mut stream, &next_target, basic_auth.as_deref()).await?;
+            }
+            OutboundSpec::Vless { uuid, .. } => {
+                vless_handshake(&mut stream, &next_target, uuid).await?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported hop protocol in multi-hop proxy chain",
+                ));
+            }
+        }
+    }
+    Ok(stream)
 }
 
 // Internal historical prototype only. Public callers must pass the quarantine above.
@@ -246,34 +337,43 @@ async fn dial_outbound_unchecked(
         OutboundSpec::Vless { addr, uuid } => {
             let mut tcp = TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
-            let mut hdr = Vec::with_capacity(24 + target.host.len());
-            hdr.push(0x00); // VLESS version 0
-            hdr.extend_from_slice(uuid);
-            hdr.push(0x00); // addons length 0
-            hdr.push(0x01); // TCP command
-            hdr.extend_from_slice(&target.encode_vless_addr()?);
-            tcp.write_all(&hdr).await?;
-            tcp.flush().await?;
-            // 读取 VLESS 响应头（version(1) + addon_len(1) + addons）
-            let mut resp = [0u8; 2];
-            tcp.read_exact(&mut resp).await?;
-            if resp[0] != 0x00 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid vless response version",
-                ));
-            }
-            if resp[1] > 0 {
-                let mut skip = vec![0u8; resp[1] as usize];
-                tcp.read_exact(&mut skip).await?;
-            }
+            vless_handshake(&mut tcp, target, uuid).await?;
             Ok(Box::new(tcp))
         }
     }
 }
 
-async fn socks5_handshake(
-    s: &mut TcpStream,
+async fn vless_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    target: &TargetAddr,
+    uuid: &[u8; 16],
+) -> io::Result<()> {
+    let mut hdr = Vec::with_capacity(24 + target.host.len());
+    hdr.push(0x00); // VLESS version 0
+    hdr.extend_from_slice(uuid);
+    hdr.push(0x00); // addons length 0
+    hdr.push(0x01); // TCP command
+    hdr.extend_from_slice(&target.encode_vless_addr()?);
+    stream.write_all(&hdr).await?;
+    stream.flush().await?;
+    // 读取 VLESS 响应头（version(1) + addon_len(1) + addons）
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await?;
+    if resp[0] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid vless response version",
+        ));
+    }
+    if resp[1] > 0 {
+        let mut skip = vec![0u8; resp[1] as usize];
+        stream.read_exact(&mut skip).await?;
+    }
+    Ok(())
+}
+
+async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
     target: &TargetAddr,
     username: Option<&str>,
     password: Option<&str>,
@@ -368,8 +468,8 @@ pub(crate) async fn skip_socks_addr<R: AsyncRead + Unpin>(r: &mut R, atyp: u8) -
     Ok(())
 }
 
-async fn http_connect_handshake(
-    s: &mut TcpStream,
+async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
     target: &TargetAddr,
     basic_auth: Option<&str>,
 ) -> io::Result<()> {
@@ -453,11 +553,7 @@ struct SsAeadStream {
 }
 
 impl SsAeadStream {
-    async fn connect(
-        mut inner: TcpStream,
-        cipher: SsCipher,
-        password: &str,
-    ) -> io::Result<Self> {
+    async fn connect(mut inner: TcpStream, cipher: SsCipher, password: &str) -> io::Result<Self> {
         let master_key = ss_derive_master_key(password);
         let mut salt = [0u8; SS_SALT_LEN];
         getrandom::fill(&mut salt).map_err(|_| io::Error::other("getrandom failed"))?;
@@ -481,11 +577,7 @@ impl SsAeadStream {
     }
 
     #[cfg(test)]
-    async fn accept(
-        mut inner: TcpStream,
-        cipher: SsCipher,
-        password: &str,
-    ) -> io::Result<Self> {
+    async fn accept(mut inner: TcpStream, cipher: SsCipher, password: &str) -> io::Result<Self> {
         let master_key = ss_derive_master_key(password);
         let mut peer_salt = [0u8; SS_SALT_LEN];
         inner.read_exact(&mut peer_salt).await?;
@@ -784,7 +876,8 @@ mod quarantined_protocol_tests {
         // 2. Native Trojan TLS 1.3 loopback
         {
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let cert = rcgen::generate_simple_self_signed(vec!["trojan.local".to_string()]).unwrap();
+            let cert =
+                rcgen::generate_simple_self_signed(vec!["trojan.local".to_string()]).unwrap();
             let cert_der = cert.cert.der().clone();
             let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
             let srv_cfg = ServerConfig::builder()

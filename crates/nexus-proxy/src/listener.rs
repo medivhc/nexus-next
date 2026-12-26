@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,16 +19,21 @@ use nexus_proxy_core::path_planner::{
     PathHealth, PathStatsTracker, PlanDecision, PlannerConfig,
 };
 use nexus_proxy_core::pipeline::{
-    ExitCandidate, UidTrustState, UnifiedDecision, UnifiedPolicyEngine,
+    ExitCandidate, R107HardPolicy, UidTrustState, UnifiedDecision, UnifiedPolicyEngine,
 };
-use nexus_proxy_core::rules::{MatchContext, NetworkProto};
+use nexus_proxy_core::policy_sync::{
+    EffectivePolicy, PolicyDelta, PolicySyncState, SignedPolicyEnvelope, SyncError,
+};
+use nexus_proxy_core::rules::{
+    parse_clash_rule_line, CompiledRuleEngine, MatchContext, NetworkProto,
+};
 use nexus_proxy_core::sniff::sniff_tcp;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 use crate::health::HealthCache;
-use crate::outbound::{dial_outbound, OutboundSpec, TargetAddr};
+use crate::outbound::{dial_outbound, dial_outbound_chain, OutboundSpec, TargetAddr};
 
 /// 经由 Mesh 数据面建立的双向异步流。
 pub trait AsyncDuplexStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -87,6 +93,7 @@ pub struct NativeProxyEngine {
     exits: Arc<RwLock<Vec<ExitCandidate>>>,
     mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
     path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>>,
+    policy_sync: Arc<RwLock<Option<PolicySyncState>>>,
     health: HealthCache,
 }
 
@@ -113,12 +120,15 @@ impl NativeProxyEngine {
         let exits = Arc::new(RwLock::new(exits));
         let mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>> = Arc::new(RwLock::new(None));
         let path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>> = Arc::new(RwLock::new(None));
+        let policy_sync: Arc<RwLock<Option<PolicySyncState>>> = Arc::new(RwLock::new(None));
+        let rr_counter = Arc::new(AtomicU64::new(0));
 
         let p = Arc::clone(&policy);
         let o = Arc::clone(&outbounds);
         let e = Arc::clone(&exits);
         let mb = Arc::clone(&mesh_bridge);
         let pr = Arc::clone(&path_runtime);
+        let rr = Arc::clone(&rr_counter);
         let h = health.clone();
         tokio::spawn(async move {
             loop {
@@ -134,9 +144,10 @@ impl NativeProxyEngine {
                 let e = Arc::clone(&e);
                 let mb = Arc::clone(&mb);
                 let pr = Arc::clone(&pr);
+                let rr = Arc::clone(&rr);
                 let h = h.clone();
                 tokio::spawn(async move {
-                    let _ = handle_client(client, p, o, e, mb, pr, h).await;
+                    let _ = handle_client(client, p, o, e, mb, pr, rr, h).await;
                 });
             }
         });
@@ -148,6 +159,7 @@ impl NativeProxyEngine {
             exits,
             mesh_bridge,
             path_runtime,
+            policy_sync,
             health,
         })
     }
@@ -171,6 +183,33 @@ impl NativeProxyEngine {
     /// 注入或清除 Mesh 数据面桥接器（用于 `MeshInternal` 与 `MeshExit` 决策转发）。
     pub async fn set_mesh_bridge(&self, bridge: Option<Arc<dyn MeshBridge>>) {
         *self.mesh_bridge.write().await = bridge;
+    }
+
+    /// 绑定跨设备签名增量策略同步状态机（Track B：`R408`/`R409`）。
+    pub async fn attach_policy_sync(&self, state: PolicySyncState) {
+        *self.policy_sync.write().await = Some(state);
+    }
+
+    /// 返回当前已验签生效的策略版本号（未绑定同步器时为 0）。
+    pub async fn synced_policy_revision(&self) -> u64 {
+        self.policy_sync
+            .read()
+            .await
+            .as_ref()
+            .map_or(0, PolicySyncState::last_revision)
+    }
+
+    /// 验签并原子热更新全局同步策略与本地覆写层；验签或版本回滚失败时保持旧策略不变（fail-closed）。
+    pub async fn apply_signed_policy(
+        &self,
+        envelope: &SignedPolicyEnvelope,
+    ) -> Result<(EffectivePolicy, Option<PolicyDelta>), SyncError> {
+        let mut sync_guard = self.policy_sync.write().await;
+        let state = sync_guard.as_mut().ok_or(SyncError::UnauthorizedSigner)?;
+        let (eff, delta) = state.apply_envelope(envelope)?;
+        let mut pol = self.policy.write().await;
+        apply_effective_policy_to_engine(&mut pol, &eff);
+        Ok((eff, delta))
     }
 
     /// Enable experimental telemetry/cooldown only for the exact policy-selected outbound.
@@ -201,6 +240,85 @@ impl NativeProxyEngine {
     }
 }
 
+fn apply_effective_policy_to_engine(engine: &mut UnifiedPolicyEngine, eff: &EffectivePolicy) {
+    engine.global_reject_suffixes = eff.reject_suffixes.iter().cloned().collect();
+    let mut r107_rules = Vec::new();
+    let mut r107_policies = BTreeMap::new();
+    for (suffix, fixed) in &eff.r107_fixed_exit_rules {
+        let pol_name = format!("sync-fixed:{suffix}");
+        let region = eff.r107_region_rules.get(suffix).cloned();
+        r107_policies.insert(
+            pol_name.clone(),
+            R107HardPolicy {
+                name: pol_name.clone(),
+                fixed_exit: Some(fixed.clone()),
+                region,
+                require_stable_egress: true,
+            },
+        );
+        r107_rules.push((suffix.clone(), pol_name));
+    }
+    for (suffix, region) in &eff.r107_region_rules {
+        if eff.r107_fixed_exit_rules.contains_key(suffix) {
+            continue;
+        }
+        let pol_name = format!("sync-region:{suffix}");
+        r107_policies.insert(
+            pol_name.clone(),
+            R107HardPolicy {
+                name: pol_name.clone(),
+                fixed_exit: None,
+                region: Some(region.clone()),
+                require_stable_egress: true,
+            },
+        );
+        r107_rules.push((suffix.clone(), pol_name));
+    }
+    engine.global_r107_domain_rules = r107_rules;
+    engine.r107_policies = r107_policies;
+    let parsed_rules = eff
+        .proxy_rules
+        .iter()
+        .filter_map(|r| {
+            let line = if r.no_resolve {
+                format!("{},{},{},no-resolve", r.kind, r.pattern, r.action)
+            } else {
+                format!("{},{},{}", r.kind, r.pattern, r.action)
+            };
+            parse_clash_rule_line(&line)
+        })
+        .collect();
+    engine.clash_engine = CompiledRuleEngine::compile(parsed_rules);
+    engine.default_action = eff.default_action.clone();
+}
+
+fn compute_flow_hash(target: &TargetAddr) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(target.host.as_bytes());
+    hasher.update(&target.port.to_be_bytes());
+    let digest = hasher.finalize();
+    let bytes: [u8; 8] = digest.as_bytes()[..8].try_into().expect("8 bytes");
+    u64::from_le_bytes(bytes)
+}
+
+async fn send_http_error(client: &mut TcpStream, is_http_connect: bool, status_line: &[u8]) {
+    if is_http_connect {
+        let _ = client.write_all(status_line).await;
+        let _ = client.flush().await;
+    }
+}
+
+async fn send_http_established(client: &mut TcpStream, is_http_connect: bool) -> io::Result<()> {
+    if is_http_connect {
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        client.flush().await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     mut client: TcpStream,
     policy: Arc<RwLock<UnifiedPolicyEngine>>,
@@ -208,6 +326,7 @@ async fn handle_client(
     exits: Arc<RwLock<Vec<ExitCandidate>>>,
     mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
     path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>>,
+    rr_counter: Arc<AtomicU64>,
     health: HealthCache,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
@@ -216,8 +335,9 @@ async fn handle_client(
     let (target, is_socks5) = if first[0] == 0x05 {
         (accept_socks5_connect(&mut client).await?, true)
     } else {
-        (accept_http_connect(&mut client, first[0]).await?, false)
+        (parse_http_connect(&mut client, first[0]).await?, false)
     };
+    let is_http_connect = !is_socks5;
 
     // 若目标仅是 IP 字面量，尝试非阻塞嗅探首包 TLS SNI / HTTP Host（仅 peek，不消耗字节流）。
     let mut sniffed_domain: Option<String> = None;
@@ -261,88 +381,280 @@ async fn handle_client(
 
     let h_snap = health.snapshot().await;
     let e_snap = exits.read().await.clone();
-    let decision =
-        policy
-            .read()
-            .await
-            .decide(&ctx, UidTrustState::NotRequired, &e_snap, &h_snap, 0);
+    let flow_hash = compute_flow_hash(&target);
+    let rr_seq = rr_counter.fetch_add(1, Ordering::Relaxed);
+    let decision = policy.read().await.decide_with_rr(
+        &ctx,
+        UidTrustState::NotRequired,
+        &e_snap,
+        &h_snap,
+        flow_hash,
+        rr_seq,
+    );
 
     match decision {
         UnifiedDecision::Direct => {
             let maybe_plan = select_runtime_plan(&path_runtime, None).await;
             if let Some(plan) = maybe_plan {
-                return dial_planned_path(client, target, plan, OutboundSpec::Direct, path_runtime)
-                    .await;
+                return dial_planned_path(
+                    client,
+                    is_http_connect,
+                    target,
+                    plan,
+                    OutboundSpec::Direct,
+                    path_runtime,
+                )
+                .await;
             }
-            let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
+            let mut upstream = match dial_outbound(&OutboundSpec::Direct, &target).await {
+                Ok(s) => s,
+                Err(e) => {
+                    send_http_error(
+                        &mut client,
+                        is_http_connect,
+                        b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                    )
+                    .await;
+                    return Err(e);
+                }
+            };
+            send_http_established(&mut client, is_http_connect).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
         UnifiedDecision::ProxyOutbound(chain) => {
-            // A RelayChain is ordered, not a set of alternate exits. Until the
-            // listener implements every hop, refuse multi-hop chains rather
-            // than silently skipping unknown or additional required hops.
-            let [name] = chain.as_slice() else {
+            if chain.is_empty() {
+                send_http_error(
+                    &mut client,
+                    is_http_connect,
+                    b"HTTP/1.1 403 Forbidden\r\n\r\n",
+                )
+                .await;
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "unsupported or empty ordered proxy chain",
-                ));
-            };
-            if name.eq_ignore_ascii_case("REJECT") || name.eq_ignore_ascii_case("REJECT-DROP") {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "rejected by rule",
+                    "empty proxy outbound chain",
                 ));
             }
-            if name.eq_ignore_ascii_case("DIRECT") {
-                let maybe_plan = select_runtime_plan(&path_runtime, None).await;
-                if let Some(plan) = maybe_plan {
-                    return dial_planned_path(client, target, plan, OutboundSpec::Direct, path_runtime)
-                        .await;
+            if chain.len() == 1 {
+                let name = &chain[0];
+                if name.eq_ignore_ascii_case("REJECT") || name.eq_ignore_ascii_case("REJECT-DROP") {
+                    send_http_error(
+                        &mut client,
+                        is_http_connect,
+                        b"HTTP/1.1 403 Forbidden\r\n\r\n",
+                    )
+                    .await;
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "rejected by rule",
+                    ));
                 }
-                let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
+                if name.eq_ignore_ascii_case("DIRECT") {
+                    let maybe_plan = select_runtime_plan(&path_runtime, None).await;
+                    if let Some(plan) = maybe_plan {
+                        return dial_planned_path(
+                            client,
+                            is_http_connect,
+                            target,
+                            plan,
+                            OutboundSpec::Direct,
+                            path_runtime,
+                        )
+                        .await;
+                    }
+                    let mut upstream = match dial_outbound(&OutboundSpec::Direct, &target).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            send_http_error(
+                                &mut client,
+                                is_http_connect,
+                                b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                    };
+                    send_http_established(&mut client, is_http_connect).await?;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    return Ok(());
+                }
+                // Verify the exact policy-selected outbound before any planning.
+                let Some(spec) = outbounds.read().await.get(name).cloned() else {
+                    send_http_error(
+                        &mut client,
+                        is_http_connect,
+                        b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                    )
+                    .await;
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unknown outbound: {name}"),
+                    ));
+                };
+                let maybe_plan = select_runtime_plan(&path_runtime, Some(name)).await;
+                if let Some(plan) = maybe_plan {
+                    return dial_planned_path(
+                        client,
+                        is_http_connect,
+                        target,
+                        plan,
+                        spec,
+                        path_runtime,
+                    )
+                    .await;
+                }
+                let mut upstream = match dial_outbound(&spec, &target).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        send_http_error(
+                            &mut client,
+                            is_http_connect,
+                            b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                };
+                send_http_established(&mut client, is_http_connect).await?;
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 return Ok(());
             }
-            // Verify the exact policy-selected outbound before any planning.
-            let spec = outbounds.read().await.get(name).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("unknown outbound: {name}"))
-            })?;
-            let maybe_plan = select_runtime_plan(&path_runtime, Some(name)).await;
-            if let Some(plan) = maybe_plan {
-                return dial_planned_path(client, target, plan, spec, path_runtime).await;
-            }
-            let mut upstream = dial_outbound(&spec, &target).await?;
+
+            // 有序多跳代理链（A -> B -> ... -> target）：逐跳校验且禁止环路，绝不截断为单跳。
+            let specs: Vec<OutboundSpec> = {
+                let ob_guard = outbounds.read().await;
+                let mut seen_hops = std::collections::BTreeSet::new();
+                let mut resolved = Vec::with_capacity(chain.len());
+                for hop_name in &chain {
+                    if !seen_hops.insert(hop_name.as_str()) {
+                        drop(ob_guard);
+                        send_http_error(
+                            &mut client,
+                            is_http_connect,
+                            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+                        )
+                        .await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("cyclic duplicate hop {hop_name} in multi-hop proxy chain"),
+                        ));
+                    }
+                    if hop_name.eq_ignore_ascii_case("REJECT")
+                        || hop_name.eq_ignore_ascii_case("REJECT-DROP")
+                        || hop_name.eq_ignore_ascii_case("DIRECT")
+                    {
+                        drop(ob_guard);
+                        send_http_error(
+                            &mut client,
+                            is_http_connect,
+                            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+                        )
+                        .await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("illegal hop {hop_name} inside multi-hop proxy chain"),
+                        ));
+                    }
+                    let Some(spec) = ob_guard.get(hop_name).cloned() else {
+                        drop(ob_guard);
+                        send_http_error(
+                            &mut client,
+                            is_http_connect,
+                            b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                        )
+                        .await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("unknown outbound in proxy chain: {hop_name}"),
+                        ));
+                    };
+                    resolved.push(spec);
+                }
+                resolved
+            };
+            let mut upstream = match dial_outbound_chain(&specs, &target).await {
+                Ok(s) => s,
+                Err(e) => {
+                    send_http_error(
+                        &mut client,
+                        is_http_connect,
+                        b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                    )
+                    .await;
+                    return Err(e);
+                }
+            };
+            send_http_established(&mut client, is_http_connect).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
         UnifiedDecision::MeshInternal => {
-            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
-                io::Error::new(
+            let Some(bridge) = mesh_bridge.read().await.clone() else {
+                send_http_error(
+                    &mut client,
+                    is_http_connect,
+                    b"HTTP/1.1 403 Forbidden\r\n\r\n",
+                )
+                .await;
+                return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "mesh internal/exit route must use mesh data plane",
-                )
-            })?;
+                ));
+            };
             // 桥接失败严格 fail-closed，绝不降级 Direct。
-            let mut upstream = bridge.dial(MeshDialTarget::Internal(target)).await?;
+            let mut upstream = match bridge.dial(MeshDialTarget::Internal(target)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    send_http_error(
+                        &mut client,
+                        is_http_connect,
+                        b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                    )
+                    .await;
+                    return Err(e);
+                }
+            };
+            send_http_established(&mut client, is_http_connect).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
         UnifiedDecision::MeshExit(exit_id) => {
-            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
-                io::Error::new(
+            let Some(bridge) = mesh_bridge.read().await.clone() else {
+                send_http_error(
+                    &mut client,
+                    is_http_connect,
+                    b"HTTP/1.1 403 Forbidden\r\n\r\n",
+                )
+                .await;
+                return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "mesh internal/exit route must use mesh data plane",
-                )
-            })?;
+                ));
+            };
             // 桥接失败严格 fail-closed，绝不降级 Direct。
-            let mut upstream = bridge
-                .dial(MeshDialTarget::Exit { exit_id, target })
-                .await?;
+            let mut upstream = match bridge.dial(MeshDialTarget::Exit { exit_id, target }).await {
+                Ok(s) => s,
+                Err(e) => {
+                    send_http_error(
+                        &mut client,
+                        is_http_connect,
+                        b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                    )
+                    .await;
+                    return Err(e);
+                }
+            };
+            send_http_established(&mut client, is_http_connect).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
         UnifiedDecision::RejectByRule | UnifiedDecision::RejectFailClosed(_) => {
+            send_http_error(
+                &mut client,
+                is_http_connect,
+                b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            )
+            .await;
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("blocked by unified policy: {decision:?}"),
@@ -402,6 +714,7 @@ async fn select_runtime_plan(
 
 async fn dial_planned_path(
     mut client: TcpStream,
+    is_http_connect: bool,
     target: TargetAddr,
     plan: PlanDecision,
     spec: OutboundSpec,
@@ -410,6 +723,12 @@ async fn dial_planned_path(
     let candidate_id = match plan {
         PlanDecision::Selected { candidate_id, .. } => candidate_id,
         PlanDecision::FailClosed { reason } => {
+            send_http_error(
+                &mut client,
+                is_http_connect,
+                b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            )
+            .await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("path planner fail-closed: {reason:?}"),
@@ -437,6 +756,7 @@ async fn dial_planned_path(
                     );
                 }
             }
+            send_http_established(&mut client, is_http_connect).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
@@ -448,6 +768,12 @@ async fn dial_planned_path(
                     rt.tracker.record_failure(&candidate_id, now_ms);
                 }
             }
+            send_http_error(
+                &mut client,
+                is_http_connect,
+                b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            )
+            .await;
             Err(err)
         }
     }
@@ -511,7 +837,7 @@ async fn accept_socks5_connect(client: &mut TcpStream) -> io::Result<TargetAddr>
     Ok(TargetAddr::new(host, port))
 }
 
-async fn accept_http_connect(client: &mut TcpStream, first_byte: u8) -> io::Result<TargetAddr> {
+async fn parse_http_connect(client: &mut TcpStream, first_byte: u8) -> io::Result<TargetAddr> {
     let mut buf = Vec::with_capacity(512);
     buf.push(first_byte);
     let mut b = [0u8; 1];
@@ -543,8 +869,5 @@ async fn accept_http_connect(client: &mut TcpStream, first_byte: u8) -> io::Resu
     let port: u16 = port_s
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid CONNECT port"))?;
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
     Ok(TargetAddr::new(host, port))
 }
