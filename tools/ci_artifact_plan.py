@@ -11,15 +11,26 @@ import argparse
 import json
 from pathlib import Path, PurePosixPath
 from collections import Counter
+from types import MappingProxyType
+import re
 
 from ci_evidence_catalog import (HEX40, HEX64, REQUIRED_BUILD_ENV, canonical,
     digest, exact_keys, require, sha, string, text_map, unique)
 
 CONTEXT = {"source_commit","source_tree","lock_sha256","toolchain_sha256",
            "target_triple","rustc_host","checkout_root","build_argv","environment",
-           "closure_sha256","runtime_files"}
+           "closure_sha256","runtime_files","rustc_executable","rustc_sha256"}
 PACK = {"reference_id","context","metadata","compiler_artifacts","compiler_commands"}
-COMMAND = {"qualified_target","argv","artifact_sha256"}
+COMMAND = {"qualified_target","argv","artifact_sha256","output"}
+# Exact reviewed immutable source census; arbitrary input cannot redefine reference
+# coverage. Future catalog regeneration requires a reviewed fingerprint update.
+CATALOG_FINGERPRINT = "9b261c38c91e9ae44650aeb411a50d81f6123e764bde74aad367480a54d0e03e"
+# Compiler expectations must be supplied by a separately authenticated, reviewed
+# capture of this frozen catalog, never by the evidence pack or a CLI flag.
+# No such expectation is available in v1: the production table stays empty.
+_VERIFIED_EXPECTATIONS = MappingProxyType({})
+EXPECTATION = {"runtime_files","compiler_artifacts_sha256","compiler_commands_sha256",
+               "rustc_executable","rustc_sha256"}
 CAPS = {"l3-real-a":["reference_shell","linux_when_required","net_admin_when_required"],
         "l3-real-b":["reference_shell","linux_when_required","net_admin_when_required"],
         "l3-infra":["reference_shell","linux_when_required","net_admin_when_required"]}
@@ -29,6 +40,33 @@ def absolute(path, label):
     p=PurePosixPath(path)
     require(p.is_absolute() and ".." not in p.parts and str(p)==path,f"noncanonical {label}")
     return p
+
+def validate_catalog(catalog):
+    require(catalog.get("schema")==1 and catalog.get("optimization_enabled") is False,"unsupported catalog")
+    tasks=catalog["tasks"]
+    refs=unique([sha(t["id"],HEX64,"reference task id") for t in tasks],"reference task")
+    dag=exact_keys(catalog["reference_dag"],{"nodes","edges"},"reference DAG")
+    require(isinstance(dag["nodes"],list) and set(unique(dag["nodes"],"DAG node"))==set(refs),
+            "DAG node coverage mismatch")
+    expected=[]
+    previous={}
+    for t in tasks:
+        shard=string(t["shard"],"reference shard")
+        if shard in previous:
+            expected.append((previous[shard],t["id"],"reference_shard_order"))
+        previous[shard]=t["id"]
+    require(isinstance(dag["edges"],list),"missing DAG edges")
+    actual=[]
+    for edge in dag["edges"]:
+        exact_keys(edge,{"from","to","kind"},"DAG edge")
+        require(edge["from"] in refs and edge["to"] in refs,"DAG edge has unknown endpoint")
+        actual.append((edge["from"],edge["to"],edge["kind"]))
+    # Equality to the original forward order within each shard proves no
+    # duplicates, dropped/extra edges, reverse links or cycles.
+    require(set(unique(actual,"DAG edge"))==set(expected),"DAG shard ordering/edge mismatch")
+    fingerprint=digest(catalog,"nexus-ci-artifact-reference-catalog-v1")
+    require(fingerprint==CATALOG_FINGERPRINT,"catalog fingerprint mismatch")
+    return refs,fingerprint
 
 def metadata_targets(metadata, root):
     """Extract exact package IDs and integration-test targets, with resolve nodes."""
@@ -95,6 +133,9 @@ def checked_pack(catalog,task,pack):
     triple=string(ctx["target_triple"],"target triple")
     host=string(ctx["rustc_host"],"rustc host triple")
     root=absolute(ctx["checkout_root"],"checkout root")
+    rustc=absolute(ctx["rustc_executable"],"rustc executable")
+    require(rustc.name=="rustc" and "-linux-" in triple,"unsupported compiler executable/target platform")
+    sha(ctx["rustc_sha256"],HEX64,"rustc binary")
     env=text_map(ctx["environment"],"compiler environment")
     require(REQUIRED_BUILD_ENV<=set(env),"missing build environment values")
     files=text_map(ctx["runtime_files"],"runtime executable/helper file hashes")
@@ -160,6 +201,7 @@ def checked_pack(catalog,task,pack):
         seen.append(key)
         argv=command["argv"]
         require(isinstance(argv,list) and len(argv)>1 and all(isinstance(a,str) and a for a in argv),"invalid compiler argv")
+        require(argv[0]==str(rustc),"compiler executable path mismatch")
         require(argv.count("--crate-name")==1 and argv.index("--crate-name")+1<len(argv),"compiler crate name unavailable/ambiguous")
         require(argv[argv.index("--crate-name")+1]==resolved[key]["target"]["name"].replace("-","_"),"compiler crate target mismatch")
         require(not any(a.startswith("--target=") or a.startswith("--crate-name=") for a in argv),
@@ -175,6 +217,25 @@ def checked_pack(catalog,task,pack):
         require(sorted(unique(compiled_features,"compiler cfg feature"))==by_key[key]["features"],
                 "compiler cfg feature mismatch")
         require(command["artifact_sha256"]==by_key[key]["artifact_sha256"],"compiler executable digest mismatch")
+        # Support only the canonical Linux Cargo rustc output form. A
+        # self-reported output string alone does not bind the process output.
+        require(not any(a.startswith("-o") or a.startswith("--out-dir=") or a.startswith("-Cextra-filename") for a in argv),
+                "unsupported alternate compiler output form")
+        require(argv.count("--out-dir")==1 and argv.index("--out-dir")+1<len(argv),"compiler output directory unavailable")
+        outdir=absolute(argv[argv.index("--out-dir")+1],"compiler output directory")
+        codegen=[argv[i+1] for i,a in enumerate(argv[:-1]) if a=="-C"]
+        extras=[a.split("=",1)[1] for a in codegen if a.startswith("extra-filename=")]
+        require(len(extras)==1 and re.fullmatch(r"-[A-Za-z0-9_-]+",extras[0]) is not None,
+                "compiler output suffix unavailable")
+        emits=[a.split("=",1)[1] for a in argv if a.startswith("--emit=")]
+        require("--emit" not in argv and len(emits)==1 and "link" in emits[0].split(","),"compiler link output unavailable")
+        output=str(outdir/(argv[argv.index("--crate-name")+1]+extras[0]))
+        require(output==command["output"]==by_key[key]["executable"],"compiler output path mismatch")
+        inputs=[a for a in argv[1:] if a.endswith(".rs") and not a.startswith("-")]
+        require(len(inputs)==1,"compiler input source unavailable/ambiguous")
+        inp=PurePosixPath(inputs[0])
+        require(".." not in inp.parts and str(inp if inp.is_absolute() else root/inp)==resolved[key]["target"]["src_path"],
+                "compiler input source mismatch")
         by_key[key]["compiler_argv"]=argv
     unique(seen,"compiler command for selected target")
     require(set(seen)==expected,"missing selected compiler command")
@@ -184,12 +245,14 @@ def checked_pack(catalog,task,pack):
     identity={"context":ctx,"metadata_sha256":digest(pack["metadata"],"nexus-cargo-metadata-v1"),
               "selected_artifacts":by_key,
               "compiler_artifacts_sha256":digest(sorted(normalized_rows,key=canonical),"nexus-compiler-artifact-rows-v1")}
-    return digest(identity,"nexus-ci-artifact-compatibility-v1")
+    inventory={"runtime_files":files,"compiler_artifacts_sha256":identity["compiler_artifacts_sha256"],
+               "compiler_commands_sha256":digest(sorted(commands,key=canonical),"nexus-compiler-commands-v1"),
+               "rustc_executable":str(rustc),"rustc_sha256":ctx["rustc_sha256"]}
+    return digest(identity,"nexus-ci-artifact-compatibility-v1"),inventory
 
 def plan(catalog,packs):
-    require(catalog.get("schema")==1 and catalog.get("optimization_enabled") is False,"unsupported catalog")
+    refs,fingerprint=validate_catalog(catalog)
     tasks=catalog["tasks"]
-    refs=unique([t["id"] for t in tasks],"reference task")
     require(isinstance(packs,list),"compiler evidence list required")
     provided={}
     for pack in packs:
@@ -207,8 +270,14 @@ def plan(catalog,packs):
         if rid in provided:
             # Malformed or contradictory *provided* evidence is an error,
             # not silently downgraded to apparently complete compatible plan.
-            key=checked_pack(catalog,task,provided[rid])
-            blocker=None
+            candidate,inventory=checked_pack(catalog,task,provided[rid])
+            expected=_VERIFIED_EXPECTATIONS.get((fingerprint,rid))
+            blocker="no independently verified reference artifact inventory"
+            if expected is not None:
+                exact_keys(expected,EXPECTATION,"verified reference inventory")
+                require(inventory==expected,"compiler evidence differs from independently verified inventory")
+                key=candidate
+                blocker=None
         pid="candidate:"+key if key else "reference:"+rid
         prod=producers.setdefault(pid,{"id":pid,"state":"STRUCTURAL_MATCH_UNAUTHENTICATED" if key else "REFERENCE_BUILD",
              "compatibility_key":key,"references":[],"blocker":blocker})
