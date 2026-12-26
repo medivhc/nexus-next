@@ -2,6 +2,7 @@
 """Actual Cargo protocol microfixture, not a project build or speed benchmark."""
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import tempfile
 
 WRAPPER=Path(__file__).resolve().with_name("ci_cargo_evidence.py")
 CASES={
+    "build": (["cargo","build","--locked","--quiet","-p","telemetry-fixture","--bin","fixture-bin"],0,0,None),
     "pass": (["cargo","test","--locked","--quiet","--test","fixture","--","sim"],0,0,"sim_pass"),
     "fail": (["cargo","test","--locked","--quiet","--test","fixture","--","real"],101,101,"real_fail"),
     "no_run": (["cargo","test","--locked","--quiet","--no-run","--test","fixture"],0,0,None),
@@ -26,10 +28,15 @@ version = "0.1.0"
 edition = "2021"
 [features]
 broken = []
+[[bin]]
+name = "fixture-bin"
+path = "src/main.rs"
 """
 LIB="""#[cfg(feature = "broken")]
 compile_error!("FIXTURE_COMPILE_FAIL_MARKER");
 pub fn fixture() -> u32 { 42 }
+"""
+BIN="""fn main() { println!("FIXTURE_BINARY_OK {}", telemetry_fixture::fixture()); }
 """
 TESTS="""fn record(name: &str) {
     std::fs::write("target/fixture-executed", name).unwrap();
@@ -76,6 +83,7 @@ def initialize(root,env):
     (root/"tests").mkdir()
     (root/"Cargo.toml").write_text(MANIFEST)
     (root/"src/lib.rs").write_text(LIB)
+    (root/"src/main.rs").write_text(BIN)
     (root/"tests/fixture.rs").write_text(TESTS)
     (root/".gitignore").write_text("/target/\n")
     checked(["cargo","generate-lockfile","--offline"],root,env,"lock_generation")
@@ -137,16 +145,61 @@ def validate_case(name,plain,wrapped,receipt):
     require(receipt.get("build_finished") is True and receipt["artifact_count"]>0 and
             receipt["artifact_count"]==receipt["fresh_count"]+receipt["nonfresh_count"] and
             receipt["nonfresh_count"]>0,name+"_census")
-    hits=[r for r in receipt["artifacts"] if r["target"]["name"]=="fixture" and
-          r["target"]["kind"]==["test"] and r["executable"] is not None]
+    target_name,kind=("fixture-bin","bin") if name=="build" else ("fixture","test")
+    hits=[r for r in receipt["artifacts"] if r["target"]["name"]==target_name and
+          r["target"]["kind"]==[kind] and r["executable"] is not None]
     require(len(hits)==1 and hits[0]["executable"]["size"]>0 and
             re.fullmatch(r"[0-9a-f]{64}",hits[0]["executable"]["sha256"]) is not None,name+"_artifact")
-    if name in ("pass","dirty"):
+    if name=="build":
+        require(plain.get("binary_run_exit")==wrapped.get("binary_run_exit")==0 and
+                plain.get("binary_output_exact") is True and wrapped.get("binary_output_exact") is True and
+                wrapped.get("cargo_output_equal") is True,name+"_binary_output")
+        require(not plain["test_summary"],name+"_no_execution")
+    elif name in ("pass","dirty"):
         require(plain["test_summary"]==[[1,0,0,0,2]],name+"_selected_case")
     elif name=="fail":
         require(plain["test_summary"]==[[0,1,0,0,2]],name+"_selected_case")
     else:
         require(not plain["test_summary"],name+"_no_execution")
+
+
+def sha_file(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+
+def verify_executables(receipt,root):
+    """Recompute every emitted executable hash, size and path-hash from actual files."""
+    base=root/"target"
+    require(base.resolve()==base and not base.is_symlink(),"unsafe_fixture_target")
+    paths={}
+    for path in base.rglob("*"):
+        if path.is_symlink() or not path.is_file() or path.resolve()!=path:
+            continue
+        rel=path.relative_to(base).as_posix()
+        k=hashlib.sha256(rel.encode()).hexdigest()
+        require(k not in paths,"fixture_path_hash_collision")
+        paths[k]=path
+    count=0
+    for r in receipt["artifacts"]:
+        value=r["executable"]
+        if value is None:
+            continue
+        path=paths.get(value["target_path_sha256"])
+        require(path is not None,"reported_executable_path_not_found")
+        require(sha_file(path)==value["sha256"] and path.stat().st_size==value["size"],
+                "reported_executable_digest_or_size_mismatch")
+        count+=1
+    return count
+
+
+def observe_binary(observation,root,env):
+    path=root/"target/debug/fixture-bin"
+    require(path.is_file() and not path.is_symlink() and path.resolve()==path,"fixture_binary_missing")
+    result=command([str(path)],root,env)
+    observation.update(binary_run_exit=result.returncode,
+                       binary_output_exact=result.stdout==b"FIXTURE_BINARY_OK 42\n" and not result.stderr,
+                       binary_sha256=sha_file(path),binary_size=path.stat().st_size)
 
 
 def reset_target(root):
@@ -164,26 +217,45 @@ def run(report):
         root=Path(tmp).resolve()
         initialize(root,env)
         report["toolchain"]=toolchain(root,env)
-        report["cases"]=[]
-        for name,(argv,_,_,_) in CASES.items():
+        for case in report["cases"]:
+            name=case["case"]
+            argv,_,_,_=CASES[name]
+            case["status"]="RUNNING"
             if name=="dirty":
                 (root/"private_fixture_untracked.txt").write_text("fixture")
             reset_target(root)
             p=command(argv,root,env)
             plain=observed(p,root)
+            if name=="build":
+                observe_binary(plain,root,env)
+            case["plain"]=plain
             reset_target(root)
             sidecar=root/"target"/f"evidence-{name}.json"
             w=command([sys.executable,str(WRAPPER),"--report",str(sidecar),"--"]+argv,root,env)
             wrapped=observed(w,root)
+            if name=="build":
+                observe_binary(wrapped,root,env)
+                wrapped["cargo_output_equal"]=(p.stdout,p.stderr)==(w.stdout,w.stderr)
+                require(plain["binary_sha256"]==wrapped["binary_sha256"] and
+                        plain["binary_size"]==wrapped["binary_size"],"build_binary_digest_parity")
+            case["wrapped"]=wrapped
             receipt=json.loads(sidecar.read_text()) if sidecar.is_file() else None
             if receipt is not None:
                 # Check data, never expose raw Cargo streams or fixture paths.
                 encoded=json.dumps(receipt)
                 require(str(root) not in encoded and "private_fixture_untracked.txt" not in encoded,
                         name+"_privacy")
+            count=verify_executables(receipt,root) if receipt is not None else 0
+            if receipt is not None and name!="compile_fail":
+                require(count>0,name+"_no_verified_executables")
+            if name=="build":
+                exact=[r["executable"] for r in receipt["artifacts"] if r["target"]["kind"]==["bin"] and r["target"]["name"]=="fixture-bin"]
+                require(len(exact)==1 and exact[0]["sha256"]==wrapped["binary_sha256"] and
+                        exact[0]["size"]==wrapped["binary_size"],"build_reported_binary_digest")
+            case["verified_executable_count"]=count
+            case["receipt"]=receipt
             validate_case(name,plain,wrapped,receipt)
-            report["cases"].append({"case":name,"status":"PASS","plain":plain,"wrapped":wrapped,
-                                    "receipt":receipt})
+            case["status"]="PASS"
         report["status"]="PASS"
 
 
@@ -191,7 +263,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--report",type=Path,required=True)
     args=parser.parse_args()
-    report={"status":"FAIL"}
+    report={"status":"FAIL","cases":[{"case":name,"status":"NOT_RUN"} for name in CASES]}
     try:
         run(report)
     except (OSError,ValueError,subprocess.SubprocessError,RuntimeError,KeyError,TypeError) as exc:
@@ -199,12 +271,17 @@ def main():
         # are intentionally not emitted.
         label=str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"[a-z_]+",str(exc)) else type(exc).__name__
         report["failure"]=label
+        for case in report["cases"]:
+            if case["status"]=="RUNNING":
+                case["status"]="FAIL"
+                case["failure"]=label
     finally:
         args.report.write_text(json.dumps(report,sort_keys=True)+"\n")
         print(json.dumps({"status":report["status"],"failure":report.get("failure"),
                           "toolchain":report.get("toolchain"),
-                          "cases":[{"case":r["case"],"plain_exit":r["plain"]["exit"],"wrapped_exit":r["wrapped"]["exit"]}
-                                   for r in report.get("cases",[])]}))
+                          "cases":[{"case":r["case"],"status":r["status"],"plain_exit":r.get("plain",{}).get("exit"),
+                                    "wrapped_exit":r.get("wrapped",{}).get("exit"),"verified_executable_count":r.get("verified_executable_count")}
+                                   for r in report["cases"]]}))
     return 0 if report["status"]=="PASS" else 1
 
 

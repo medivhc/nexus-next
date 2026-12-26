@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import copy
+import hashlib
+import json
+from pathlib import Path
 import unittest
+from unittest.mock import MagicMock,patch
 import ci_cargo_evidence_fixture as f
 
 
@@ -56,6 +60,47 @@ class Contract(unittest.TestCase):
         f.validate_case("unsupported",actual,refused,None)
         with self.assertRaises(RuntimeError):
             f.validate_case("unsupported",actual,refused,receipt())
+
+    def test_build_output_and_executable_identity(self):
+        a=observation(0,None,[])
+        a.update(binary_run_exit=0,binary_output_exact=True,cargo_output_equal=True)
+        r=receipt()
+        r["artifacts"][0]["target"]={"name":"fixture-bin","kind":["bin"]}
+        f.validate_case("build",a,a,r)
+        with self.assertRaises(RuntimeError):
+            f.validate_case("build",a,{**a,"cargo_output_equal":False},r)
+        with self.assertRaises(RuntimeError):
+            f.validate_case("build",a,{**a,"binary_output_exact":False},r)
+
+    def test_reported_executable_path_size_and_digest_recomputed(self):
+        root=MagicMock(spec=Path)
+        base=root.__truediv__.return_value
+        base.resolve.return_value=base;base.is_symlink.return_value=False
+        path=MagicMock(spec=Path)
+        path.resolve.return_value=path;path.is_symlink.return_value=False;path.is_file.return_value=True
+        path.relative_to.return_value.as_posix.return_value="debug/fixture-bin"
+        path.stat.return_value.st_size=12;base.rglob.return_value=[path]
+        key=hashlib.sha256(b"debug/fixture-bin").hexdigest()
+        r=receipt();r["artifacts"][0]["executable"]["target_path_sha256"]=key
+        with patch.object(f,"sha_file",return_value="a"*64):
+            self.assertEqual(f.verify_executables(r,root),1)
+            for field,value in (("sha256","b"*64),("size",13),("target_path_sha256","c"*64)):
+                bad=copy.deepcopy(r);bad["artifacts"][0]["executable"][field]=value
+                with self.subTest(field=field),self.assertRaises(RuntimeError):
+                    f.verify_executables(bad,root)
+
+    def test_all_case_statuses_preserved_on_early_failure(self):
+        output=MagicMock()
+        args=MagicMock(report=output)
+        def failed(report):
+            report["cases"][0]["status"]="RUNNING"
+            raise RuntimeError("fixture_failure")
+        with patch.object(f.argparse.ArgumentParser,"parse_args",return_value=args),patch.object(f,"run",side_effect=failed),patch("builtins.print"):
+            self.assertEqual(f.main(),1)
+        r=json.loads(output.write_text.call_args.args[0])
+        self.assertEqual(len(r["cases"]),7)
+        self.assertEqual(r["cases"][0]["status"],"FAIL")
+        self.assertTrue(all(x["status"]=="NOT_RUN" for x in r["cases"][1:]))
 
 
 if __name__=="__main__":
