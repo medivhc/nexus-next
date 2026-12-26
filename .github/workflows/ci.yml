@@ -86,6 +86,9 @@ jobs:
           python3 -m unittest discover -s tools -p 'test_product_v1_acceptance.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_cache_preflight.py' -q
           bash -n tools/ci_cache_preflight.sh
+          bash -n tools/ci_compile_evidence.sh
+          python3 -B tools/test_ci_cargo_evidence.py
+          python3 -B tools/test_ci_compile_evidence.py
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
           python3 tools/budget_check.py --self-test
           python3 tools/budget_check.py --config-only
@@ -276,7 +279,20 @@ jobs:
         run: bash tools/ci_cache_preflight.sh
 
       - name: Build test binaries and helpers once
-        run: bash tools/ci.sh
+        id: compile
+        env:
+          NEXUS_CI_COMPILE_EVIDENCE: ${{ vars.NEXUS_CI_COMPILE_EVIDENCE_ENABLED == 'true' && '1' || '0' }}
+        run: |
+          if [[ "$NEXUS_CI_COMPILE_EVIDENCE" == 1 ]]; then
+            if evidence_dir="$(mktemp -d "$RUNNER_TEMP/nexus-ci-compile-evidence.XXXXXX")" &&
+               printf 'evidence_dir=%s\n' "$evidence_dir" >> "$GITHUB_OUTPUT"; then
+              export NEXUS_CI_COMPILE_EVIDENCE_DIR="$evidence_dir"
+            else
+              echo "::warning::Optional compile evidence directory unavailable; original commands retained"
+              export NEXUS_CI_COMPILE_EVIDENCE=0
+            fi
+          fi
+          bash tools/ci.sh
 
       - name: Save cargo target cache for test shards
         if: success() && steps.target-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -305,6 +321,38 @@ jobs:
           name: nexus-ci-log-build
           path: /tmp/nexus-ci-build.log
           if-no-files-found: ignore
+
+      - name: Describe optional compile evidence
+        if: ${{ always() && steps.compile.outputs.evidence_dir != '' }}
+        continue-on-error: true
+        env:
+          EVIDENCE_DIR: ${{ steps.compile.outputs.evidence_dir }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          for name in ("helper", "tests"):
+              try:
+                  data = json.loads((Path(os.environ["EVIDENCE_DIR"]) / (name + ".json")).read_text())
+                  assert data["diagnostic_only"] is True and data["reuse_authorized"] is False
+                  assert type(data["artifact_count"]) is int and type(data["command_exit"]) is int
+                  print(name, "complete_observation=" + str(data["complete_observation"] is True),
+                        "artifacts=" + str(data["artifact_count"]), "cargo_exit=" + str(data["command_exit"]))
+              except (AssertionError, OSError, ValueError, KeyError, TypeError):
+                  print(name, "diagnostic unavailable; no reuse")
+          PY
+
+      - name: Upload optional compile evidence
+        if: ${{ always() && steps.compile.outputs.evidence_dir != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-cargo-compile-evidence
+          path: |
+            ${{ steps.compile.outputs.evidence_dir }}/helper.json
+            ${{ steps.compile.outputs.evidence_dir }}/tests.json
+          retention-days: 7
+          if-no-files-found: warn
 
   ci-test:
     name: Full CI test (${{ matrix.group }})
