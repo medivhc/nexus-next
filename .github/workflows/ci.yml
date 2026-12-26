@@ -71,6 +71,8 @@ jobs:
           python3 tools/ci_shards.py verify-coverage
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
+          python3 -m unittest discover -s tools -p 'test_ci_cache_preflight.py' -q
+          bash -n tools/ci_cache_preflight.sh
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
           python3 tools/budget_check.py --self-test
           python3 tools/budget_check.py --config-only
@@ -116,7 +118,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -161,7 +162,14 @@ jobs:
           key: ${{ steps.target-key.outputs.key }}
 
       - name: Install compiler object cache
+        id: compiler-cache
+        continue-on-error: true
         uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Probe compiler cache before starting build
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
 
       - name: Run full CI lint
         run: bash tools/ci.sh
@@ -202,7 +210,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -246,7 +253,14 @@ jobs:
           key: ${{ steps.target-key.outputs.key }}
 
       - name: Install compiler object cache
+        id: compiler-cache
+        continue-on-error: true
         uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Probe compiler cache before starting build
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
 
       - name: Build test binaries and helpers once
         run: bash tools/ci.sh
@@ -297,7 +311,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -350,7 +363,14 @@ jobs:
       # Cargo validates restored fingerprints normally; no mtime rewriting.
 
       - name: Install compiler object cache
+        id: compiler-cache
+        continue-on-error: true
         uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Probe compiler cache before starting build
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
 
       - name: Run full CI shard ${{ matrix.group }}
         run: bash tools/ci.sh
