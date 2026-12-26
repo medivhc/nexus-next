@@ -492,3 +492,70 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         assert_eq!(duplicate["materialized_payload_bytes"], 0);
     });
 }
+
+#[test]
+fn owner_source_registry_real_cli() {
+    use nexus_cli::source_authority::{Descriptor, hold_current};
+    use nexus_cli::drive::PrivateSourceRequest;
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        w.cli_ok("laptop", &["init", "--skip-recovery-check"]).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/asset"], b"one").await.code, 0);
+        let v1 = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v1"]).await;
+        let pin = v1["commit"].as_str().unwrap();
+        let manifest = content(&w, pin, "work:/asset").await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/asset"], b"two").await.code, 0);
+        let v2 = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v2"]).await;
+        let pin2 = v2["commit"].as_str().unwrap();
+        let fingerprint = "a".repeat(64);
+        let args = ["drive", "source", "register", "s1", "work:/asset", "--at", pin,
+            "--https", "https://owner-approved.invalid/content", "--cert-sha256", &fingerprint];
+        assert_ne!(w.cli("laptop", &args).await.code, 0);
+        let mut approved = args.to_vec();
+        approved.push("--approve");
+        let output = w.cli("laptop", &approved).await;
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        let value: Value = serde_json::from_str(&output.stdout).unwrap();
+        let record: Descriptor = serde_json::from_value(value["source"].clone()).unwrap();
+        assert_eq!(record.commit, pin);
+        assert_eq!(record.manifest, manifest);
+        assert_eq!(record.size, 3);
+        assert_eq!(record.revision, 1);
+        assert_eq!(record.tls_dns_name, "owner-approved.invalid");
+        assert_eq!(record.cert_sha256, fingerprint);
+        assert!(!record.revoked);
+        assert_ne!(w.cli("laptop", &approved).await.code, 0); // immutable active registration
+        let mut bad = approved.clone();
+        bad[3] = "bad";
+        bad[8] = "https://user:secret@owner-approved.invalid/content";
+        assert_ne!(w.cli("laptop", &bad).await.code, 0);
+        bad[8] = "https://owner-approved.invalid/content?token=secret";
+        assert_ne!(w.cli("laptop", &bad).await.code, 0);
+        bad[8] = "http://owner-approved.invalid/content";
+        assert_ne!(w.cli("laptop", &bad).await.code, 0);
+        bad[8] = "https://owner-approved.invalid/content";
+        bad[6] = &pin[..8];
+        assert_ne!(w.cli("laptop", &bad).await.code, 0);
+        let request = PrivateSourceRequest { job: "job", path: "work:/asset", commit: pin,
+            content: manifest.parse().unwrap(), size: 3 };
+        let other = PrivateSourceRequest { commit: pin2, ..request.clone() };
+        let data_dir = w.data_dir("laptop");
+        assert!(hold_current(&data_dir, record.owner, &record, &other).is_err());
+        let guard = hold_current(&data_dir, record.owner, &record, &request).unwrap();
+        assert_eq!(guard.descriptor(), &record);
+        // Locked publication cannot race a successful revoke.
+        assert_ne!(w.cli("laptop", &["drive", "source", "revoke", "s1", "--revision", "1", "--approve"]).await.code, 0);
+        drop(guard);
+        assert_ne!(w.cli("laptop", &["drive", "source", "revoke", "s1", "--revision", "2", "--approve"]).await.code, 0);
+        assert_ne!(w.cli("laptop", &["drive", "source", "revoke", "s1", "--revision", "1"]).await.code, 0);
+        let output = w.cli("laptop", &["drive", "source", "revoke", "s1", "--revision", "1", "--approve"]).await;
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        assert!(hold_current(&data_dir, record.owner, &record, &request).is_err());
+        let inspect = w.cli("laptop", &["drive", "source", "inspect", "s1"]).await;
+        assert_eq!(inspect.code, 0);
+        let value: Value = serde_json::from_str(&inspect.stdout).unwrap();
+        assert_eq!(value["source"]["revoked"], true);
+        assert_eq!(value["source"]["revision"], 2);
+        assert_ne!(w.cli("laptop", &approved).await.code, 0); // tombstone never re-used
+    });
+}
