@@ -173,7 +173,7 @@ impl NativeProxyEngine {
         *self.mesh_bridge.write().await = bridge;
     }
 
-    /// 启用运行时最优路径规划器（基于被动 EWMA、滞回与熔断在合法候选中自动选路）。
+    /// Enable experimental telemetry/cooldown only for the exact policy-selected outbound.
     pub async fn set_path_planner(&self, candidates: Vec<PathCandidate>, cfg: PlannerConfig) {
         *self.path_runtime.write().await = Some(OptimalPathRuntime::new(candidates, cfg));
     }
@@ -271,94 +271,50 @@ async fn handle_client(
         UnifiedDecision::Direct => {
             let maybe_plan = select_runtime_plan(&path_runtime, None).await;
             if let Some(plan) = maybe_plan {
-                return dial_planned_path(
-                    client,
-                    target,
-                    plan,
-                    outbounds,
-                    mesh_bridge,
-                    path_runtime,
-                )
-                .await;
+                return dial_planned_path(client, target, plan, OutboundSpec::Direct, path_runtime)
+                    .await;
             }
             let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
         }
         UnifiedDecision::ProxyOutbound(chain) => {
-            let Some(first) = chain.first() else {
+            // A RelayChain is ordered, not a set of alternate exits. Until the
+            // listener implements every hop, refuse multi-hop chains rather
+            // than silently skipping unknown or additional required hops.
+            let [name] = chain.as_slice() else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "empty proxy outbound chain",
+                    "unsupported or empty ordered proxy chain",
                 ));
             };
-            if first.eq_ignore_ascii_case("REJECT") {
+            if name.eq_ignore_ascii_case("REJECT") || name.eq_ignore_ascii_case("REJECT-DROP") {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "rejected by rule",
                 ));
             }
-            if first.eq_ignore_ascii_case("DIRECT") {
+            if name.eq_ignore_ascii_case("DIRECT") {
                 let maybe_plan = select_runtime_plan(&path_runtime, None).await;
                 if let Some(plan) = maybe_plan {
-                    return dial_planned_path(
-                        client,
-                        target,
-                        plan,
-                        outbounds,
-                        mesh_bridge,
-                        path_runtime,
-                    )
-                    .await;
+                    return dial_planned_path(client, target, plan, OutboundSpec::Direct, path_runtime)
+                        .await;
                 }
                 let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                Ok(())
-            } else {
-                // 先按策略代理链限定允许的已配置代理出站集合，严禁绕过指定代理改走 SelfDirect / MeshExit。
-                let configured_chain: Vec<String> = {
-                    let ob_guard = outbounds.read().await;
-                    chain
-                        .iter()
-                        .filter(|name| ob_guard.contains_key(name.as_str()))
-                        .cloned()
-                        .collect()
-                };
-                if configured_chain.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("unknown outbound: {first}"),
-                    ));
-                }
-                // 仅在代理链内已注册的候选中执行路径规划（若无匹配候选则直接按策略链首个出站拨号）。
-                let maybe_plan =
-                    select_runtime_plan(&path_runtime, Some(&configured_chain)).await;
-                if let Some(plan) = maybe_plan {
-                    return dial_planned_path(
-                        client,
-                        target,
-                        plan,
-                        outbounds,
-                        mesh_bridge,
-                        path_runtime,
-                    )
-                    .await;
-                }
-                let spec = outbounds
-                    .read()
-                    .await
-                    .get(&configured_chain[0])
-                    .cloned()
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("unknown outbound: {}", configured_chain[0]),
-                        )
-                    })?;
-                let mut upstream = dial_outbound(&spec, &target).await?;
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                Ok(())
+                return Ok(());
             }
+            // Verify the exact policy-selected outbound before any planning.
+            let spec = outbounds.read().await.get(name).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("unknown outbound: {name}"))
+            })?;
+            let maybe_plan = select_runtime_plan(&path_runtime, Some(name)).await;
+            if let Some(plan) = maybe_plan {
+                return dial_planned_path(client, target, plan, spec, path_runtime).await;
+            }
+            let mut upstream = dial_outbound(&spec, &target).await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
         }
         UnifiedDecision::MeshInternal => {
             let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
@@ -397,45 +353,35 @@ async fn handle_client(
 
 async fn select_runtime_plan(
     path_runtime: &Arc<RwLock<Option<OptimalPathRuntime>>>,
-    allowed_proxy_chain: Option<&[String]>,
+    allowed_proxy: Option<&str>,
 ) -> Option<PlanDecision> {
     let mut guard = path_runtime.write().await;
     let rt = guard.as_mut()?;
     let now_ms = rt.now_ms();
-    let plan = match allowed_proxy_chain {
-        None => select_optimal_path(
-            &PathHardConstraints::default(),
-            &rt.candidates,
-            rt.tracker.snapshot(),
-            FlowKind::Interactive,
-            rt.active.as_ref(),
-            now_ms,
-            &rt.cfg,
-        ),
-        Some(chain) => {
-            let scoped: Vec<PathCandidate> = rt
-                .candidates
-                .iter()
-                .filter(|c| match &c.kind {
-                    EgressKind::ProxyOutbound { name } => chain.iter().any(|a| a == name),
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            if scoped.is_empty() {
-                return None;
-            }
-            select_optimal_path(
-                &PathHardConstraints::default(),
-                &scoped,
-                rt.tracker.snapshot(),
-                FlowKind::Interactive,
-                rt.active.as_ref(),
-                now_ms,
-                &rt.cfg,
-            )
-        }
-    };
+    // No explicit Auto decision exists here. Planner telemetry and cooldown
+    // may only operate on the exact route already selected by policy.
+    let scoped: Vec<PathCandidate> = rt
+        .candidates
+        .iter()
+        .filter(|c| match (&c.kind, allowed_proxy) {
+            (EgressKind::SelfDirect, None) => true,
+            (EgressKind::ProxyOutbound { name }, Some(allowed)) => name == allowed,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if scoped.is_empty() {
+        return None;
+    }
+    let plan = select_optimal_path(
+        &PathHardConstraints::default(),
+        &scoped,
+        rt.tracker.snapshot(),
+        FlowKind::Interactive,
+        rt.active.as_ref(),
+        now_ms,
+        &rt.cfg,
+    );
     if let PlanDecision::Selected {
         ref candidate_id, ..
     } = plan
@@ -458,14 +404,11 @@ async fn dial_planned_path(
     mut client: TcpStream,
     target: TargetAddr,
     plan: PlanDecision,
-    outbounds: Arc<RwLock<BTreeMap<String, OutboundSpec>>>,
-    mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
+    spec: OutboundSpec,
     path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>>,
 ) -> io::Result<()> {
-    let (candidate_id, kind) = match plan {
-        PlanDecision::Selected {
-            candidate_id, kind, ..
-        } => (candidate_id, kind),
+    let candidate_id = match plan {
+        PlanDecision::Selected { candidate_id, .. } => candidate_id,
         PlanDecision::FailClosed { reason } => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -475,51 +418,9 @@ async fn dial_planned_path(
     };
 
     let t0 = Instant::now();
-    let dial_res: io::Result<BoxedDuplexStream> = match kind {
-        EgressKind::SelfDirect => dial_outbound(&OutboundSpec::Direct, &target)
-            .await
-            .map(|s| Box::new(s) as BoxedDuplexStream),
-        EgressKind::ProxyOutbound { name } => {
-            let spec = outbounds.read().await.get(&name).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("unknown outbound: {name}"))
-            })?;
-            dial_outbound(&spec, &target)
-                .await
-                .map(|s| Box::new(s) as BoxedDuplexStream)
-        }
-        EgressKind::MeshExit { node_id } => {
-            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "mesh exit requires mesh bridge",
-                )
-            })?;
-            bridge
-                .dial(MeshDialTarget::Exit {
-                    exit_id: node_id,
-                    target,
-                })
-                .await
-        }
-        EgressKind::MultiHopExit {
-            via_node,
-            exit_node,
-        } => {
-            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "multi-hop exit requires mesh bridge",
-                )
-            })?;
-            bridge
-                .dial(MeshDialTarget::Exit {
-                    exit_id: format!("{via_node}->{exit_node}"),
-                    target,
-                })
-                .await
-        }
-    };
-
+    // The planner is never an authority for the actual dial. Use the exact
+    // already-resolved policy spec, even if a candidate is mislabeled.
+    let dial_res = dial_outbound(&spec, &target).await;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     match dial_res {
         Ok(mut upstream) => {
