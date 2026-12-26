@@ -626,6 +626,66 @@ async fn signed_policy_sync_hot_reloads_live_listener_and_rejects_tamper_rollbac
             action: "REJECT".to_string(),
             no_resolve: false,
         },
+        SyncedRule {
+            kind: "RULE-SET".to_string(),
+            pattern: "ads".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "GEOIP".to_string(),
+            pattern: "JP".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "GEOSITE".to_string(),
+            pattern: "ads".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "SRC-IP-CIDR".to_string(),
+            pattern: "127.0.0.1/32".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "PROCESS-NAME".to_string(),
+            pattern: "browser".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "APP-PACKAGE".to_string(),
+            pattern: "example.app".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NETWORK".to_string(),
+            pattern: "udp".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((GEOIP,JP))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((RULE-SET,ads))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "AND".to_string(),
+            pattern: "((DOMAIN,example.invalid),(APP-PACKAGE,example.app))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
     ] {
         let mut malformed = signed2.snapshot.clone();
         malformed.revision = 3;
@@ -645,7 +705,7 @@ async fn signed_policy_sync_hot_reloads_live_listener_and_rejects_tamper_rollbac
     // same local target after the corrected revision is accepted.
     corrected.proxy_rules = vec![SyncedRule {
         kind: "AND".to_string(),
-        pattern: format!("((IP-CIDR,127.0.0.1/32),(DST-PORT,{}))", target.port()),
+        pattern: format!("((IP-CIDR,127.0.0.1/32),(DST-PORT,{}),(NETWORK,tcp))", target.port()),
         action: "REJECT".to_string(),
         no_resolve: false,
     }];

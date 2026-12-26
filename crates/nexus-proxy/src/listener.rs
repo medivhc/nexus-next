@@ -296,8 +296,14 @@ fn signed_atomic_rule(
     no_resolve: bool,
 ) -> Result<ProxyRule, SyncError> {
     let kind = kind.trim().to_ascii_uppercase();
-    if matches!(kind.as_str(), "MATCH" | "AND" | "OR" | "NOT")
-        || kind.contains(',')
+    // Only matchers backed by NativeProxyEngine's actual TCP MatchContext
+    // can appear in a signed update. The generic rule engine supports more
+    // types, but absent source/app/geo fields and an unpopulated rule-set map
+    // would silently miss or invert a security rule (especially under NOT).
+    if !matches!(kind.as_str(),
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX"
+        | "IP-CIDR" | "IP-CIDR6" | "DST-PORT" | "NETWORK")
+        || (kind == "NETWORK" && !pattern.trim().eq_ignore_ascii_case("tcp"))
         || pattern.trim().is_empty()
         || pattern.contains(',')
         || pattern.chars().any(char::is_control)
