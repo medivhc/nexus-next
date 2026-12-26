@@ -982,6 +982,17 @@ pub fn select_from_group<'a>(
     health: &BTreeMap<String, CachedHealth>,
     flow_hash: u64,
 ) -> Option<Vec<&'a str>> {
+    select_from_group_with_rr(group, selected_override, health, flow_hash, flow_hash)
+}
+
+/// 支持区分一致性哈希 `flow_hash` 与轮询游标 `rr_seq` 的无阻塞策略组选择器。
+pub fn select_from_group_with_rr<'a>(
+    group: &'a ProxyGroupSpec,
+    selected_override: Option<&str>,
+    health: &BTreeMap<String, CachedHealth>,
+    flow_hash: u64,
+    rr_seq: u64,
+) -> Option<Vec<&'a str>> {
     if group.members.is_empty() {
         return None;
     }
@@ -1011,21 +1022,32 @@ pub fn select_from_group<'a>(
                 .or_else(|| group.members.first())?;
             Some(vec![first_alive.as_str()])
         }
-        ProxyGroupKind::LoadBalanceConsistentHash | ProxyGroupKind::LoadBalanceRoundRobin => {
-            let healthy: Vec<&str> = group
-                .members
-                .iter()
-                .filter(|m| health.get(m.as_str()).is_none_or(|h| h.alive))
-                .map(String::as_str)
-                .collect();
-            let pool = if healthy.is_empty() {
-                group.members.iter().map(String::as_str).collect::<Vec<_>>()
-            } else {
-                healthy
-            };
+        ProxyGroupKind::LoadBalanceConsistentHash => {
+            let pool = healthy_or_all_members(&group.members, health);
             let idx = (flow_hash as usize) % pool.len();
             Some(vec![pool[idx]])
         }
+        ProxyGroupKind::LoadBalanceRoundRobin => {
+            let pool = healthy_or_all_members(&group.members, health);
+            let idx = (rr_seq as usize) % pool.len();
+            Some(vec![pool[idx]])
+        }
         ProxyGroupKind::RelayChain => Some(group.members.iter().map(String::as_str).collect()),
+    }
+}
+
+fn healthy_or_all_members<'a>(
+    members: &'a [String],
+    health: &BTreeMap<String, CachedHealth>,
+) -> Vec<&'a str> {
+    let healthy: Vec<&str> = members
+        .iter()
+        .filter(|m| health.get(m.as_str()).is_none_or(|h| h.alive))
+        .map(String::as_str)
+        .collect();
+    if healthy.is_empty() {
+        members.iter().map(String::as_str).collect()
+    } else {
+        healthy
     }
 }
