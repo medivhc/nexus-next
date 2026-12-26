@@ -11,10 +11,11 @@ license.workspace = true
 [dependencies]
 nexus-mesh-core.workspace = true
 ring = "0.17"
+socket2 = { version = "0.6.5", features = ["all"], optional = true }
 
 # Lab-only: the current per-worker counters/replay state are not safe across workers or restarts.
 [features]
-insecure-dataplane-lab = []
+insecure-dataplane-lab = ["dep:socket2"]
 
 [[bin]]
 name = "dataplane_bench"
