@@ -26,18 +26,6 @@ class Plan:
 
 
 DOC_DIRS = ("docs/", "tasks/")
-# Standalone non-Rust application directories are checked by their own workflows.
-NON_NATIVE_APP_DIRS = ("android-forest/",)
-# Explicit exemptions only: changes to any new or unreviewed workflow must
-# take the full native gate, including release/security/acceptance workflows.
-NON_PRODUCT_WORKFLOWS = {
-    ".github/workflows/android-forest.yml",
-    ".github/workflows/mesh-v2-netns-bench.yml",
-}
-
-
-def is_non_product_workflow(path: str) -> bool:
-    return path in NON_PRODUCT_WORKFLOWS
 DOC_SUFFIXES = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".svg", ".webp")
 # 只有浏览器才用的部分：不影响原生的 L2/L3。nexus-web-core 不在这里：testkit 的浏览器场景
 # （web、web_drive、web_service，在 L2/L3 里）直接跑它。
@@ -89,8 +77,6 @@ def classify(paths: list[str], event: str) -> Plan:
         if not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
             raise ValueError(f"invalid changed path: {path!r}")
         if is_document(path):
-            continue
-        if path.startswith(NON_NATIVE_APP_DIRS) or is_non_product_workflow(path):
             continue
         smoke = True
         if path in EXECUTED_DOCS:
@@ -150,7 +136,7 @@ def changed_files(base: str, head: str) -> list[str]:
         if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
             raise ValueError(f"invalid git SHA: {sha!r}")
     result = subprocess.run(
-        ["git", "diff", "--name-only", "-z", f"{base}...{head}", "--"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--"],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]

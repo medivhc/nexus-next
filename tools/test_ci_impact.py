@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 import ci_impact
-from verify_changed import workspace_crates
+from verify_changed import workspace_crates, classify_with_dependencies, Plan
 
 
 ALL = ci_impact.TEST_SHARDS
@@ -67,8 +67,8 @@ class ImpactSelectionTests(unittest.TestCase):
         self.assertEqual(ci_impact.groups_for_paths(["docs/requirements-matrix.md"], "pull_request"), ())
         self.assertEqual(ci_impact.groups_for_paths(["crates/nexus-web/src/lib.rs"], "pull_request"), ())
         self.assertEqual(ci_impact.groups_for_paths(["crates/nexus-android/src/lib.rs"], "pull_request"), ())
-        self.assertEqual(ci_impact.groups_for_paths(["android-forest/app/src/Main.kt"], "pull_request"), ())
-        self.assertEqual(ci_impact.groups_for_paths([".github/workflows/android-forest.yml"], "pull_request"), ())
+        self.assertEqual(ci_impact.groups_for_paths(["android-forest/app/src/Main.kt"], "pull_request"), ALL)
+        self.assertEqual(ci_impact.groups_for_paths([".github/workflows/android-forest.yml"], "pull_request"), ALL)
 
     def test_new_crate_with_real_manifest_falls_back_to_all_shards(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +92,7 @@ class ImpactSelectionTests(unittest.TestCase):
                 d.mkdir(parents=True)
                 (d / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\nversion = "0.1.0"\n{deps}', encoding="utf-8")
             self.assertEqual(ci_impact.groups_for_paths(["crates/nexus-proxy-core/src/lib.rs"], "pull_request", root), ALL)
+            self.assertEqual(classify_with_dependencies(["crates/nexus-proxy-core/src/lib.rs"], "pull_request", root), Plan(True, True, True, True, True))
 
     def test_unknown_android_tool_falls_back_to_all_shards(self):
         self.assertEqual(
