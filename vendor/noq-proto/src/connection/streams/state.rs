@@ -140,7 +140,9 @@ pub struct StreamsState {
     nexus_dups: VecDeque<NexusDup>,
 }
 
-/// NEXUS: 优先级不低于这个值的流是交互流量（Nexus 的 TrafficClass::Interactive 是 8），在每条路径上都发。
+/// NEXUS: 优先级不低于这个值的流是交互流量（Nexus 的 TrafficClass::Interactive 是 8），
+/// 每段流数据再多发一份副本（原发+1 副本，见 `nexus_write_dups`「每段只再发一次」）。
+/// 与 crates/nexus-wire 的 `TrafficClass::priority` 及 tests/class.rs 阈值断言耦合，改值须三处同步。
 pub(crate) const NEXUS_REDUNDANT_PRIORITY: i32 = 8;
 /// NEXUS: 待重复发送的数据最多记这么多段，更早的丢掉（另一条路径一直不发包时不无限增长）。
 const NEXUS_MAX_DUPS: usize = 512;

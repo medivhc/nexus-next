@@ -209,6 +209,15 @@ class PlanStepTests(unittest.TestCase):
         )
         self.assertIn(("bash", "tools/build-web.sh", "--check"), commands(plan))
 
+    def test_vendor_noq_proto_change_runs_interactive_redundancy_tests(self):
+        plan = vc.build_plan(["vendor/noq-proto/src/tests/multipath.rs"], ROOT)
+        self.assertEqual(
+            find_step(plan, "vendor:noq-proto-interactive-redundancy-tests").command,
+            ("env", "CARGO_TARGET_DIR=target/vendor-noq-proto",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/noq-proto/Cargo.toml",
+             "--lib", "nexus_interactive_duplicate_delivered_once_and_datagram_priority_not_duplicated"),
+        )
+
     def test_root_lockfile_change_triggers_wasm_build_check(self):
         plan = vc.build_plan(["Cargo.lock"], ROOT)
         self.assertIn(("bash", "tools/build-web.sh", "--check"), commands(plan))

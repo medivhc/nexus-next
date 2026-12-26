@@ -355,19 +355,30 @@ def _android_steps(paths: list[str], affected: set[str], root: Path) -> list[Ste
 
 
 def _vendor_steps(paths: list[str], root: Path) -> list[Step]:
-    """vendor/iroh 被 workspace exclude；改到它或其 vendored 依赖时跑路径选择单测门禁。"""
+    """vendor 被 workspace exclude；改到 iroh 或其 vendored 依赖时跑路径选择与交互冗余回归单测门禁。"""
     watched = ("vendor/iroh/", "vendor/iroh-relay/", "vendor/noq/", "vendor/noq-proto/", "vendor/noq-udp/")
     if not any(p.startswith(watched) for p in paths):
         return []
-    if not (root / "vendor/iroh/Cargo.toml").exists():
-        return []
-    return [Step(
-        "vendor:iroh-path-selector-tests",
-        ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
-         "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
-         "--lib", "socket::biased_rtt_path_selector::"),
-        "test",
-    )]
+    steps: list[Step] = []
+    if (root / "vendor/iroh/Cargo.toml").exists():
+        steps.append(Step(
+            "vendor:iroh-path-selector-tests",
+            ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
+             "--lib", "socket::biased_rtt_path_selector::"),
+            "test",
+        ))
+    if (root / "vendor/noq-proto/Cargo.toml").exists():
+        # 交互冗余回归：优先级 8 副本在接收端只交付一次、优先级 7 不多发。
+        # 与 crates/nexus-wire 的 TrafficClass::priority / tests/class.rs 阈值断言耦合。
+        steps.append(Step(
+            "vendor:noq-proto-interactive-redundancy-tests",
+            ("env", "CARGO_TARGET_DIR=target/vendor-noq-proto",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/noq-proto/Cargo.toml",
+             "--lib", "nexus_interactive_duplicate_delivered_once_and_datagram_priority_not_duplicated"),
+            "test",
+        ))
+    return steps
 
 
 def _protocol_steps(plan: Plan, affected: set[str], root: Path) -> list[Step]:
