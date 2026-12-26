@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        first_cut: [link1, link2]
+        condition: [baseline, traced]
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -22,7 +22,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - name: Confirm isolated experiment base
         run: |
           set -euo pipefail
@@ -45,20 +45,25 @@ jobs:
         run: |
           cargo build --locked -p nexus-cli --bin nexus
           cargo build --locked -p nexus-fabric-iroh --example local_relay
-      - name: Independent first-cut runs (all failures retained)
+      - name: Independent adaptive busiest-cut runs (all failures retained)
         env:
-          FIRST_CUT: ${{ matrix.first_cut }}
+          CONDITION: ${{ matrix.condition }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/r57-results"
           failures=0
+          if [[ "$CONDITION" == baseline ]]; then
+            args=(--only failover,relay)
+          else
+            args=(--only failover --r57-diagnostic)
+          fi
           for run in 1 2 3; do
-            printf '=== R57 %s run %s ===\n' "$FIRST_CUT" "$run"
-            log="$RUNNER_TEMP/r57-$FIRST_CUT-$run.log"
+            printf '=== R57 %s run %s ===\n' "$CONDITION" "$run"
+            log="$RUNNER_TEMP/r57-$CONDITION-$run.log"
             rc=0
-            sudo timeout -k 15s 180s python3 tools/multipath_check.py --require --only failover --r57-diagnostic --r57-first-cut "$FIRST_CUT" --rate1 20 --rate2 20 --record "$RUNNER_TEMP/r57-results/$FIRST_CUT-$run.json" >"$log" 2>&1 || rc=$?
+            sudo timeout -k 15s 180s python3 tools/multipath_check.py --require "${args[@]}" --rate1 20 --rate2 20 --record "$RUNNER_TEMP/r57-results/$CONDITION-$run.json" >"$log" 2>&1 || rc=$?
             # Preserve complete measured records if produced; report bounded output, not raw daemon logs.
-            printf '%s %s %s\n' "$FIRST_CUT" "$run" "$rc" >>"$RUNNER_TEMP/r57-results/status.txt"
+            printf '%s %s %s\n' "$CONDITION" "$run" "$rc" >>"$RUNNER_TEMP/r57-results/status.txt"
             if (( rc != 0 )); then
               failures=$((failures+1))
               tail -c 250000 "$log"
@@ -72,7 +77,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: r57-${{ matrix.first_cut }}
+          name: r57-${{ matrix.condition }}
           path: ${{ runner.temp }}/r57-results/
           retention-days: 3
           if-no-files-found: warn
