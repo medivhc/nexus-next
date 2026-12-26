@@ -42,12 +42,16 @@ test("portal follows the design palette without reducing button contrast or losi
           const style = getComputedStyle(button);
           return {
             body: getComputedStyle(document.body).backgroundColor,
+            canvas: getComputedStyle(document.documentElement).backgroundColor,
+            mist: getComputedStyle(document.body).backgroundImage,
             text: style.color, fill: style.backgroundColor, outline: style.outlineStyle,
             hasFocus: document.activeElement === button,
             overflow: document.documentElement.scrollWidth > innerWidth,
           };
         });
         assert.equal(state.body, canvas, colorScheme);
+        assert.equal(state.canvas, canvas, colorScheme);
+        assert.match(state.mist, /radial-gradient\(/, colorScheme);
         assert.ok(contrast(state.text, state.fill) >= 4.5, colorScheme);
         assert.equal(state.hasFocus, true, colorScheme);
         assert.equal(state.outline, "solid", colorScheme);
