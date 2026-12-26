@@ -13,7 +13,7 @@ use nexus_proxy::listener::{
 };
 use nexus_proxy_core::path_planner::{EgressKind, PathCandidate, PlannerConfig};
 use nexus_proxy_core::pipeline::UnifiedPolicyEngine;
-use nexus_proxy_core::rules::CompiledRuleEngine;
+use nexus_proxy_core::rules::{CompiledRuleEngine, ProxyGroupKind, ProxyGroupSpec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -94,8 +94,7 @@ async fn socks5_read_domain(proxy_addr: SocketAddr, domain: &str, port: u16) -> 
 }
 
 #[tokio::test]
-async fn path_planner_selects_direct_records_ewma_fails_over_and_respects_reject() -> io::Result<()>
-{
+async fn path_planner_direct_cooldown_never_switches_to_remote() -> io::Result<()> {
     let direct_srv = spawn_direct_tag_server().await;
     let policy = UnifiedPolicyEngine {
         global_reject_suffixes: vec!["blocked.test".to_string()],
@@ -164,21 +163,36 @@ async fn path_planner_selects_direct_records_ewma_fails_over_and_respects_reject
     let rejected = socks5_read_domain(engine.listen_addr(), "ads.blocked.test", 80).await;
     assert!(rejected.is_empty());
 
-    // 3. Three consecutive failures trigger immediate circuit-breaker failover
-    //    (bypassing 60s min_dwell_ms) to MeshExit vps-jp-01.
+    // Cooling down the only authorized direct candidate must not grant a
+    // remote exit. The SOCKS listener currently acknowledges before dialing;
+    // check both absence of payload and zero remote bridge calls.
     for _ in 0..3 {
         engine.record_path_failure("self-direct").await;
     }
-    let failover = socks5_read_all(engine.listen_addr(), "127.0.0.1", direct_srv.port()).await;
-    assert_eq!(String::from_utf8_lossy(&failover), "MESH_EXIT:vps-jp-01");
-    assert_eq!(bridge_calls.lock().unwrap().len(), 1);
-
-    // 4. All candidates in cooldown -> strict FailClosed (no Direct leak).
-    for _ in 0..3 {
-        engine.record_path_failure("mesh-jp-01").await;
-    }
     let closed = socks5_read_all(engine.listen_addr(), "127.0.0.1", direct_srv.port()).await;
     assert!(closed.is_empty());
+    assert!(bridge_calls.lock().unwrap().is_empty());
+
+    // Even a planner containing only a remote candidate cannot change
+    // DIRECT. Fall back to the original, explicit Direct route.
+    engine
+        .set_path_planner(
+            vec![PathCandidate {
+                id: "only-remote".into(),
+                kind: EgressKind::MeshExit {
+                    node_id: "vps-jp-01".into(),
+                },
+                region: Some("JP".into()),
+                is_exit_capable: true,
+                is_mobile_leaf: false,
+                metered: false,
+            }],
+            PlannerConfig::default(),
+        )
+        .await;
+    let direct = socks5_read_all(engine.listen_addr(), "127.0.0.1", direct_srv.port()).await;
+    assert_eq!(direct.as_slice(), b"SELF_DIRECT");
+    assert!(bridge_calls.lock().unwrap().is_empty());
 
     Ok(())
 }
@@ -328,6 +342,16 @@ async fn path_planner_never_bypasses_required_or_missing_proxy_to_self_direct() 
             is_mobile_leaf: false,
             metered: false,
         },
+        PathCandidate {
+            id: "required".into(),
+            kind: EgressKind::ProxyOutbound {
+                name: "required-proxy".into(),
+            },
+            region: None,
+            is_exit_capable: true,
+            is_mobile_leaf: false,
+            metered: false,
+        },
     ];
     engine
         .set_path_planner(candidates, PlannerConfig::default())
@@ -363,6 +387,39 @@ async fn path_planner_never_bypasses_required_or_missing_proxy_to_self_direct() 
     assert!(miss.is_empty());
     assert_eq!(*proxy_hits.lock().unwrap(), 2);
     assert_eq!(*direct_hits.lock().unwrap(), 0);
+
+    // Ordered chains are not fallback sets. An absent first hop, or even
+    // two configured hops, must never be replaced by the remaining proxy.
+    for members in [
+        vec!["missing-proxy".into(), "required-proxy".into()],
+        vec!["required-proxy".into(), "required-proxy".into()],
+    ] {
+        engine
+            .update_policy(UnifiedPolicyEngine {
+                global_reject_suffixes: vec![],
+                global_r107_domain_rules: vec![],
+                r107_policies: BTreeMap::new(),
+                app_cross_rules: vec![],
+                app_whole_rules: BTreeMap::new(),
+                proxy_groups: BTreeMap::from([(
+                    "ordered".into(),
+                    ProxyGroupSpec {
+                        name: "ordered".into(),
+                        kind: ProxyGroupKind::RelayChain,
+                        members,
+                    },
+                )]),
+                selected_overrides: BTreeMap::new(),
+                clash_engine: CompiledRuleEngine::compile(vec![]),
+                default_action: "ordered".into(),
+            })
+            .await;
+        let denied =
+            http_connect_read_all(engine.listen_addr(), "127.0.0.1", direct_addr.port()).await;
+        assert!(denied.is_empty());
+        assert_eq!(*proxy_hits.lock().unwrap(), 2);
+        assert_eq!(*direct_hits.lock().unwrap(), 0);
+    }
 
     Ok(())
 }
