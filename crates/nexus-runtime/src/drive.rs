@@ -6,15 +6,15 @@
 use crate::{err, internal, load, save, CtlServer, Node};
 use nexus_drive_core::chunk::Chunker;
 use nexus_drive_core::path::{valid_workspace, DrivePath};
-use nexus_drive_core::tree::{self, ChangeKind, DriveError, Entry, Store};
+use nexus_drive_core::tree::{self, ChangeKind, DriveError, Entry, Rebase, Store};
 use nexus_drive_core::history::{self, Relation};
-use nexus_drive_core::{ChunkRef, Commit, FileManifest, Hash};
+use nexus_drive_core::{ChunkRef, Commit, CommitAgent, FileManifest, Hash};
 use nexus_fabric::{read_msg, read_response, write_msg, write_response, Transport};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use nexus_sys::System;
 use nexus_wire::{
     AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere,
-    DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,
+    DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,    DriveAgentChanges,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,6 +23,25 @@ use std::io;
 pub(crate) const KEY_DRIVE: &str = "drive-v2";
 /// 预读清单单独保存：工作区 → 名字 → 文件（按第一次读到的顺序）。
 pub(crate) const KEY_PROFILES: &str = "drive-profiles-v1";
+/// 每个 agent 自己的工作树（R199）单独保存：工作区 → agent 公钥（十六进制）→ 工作树。
+pub(crate) const KEY_AGENT_WORK: &str = "drive-agent-work-v1";
+
+type AgentWorkTrees = BTreeMap<String, BTreeMap<String, AgentWork>>;
+
+/// 一个 agent 在本机一个工作区里还没提交的改动（R199）。
+///
+/// 同一台设备上的 agent 各有一份工作树：读写只看到自己的改动和设备共用的工作树，提交只交自己的改动，
+/// 提交记下是哪个 agent。没有改动的 agent 没有这一项，直接看设备共用的工作树。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AgentWork {
+    pub label: String,
+    pub key: [u8; 32],
+    /// 从哪个根开始改的（当时设备共用的工作树）。
+    pub fork: Hash,
+    /// 开始改时的头：提交时据此发现之后别人提交过的路径。
+    pub base_head: Option<Hash>,
+    pub work: Hash,
+}
 
 type Profiles = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
@@ -52,6 +71,9 @@ pub(crate) struct DriveState {
     /// 工作区 → 正在记录的清单（不保存：重启后不再记录）。
     #[serde(skip)]
     pub recording: BTreeMap<String, Recording>,
+    /// 每个 agent 自己的工作树（R199，单独保存）。
+    #[serde(skip)]
+    pub agent_work: AgentWorkTrees,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +90,7 @@ impl DriveState {
     pub fn load<S: System>(sys: &S) -> io::Result<Self> {
         let mut state: Self = load(sys, KEY_DRIVE)?.unwrap_or_default();
         state.profiles = load(sys, KEY_PROFILES)?.unwrap_or_default();
+        state.agent_work = load(sys, KEY_AGENT_WORK)?.unwrap_or_default();
         Ok(state)
     }
 }
@@ -119,6 +142,10 @@ fn parse(path: &str) -> Result<DrivePath, WireError> {
     path.parse::<DrivePath>().map_err(|m| err(ErrorCode::InvalidInput, m))
 }
 
+fn agent_id(agent: &AgentCredential) -> String {
+    Hash(agent.cert.cert.agent.0).to_string()
+}
+
 fn kind_name(k: ChangeKind) -> &'static str {
     match k {
         ChangeKind::Added => "added",
@@ -151,29 +178,33 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         let result = match req {
-            DriveRequest::Cat { path, at, offset, length } => return self.drive_cat(&path, at.as_deref(), offset, length, server).await,
-            DriveRequest::Put { path, exec } => self.drive_put(&path, exec, &mut server).await,
+            DriveRequest::Cat { path, at, offset, length } => {
+                return self.drive_cat(&path, at.as_deref(), offset, length, agent.as_ref(), server).await
+            }
+            DriveRequest::Put { path, exec } => self.drive_put(&path, exec, agent.as_ref(), &mut server).await,
             DriveRequest::Create { ws, replicas } => self.drive_create(&ws, replicas).await,
             DriveRequest::List => self.drive_list(agent.as_ref()),
             DriveRequest::Discover => self.drive_discover().await,
             DriveRequest::Serve { on } => self.drive_serve(on),
             DriveRequest::Sync { ws } => self.drive_sync(&ws).await.map(DriveResponse::Synced),
-            DriveRequest::Merge { ws } => self.drive_merge(&ws).await,
-            DriveRequest::Where { path } => self.drive_where(&path),
-            DriveRequest::Ls { path, at } => self.drive_ls(&path, at.as_deref()),
+            DriveRequest::Merge { ws } => self.drive_merge(&ws, agent.as_ref()).await,
+            DriveRequest::Where { path } => self.drive_where(&path, agent.as_ref()),
+            DriveRequest::Ls { path, at } => self.drive_ls(&path, at.as_deref(), agent.as_ref()),
             DriveRequest::Symlink { path, target } => {
-                self.drive_set(&path, Entry::Symlink { target }).map(|_| DriveResponse::Written { path, size: 0 })
+                self.drive_set(&path, Entry::Symlink { target }, agent.as_ref()).map(|_| DriveResponse::Written { path, size: 0 })
             }
-            DriveRequest::Mkdir { path } => self.drive_mkdir(&path),
-            DriveRequest::Rename { from, to } => self.drive_rename(&from, &to),
-            DriveRequest::Copy { from, to } => self.drive_copy(&from, &to),
-            DriveRequest::Chmod { path, exec } => self.drive_chmod(&path, exec),
-            DriveRequest::Stamp { ws } => self.ws(&ws).map(|w| DriveResponse::Stamp { tree: w.work.0 }),
+            DriveRequest::Mkdir { path } => self.drive_mkdir(&path, agent.as_ref()),
+            DriveRequest::Rename { from, to } => self.drive_rename(&from, &to, agent.as_ref()),
+            DriveRequest::Copy { from, to } => self.drive_copy(&from, &to, agent.as_ref()),
+            DriveRequest::Chmod { path, exec } => self.drive_chmod(&path, exec, agent.as_ref()),
+            DriveRequest::Stamp { ws } => self.work_of(&ws, agent.as_ref()).map(|w| DriveResponse::Stamp { tree: w.0 }),
             DriveRequest::Record { ws, name } => self.drive_record(&ws, name).await,
-            DriveRequest::Prefetch { ws, profile, all } => self.drive_prefetch(&ws, profile, all).await.map(DriveResponse::Prefetched),
-            DriveRequest::Rm { path, recursive } => self.drive_rm(&path, recursive),
-            DriveRequest::Status { ws } => self.drive_status(&ws),
-            DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message).await,
+            DriveRequest::Prefetch { ws, profile, all } => {
+                self.drive_prefetch(&ws, profile, all, agent.as_ref()).await.map(DriveResponse::Prefetched)
+            }
+            DriveRequest::Rm { path, recursive } => self.drive_rm(&path, recursive, agent.as_ref()),
+            DriveRequest::Status { ws } => self.drive_status(&ws, agent.as_ref()),
+            DriveRequest::Commit { ws, message } => self.drive_commit(&ws, message, agent.as_ref()).await,
             DriveRequest::Log { ws } => self.drive_log(&ws),
             DriveRequest::Delete { ws, force } => self.drive_delete(&ws, force),
         };
@@ -198,6 +229,64 @@ impl<T: Transport, S: System> Node<T, S> {
         let ws = state.workspaces.get_mut(name).ok_or_else(|| err(ErrorCode::NotFound, format!("没有工作区 {name}")))?;
         f(ws);
         save(&self.system, KEY_DRIVE, &*state).map_err(internal)
+    }
+
+    /// 调用方看到的工作树（R199）：agent 有自己的改动时是它自己的那份，否则是设备共用的工作树。
+    fn work_of(&self, name: &str, agent: Option<&AgentCredential>) -> Result<Hash, WireError> {
+        let ws = self.ws(name)?;
+        let own = agent.and_then(|a| self.drive_state.borrow().agent_work.get(name).and_then(|m| m.get(&agent_id(a))).map(|w| w.work));
+        Ok(own.unwrap_or(ws.work))
+    }
+
+    fn agent_work(&self, name: &str, agent: &AgentCredential) -> Option<AgentWork> {
+        self.drive_state.borrow().agent_work.get(name).and_then(|m| m.get(&agent_id(agent))).cloned()
+    }
+
+    /// 调用方的工作树从 `from` 改成 `new`。agent 第一次改动时从 `from`（当时设备共用的工作树）分出自己的一份；
+    /// 改回和起点一样时不再单独保存。
+    fn set_work(&self, name: &str, agent: Option<&AgentCredential>, from: Hash, new: Hash) -> Result<(), WireError> {
+        let Some(a) = agent else { return self.update_ws(name, |w| w.work = new) };
+        let head = self.ws(name)?.head;
+        let id = agent_id(a);
+        let mut state = self.drive_state.borrow_mut();
+        let trees = state.agent_work.entry(name.to_string()).or_default();
+        match trees.get_mut(&id) {
+            Some(w) => {
+                w.work = new;
+                if w.work == w.fork {
+                    trees.remove(&id);
+                }
+            }
+            None if new != from => {
+                let label = a.cert.cert.label.clone();
+                trees.insert(id, AgentWork { label, key: a.cert.cert.agent.0, fork: from, base_head: head, work: new });
+            }
+            None => {}
+        }
+        if trees.is_empty() {
+            state.agent_work.remove(name);
+        }
+        save(&self.system, KEY_AGENT_WORK, &state.agent_work).map_err(internal)
+    }
+
+    fn drop_agent_work(&self, name: &str, id: &str) -> Result<(), WireError> {
+        let mut state = self.drive_state.borrow_mut();
+        if let Some(trees) = state.agent_work.get_mut(name) {
+            trees.remove(id);
+            if trees.is_empty() {
+                state.agent_work.remove(name);
+            }
+        }
+        save(&self.system, KEY_AGENT_WORK, &state.agent_work).map_err(internal)
+    }
+
+    /// 调用方未提交的改动：agent 只看自己的（R199），人看设备共用的工作树。
+    fn changes_of(&self, name: &str, agent: Option<&AgentCredential>) -> Result<Vec<DriveChange>, WireError> {
+        let Some(a) = agent else { return self.changes(&self.ws(name)?) };
+        self.ws(name)?;
+        let Some(w) = self.agent_work(name, a) else { return Ok(Vec::new()) };
+        let d = tree::diff(&Cas::new(&self.system), Some(w.fork), w.work).map_err(|e| internal(format!("{e:?}")))?;
+        Ok(d.into_iter().map(|c| DriveChange { kind: kind_name(c.kind).into(), path: c.path }).collect())
     }
 
     async fn drive_create(&self, name: &str, replicas: Vec<String>) -> Result<DriveResponse, WireError> {
@@ -289,8 +378,18 @@ impl<T: Transport, S: System> Node<T, S> {
             if agent.is_some() && self.authorize_local(agent, &Request::DriveGet { ws: name.clone(), hashes: Vec::new() }).is_err() {
                 continue;
             }
-            let changes = self.changes(&ws)?.len() as u32;
-            out.push(WorkspaceInfo { name, head: ws.head.map(|h| h.to_string()), changes });
+            let changes = self.changes_of(&name, agent)?.len() as u32;
+            // 人能看到哪些 agent 在这个工作区里有还没提交的改动（agent 看不到别的 agent）。
+            let mut agents = Vec::new();
+            if agent.is_none() {
+                let pending: Vec<AgentWork> =
+                    self.drive_state.borrow().agent_work.get(&name).map(|m| m.values().cloned().collect()).unwrap_or_default();
+                for w in pending {
+                    let n = tree::diff(&Cas::new(&self.system), Some(w.fork), w.work).map_err(|e| internal(format!("{e:?}")))?.len() as u32;
+                    agents.push(DriveAgentChanges { agent: w.label, agent_key: Hash(w.key).to_string(), changes: n });
+                }
+            }
+            out.push(WorkspaceInfo { name, head: ws.head.map(|h| h.to_string()), changes, agents });
         }
         Ok(DriveResponse::Workspaces(out))
     }
@@ -341,18 +440,17 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    /// 要看的根：`at` 为空时是工作树，否则是那次提交的树。
-    fn root(&self, ws: &WsState, at: Option<&str>) -> Result<Hash, WireError> {
+    /// 要看的根：`at` 为空时是调用方的工作树，否则是那次提交的树。
+    fn root(&self, name: &str, at: Option<&str>, agent: Option<&AgentCredential>) -> Result<Hash, WireError> {
         match at {
-            None => Ok(ws.work),
-            Some(p) => Ok(self.find_commit(ws, p)?.tree),
+            None => self.work_of(name, agent),
+            Some(p) => Ok(self.find_commit(&self.ws(name)?, p)?.tree),
         }
     }
 
-    fn drive_ls(&self, path: &str, at: Option<&str>) -> Result<DriveResponse, WireError> {
+    fn drive_ls(&self, path: &str, at: Option<&str>, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
-        let ws = self.ws(&p.ws)?;
-        let root = self.root(&ws, at)?;
+        let root = self.root(&p.ws, at, agent)?;
         let cas = Cas::new(&self.system);
         let entry = tree::lookup(&cas, root, &p.parts).map_err(|e| tree_err(e, &p))?;
         let entries = match entry {
@@ -366,11 +464,10 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Entries { path: p.to_string(), entries })
     }
 
-    async fn drive_cat(&self, path: &str, at: Option<&str>, offset: u64, length: Option<u64>, server: CtlServer) {
+    async fn drive_cat(&self, path: &str, at: Option<&str>, offset: u64, length: Option<u64>, agent: Option<&AgentCredential>, server: CtlServer) {
         let prepared = (|| {
             let p = parse(path)?;
-            let ws = self.ws(&p.ws)?;
-            let root = self.root(&ws, at)?;
+            let root = self.root(&p.ws, at, agent)?;
             let cas = Cas::new(&self.system);
             match tree::lookup(&cas, root, &p.parts).map_err(|e| tree_err(e, &p))? {
                 None => Err(err(ErrorCode::NotFound, format!("没有 {p}"))),
@@ -445,7 +542,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = server.tx.send(CtlResponse::PipeEnd).await;
     }
 
-    async fn drive_put(&self, path: &str, exec: bool, server: &mut CtlServer) -> Result<DriveResponse, WireError> {
+    async fn drive_put(&self, path: &str, exec: bool, agent: Option<&AgentCredential>, server: &mut CtlServer) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
         if p.parts.is_empty() {
             return Err(err(ErrorCode::InvalidInput, "要写的是文件，不是工作区的根"));
@@ -474,52 +571,52 @@ impl<T: Transport, S: System> Node<T, S> {
         let size = manifest.size;
         let mh = cas.put(manifest.encode());
         cas.finish()?;
-        self.drive_set(path, Entry::File { manifest: mh, size, exec })?;
+        self.drive_set(path, Entry::File { manifest: mh, size, exec }, agent)?;
         Ok(DriveResponse::Written { path: p.to_string(), size })
     }
 
-    /// 把工作树里的一项设成 `entry`。
-    fn drive_set(&self, path: &str, entry: Entry) -> Result<Hash, WireError> {
+    /// 把调用方工作树里的一项设成 `entry`。
+    fn drive_set(&self, path: &str, entry: Entry, agent: Option<&AgentCredential>) -> Result<Hash, WireError> {
         let p = parse(path)?;
         if p.parts.is_empty() {
             return Err(err(ErrorCode::InvalidInput, "不能替换工作区的根"));
         }
-        let ws = self.ws(&p.ws)?;
+        let from = self.work_of(&p.ws, agent)?;
         let mut cas = Cas::new(&self.system);
-        let work = tree::set(&mut cas, ws.work, &p.parts, entry).map_err(|e| tree_err(e, &p))?;
+        let work = tree::set(&mut cas, from, &p.parts, entry).map_err(|e| tree_err(e, &p))?;
         cas.finish()?;
-        self.update_ws(&p.ws, |w| w.work = work)?;
+        self.set_work(&p.ws, agent, from, work)?;
         Ok(work)
     }
 
-    fn drive_rm(&self, path: &str, recursive: bool) -> Result<DriveResponse, WireError> {
+    fn drive_rm(&self, path: &str, recursive: bool, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
-        let ws = self.ws(&p.ws)?;
+        let from = self.work_of(&p.ws, agent)?;
         let mut cas = Cas::new(&self.system);
-        let work = tree::remove(&mut cas, ws.work, &p.parts, recursive).map_err(|e| match e {
+        let work = tree::remove(&mut cas, from, &p.parts, recursive).map_err(|e| match e {
             DriveError::IsADirectory if !p.parts.is_empty() => err(ErrorCode::InvalidInput, format!("{p} 是目录：删除目录要加 -r")),
             DriveError::IsADirectory => err(ErrorCode::InvalidInput, "不能删除工作区的根"),
             e => tree_err(e, &p),
         })?;
         cas.finish()?;
-        self.update_ws(&p.ws, |w| w.work = work)?;
+        self.set_work(&p.ws, agent, from, work)?;
         Ok(DriveResponse::Removed { path: p.to_string() })
     }
 
-    fn drive_mkdir(&self, path: &str) -> Result<DriveResponse, WireError> {
+    fn drive_mkdir(&self, path: &str, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
-        let ws = self.ws(&p.ws)?;
-        if tree::lookup(&Cas::new(&self.system), ws.work, &p.parts).map_err(|e| tree_err(e, &p))?.is_some() {
+        let work = self.work_of(&p.ws, agent)?;
+        if tree::lookup(&Cas::new(&self.system), work, &p.parts).map_err(|e| tree_err(e, &p))?.is_some() {
             return Err(err(ErrorCode::InvalidInput, format!("{p} 已经存在")));
         }
         let mut cas = Cas::new(&self.system);
         let tree = tree::empty(&mut cas);
         cas.finish()?;
-        self.drive_set(path, Entry::Dir { tree })?;
+        self.drive_set(path, Entry::Dir { tree }, agent)?;
         Ok(DriveResponse::Done { path: p.to_string() })
     }
 
-    fn drive_rename(&self, from: &str, to: &str) -> Result<DriveResponse, WireError> {
+    fn drive_rename(&self, from: &str, to: &str, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let (a, b) = (parse(from)?, parse(to)?);
         if a.ws != b.ws {
             return Err(err(ErrorCode::InvalidInput, "只能在同一个工作区里改名"));
@@ -530,26 +627,27 @@ impl<T: Transport, S: System> Node<T, S> {
         if b.parts.len() > a.parts.len() && b.parts[..a.parts.len()] == a.parts[..] {
             return Err(err(ErrorCode::InvalidInput, format!("不能把 {a} 移到它自己里面")));
         }
-        let ws = self.ws(&a.ws)?;
+        let start = self.work_of(&a.ws, agent)?;
         let mut cas = Cas::new(&self.system);
-        let entry = tree::lookup(&cas, ws.work, &a.parts).map_err(|e| tree_err(e, &a))?.ok_or_else(|| tree_err(DriveError::NotFound, &a))?;
+        let entry = tree::lookup(&cas, start, &a.parts).map_err(|e| tree_err(e, &a))?.ok_or_else(|| tree_err(DriveError::NotFound, &a))?;
         if a.parts == b.parts {
             return Ok(DriveResponse::Done { path: b.to_string() });
         }
-        if let Some(Entry::Dir { tree }) = tree::lookup(&cas, ws.work, &b.parts).map_err(|e| tree_err(e, &b))? {
+        if let Some(Entry::Dir { tree }) = tree::lookup(&cas, start, &b.parts).map_err(|e| tree_err(e, &b))? {
             if !tree::load(&cas, tree).map_err(|e| tree_err(e, &b))?.entries.is_empty() {
                 return Err(err(ErrorCode::InvalidInput, format!("{b} 是非空目录")));
             }
         }
-        let work = tree::remove(&mut cas, ws.work, &a.parts, true).map_err(|e| tree_err(e, &a))?;
+        let work = tree::remove(&mut cas, start, &a.parts, true).map_err(|e| tree_err(e, &a))?;
         let work = tree::set(&mut cas, work, &b.parts, entry).map_err(|e| tree_err(e, &b))?;
         cas.finish()?;
-        self.update_ws(&a.ws, |w| w.work = work)?;
+        self.set_work(&a.ws, agent, start, work)?;
         Ok(DriveResponse::Done { path: b.to_string() })
     }
 
     /// 复制文件或目录（R258）。内容按对象共享，目录是整棵树的引用，复制不搬字节。源不变。
-    fn drive_copy(&self, from: &str, to: &str) -> Result<DriveResponse, WireError> {
+    /// 有 agent 自己的工作树时（R199）复制发生在调用方自己的工作树里。
+    fn drive_copy(&self, from: &str, to: &str, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let (a, b) = (parse(from)?, parse(to)?);
         if a.ws != b.ws {
             return Err(err(ErrorCode::InvalidInput, "只能在同一个工作区里复制"));
@@ -563,26 +661,26 @@ impl<T: Transport, S: System> Node<T, S> {
         if b.parts.len() > a.parts.len() && b.parts[..a.parts.len()] == a.parts[..] {
             return Err(err(ErrorCode::InvalidInput, format!("不能把 {a} 复制到它自己里面")));
         }
-        let ws = self.ws(&a.ws)?;
+        let start = self.work_of(&a.ws, agent)?;
         let mut cas = Cas::new(&self.system);
-        let entry = tree::lookup(&cas, ws.work, &a.parts).map_err(|e| tree_err(e, &a))?.ok_or_else(|| tree_err(DriveError::NotFound, &a))?;
-        if let Some(Entry::Dir { tree }) = tree::lookup(&cas, ws.work, &b.parts).map_err(|e| tree_err(e, &b))? {
+        let entry = tree::lookup(&cas, start, &a.parts).map_err(|e| tree_err(e, &a))?.ok_or_else(|| tree_err(DriveError::NotFound, &a))?;
+        if let Some(Entry::Dir { tree }) = tree::lookup(&cas, start, &b.parts).map_err(|e| tree_err(e, &b))? {
             if !tree::load(&cas, tree).map_err(|e| tree_err(e, &b))?.entries.is_empty() {
                 return Err(err(ErrorCode::InvalidInput, format!("{b} 是非空目录")));
             }
         }
-        let work = tree::set(&mut cas, ws.work, &b.parts, entry).map_err(|e| tree_err(e, &b))?;
+        let work = tree::set(&mut cas, start, &b.parts, entry).map_err(|e| tree_err(e, &b))?;
         cas.finish()?;
-        self.update_ws(&a.ws, |w| w.work = work)?;
+        self.set_work(&a.ws, agent, start, work)?;
         Ok(DriveResponse::Done { path: b.to_string() })
     }
 
-    fn drive_chmod(&self, path: &str, exec: bool) -> Result<DriveResponse, WireError> {
+    fn drive_chmod(&self, path: &str, exec: bool, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
-        let ws = self.ws(&p.ws)?;
-        match tree::lookup(&Cas::new(&self.system), ws.work, &p.parts).map_err(|e| tree_err(e, &p))? {
+        let work = self.work_of(&p.ws, agent)?;
+        match tree::lookup(&Cas::new(&self.system), work, &p.parts).map_err(|e| tree_err(e, &p))? {
             Some(Entry::File { manifest, size, .. }) => {
-                self.drive_set(path, Entry::File { manifest, size, exec })?;
+                self.drive_set(path, Entry::File { manifest, size, exec }, agent)?;
                 Ok(DriveResponse::Done { path: p.to_string() })
             }
             Some(_) => Err(err(ErrorCode::InvalidInput, format!("{p} 不是文件"))),
@@ -615,12 +713,14 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(DriveResponse::Deleted { ws: name.to_string() })
     }
 
-    fn drive_status(&self, name: &str) -> Result<DriveResponse, WireError> {
-        let ws = self.ws(name)?;
-        Ok(DriveResponse::Changes(self.changes(&ws)?))
+    fn drive_status(&self, name: &str, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
+        Ok(DriveResponse::Changes(self.changes_of(name, agent)?))
     }
 
-    async fn drive_commit(&self, name: &str, message: String) -> Result<DriveResponse, WireError> {
+    async fn drive_commit(&self, name: &str, message: String, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
+        if let Some(a) = agent {
+            return self.drive_commit_agent(name, message, a).await;
+        }
         let ws = self.ws(name)?;
         if self.changes(&ws)?.is_empty() {
             return Err(err(ErrorCode::InvalidInput, format!("工作区 {name} 没有可提交的改动")));
@@ -631,11 +731,80 @@ impl<T: Transport, S: System> Node<T, S> {
             device: self.my_name().unwrap_or_else(|_| self.configured_name.clone()),
             time_ms: self.system.now().0,
             message,
+            agent: None,
         };
         let mut cas = Cas::new(&self.system);
         let h = cas.put(commit.encode());
         cas.finish()?;
         self.update_ws(name, |w| w.head = Some(h))?;
+        let sync = self.push(name).await;
+        Ok(DriveResponse::Committed { commit: h.to_string(), sync })
+    }
+
+    /// agent 提交（R199）：只把它自己的改动搬到现在的头上，提交记下 agent。
+    /// 它开始改之后别人提交过它也改的路径时不提交：把它的工作树搬到现在的头上，对方的版本另存为
+    /// `<路径>.conflict-<对方>`，让它看过、改好后再提交。
+    async fn drive_commit_agent(&self, name: &str, message: String, agent: &AgentCredential) -> Result<DriveResponse, WireError> {
+        let ws = self.ws(name)?;
+        let id = agent_id(agent);
+        let nothing = || err(ErrorCode::InvalidInput, format!("工作区 {name} 没有可提交的改动"));
+        let Some(mine) = self.agent_work(name, agent) else { return Err(nothing()) };
+        let seen = mine.base_head.map(|h| self.commit(h).map(|c| c.tree)).transpose()?;
+        let onto = self.head_tree(&ws)?;
+        let other = match ws.head {
+            Some(h) if ws.head != mine.base_head => {
+                let c = self.commit(h)?;
+                c.agent.map(|a| a.label).unwrap_or(c.device)
+            }
+            _ => "head".to_string(),
+        };
+        let mut cas = Cas::new(&self.system);
+        let r = Rebase { fork: Some(mine.fork), ours: mine.work, seen, onto, superseded: None };
+        let (tree, conflicts) = tree::rebase(&mut cas, r, &other).map_err(|e| internal(format!("{e:?}")))?;
+        if !conflicts.is_empty() {
+            let fork = match onto {
+                Some(t) => t,
+                None => tree::empty(&mut cas),
+            };
+            cas.finish()?;
+            let moved = AgentWork { fork, base_head: ws.head, work: tree, ..mine };
+            {
+                let mut state = self.drive_state.borrow_mut();
+                state.agent_work.entry(name.to_string()).or_default().insert(id, moved);
+                save(&self.system, KEY_AGENT_WORK, &state.agent_work).map_err(internal)?;
+            }
+            return Err(err(
+                ErrorCode::InvalidState,
+                format!(
+                    "你的改动和之后 {other} 的提交改了同一些路径（{}）：对方的版本已另存为 <路径>.conflict-{other}，看过、改好后再提交",
+                    conflicts.join("、")
+                ),
+            ));
+        }
+        if Some(tree) == onto || (onto.is_none() && tree::leaves(&cas, Some(tree)).map(|l| l.is_empty()).unwrap_or(false)) {
+            cas.finish()?;
+            self.drop_agent_work(name, &id)?;
+            return Err(nothing());
+        }
+        let commit = Commit {
+            tree,
+            parents: ws.head.into_iter().collect(),
+            device: self.my_name().unwrap_or_else(|_| self.configured_name.clone()),
+            time_ms: self.system.now().0,
+            message,
+            agent: Some(CommitAgent { label: mine.label.clone(), key: mine.key }),
+        };
+        let h = cas.put(commit.encode());
+        // 设备共用的工作树跟上新头：人（和没有改动的 agent）未提交的改动保留；它们和这次提交改了同一个路径时，
+        // 保留未提交的版本，提交的版本另存。agent 是在人的草稿上接着改的（草稿之后没再动过）时直接采用提交的版本。
+        let r = Rebase { fork: onto, ours: ws.work, seen: onto, onto: Some(tree), superseded: Some(mine.fork) };
+        let (shared, _) = tree::rebase(&mut cas, r, &mine.label).map_err(|e| internal(format!("{e:?}")))?;
+        cas.finish()?;
+        self.update_ws(name, |w| {
+            w.head = Some(h);
+            w.work = shared;
+        })?;
+        self.drop_agent_work(name, &id)?;
         let sync = self.push(name).await;
         Ok(DriveResponse::Committed { commit: h.to_string(), sync })
     }
@@ -649,7 +818,8 @@ impl<T: Transport, S: System> Node<T, S> {
             history::LogError::InvalidGraph => internal("提交历史图无效"),
         })?;
         Ok(DriveResponse::Log(commits.into_iter().map(|(h, c)| DriveCommitInfo {
-            commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms
+            commit: h.to_string(), message: c.message, device: c.device, time_ms: c.time_ms,
+            agent: c.agent.as_ref().map(|a| a.label.clone()), agent_key: c.agent.as_ref().map(|a| Hash(a.key).to_string()),
         }).collect()))
     }
 }
@@ -953,7 +1123,7 @@ impl<T: Transport, S: System> Node<T, S> {
         })
     }
 
-    async fn drive_merge(&self, name: &str) -> Result<DriveResponse, WireError> {
+    async fn drive_merge(&self, name: &str, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let ws = self.ws(name)?;
         let (Some(local), Some(remote)) = (ws.head, ws.remote) else {
             return Err(err(ErrorCode::InvalidState, format!("没有要合并的：先 nexus drive sync {name}")));
@@ -981,6 +1151,7 @@ impl<T: Transport, S: System> Node<T, S> {
             device: self.my_name().unwrap_or_else(|_| self.configured_name.clone()),
             time_ms: self.system.now().0,
             message: format!("合并 {} 的修改", theirs.device),
+            agent: agent.map(|a| CommitAgent { label: a.cert.cert.label.clone(), key: a.cert.cert.agent.0 }),
         };
         let h = cas.put(commit.encode());
         cas.finish()?;
@@ -1048,10 +1219,17 @@ impl<T: Transport, S: System> Node<T, S> {
         local.ok_or_else(|| err(ErrorCode::NotFound, format!("工作区 {name} 没有预读清单 {profile}")))
     }
 
-    async fn drive_prefetch(&self, name: &str, profile: Option<String>, all: bool) -> Result<nexus_wire::DrivePrefetch, WireError> {
+    async fn drive_prefetch(
+        &self,
+        name: &str,
+        profile: Option<String>,
+        all: bool,
+        agent: Option<&AgentCredential>,
+    ) -> Result<nexus_wire::DrivePrefetch, WireError> {
         let ws = self.ws(name)?;
+        let work = self.work_of(name, agent)?;
         let files: Vec<String> = if all {
-            tree::files(&Cas::new(&self.system), ws.work).map_err(|e| internal(format!("{e:?}")))?.into_keys().collect()
+            tree::files(&Cas::new(&self.system), work).map_err(|e| internal(format!("{e:?}")))?.into_keys().collect()
         } else {
             self.find_profile(name, &ws, profile.as_deref().unwrap_or("default")).await?
         };
@@ -1059,7 +1237,7 @@ impl<T: Transport, S: System> Node<T, S> {
         let mut manifests = Vec::new();
         for f in &files {
             let parts: Vec<String> = f.split('/').map(str::to_string).collect();
-            if let Ok(Some(Entry::File { manifest, .. })) = tree::lookup(&Cas::new(&self.system), ws.work, &parts) {
+            if let Ok(Some(Entry::File { manifest, .. })) = tree::lookup(&Cas::new(&self.system), work, &parts) {
                 manifests.push(manifest);
             }
         }
@@ -1084,11 +1262,12 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(nexus_wire::DrivePrefetch { files: manifests.len() as u64, fetched_bytes: fetched, total_bytes: total, local_bytes: total })
     }
 
-    fn drive_where(&self, path: &str) -> Result<DriveResponse, WireError> {
+    fn drive_where(&self, path: &str, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
         let p = parse(path)?;
         let ws = self.ws(&p.ws)?;
+        let work = self.work_of(&p.ws, agent)?;
         let cas = Cas::new(&self.system);
-        let entry = tree::lookup(&cas, ws.work, &p.parts).map_err(|e| tree_err(e, &p))?.ok_or_else(|| err(ErrorCode::NotFound, format!("没有 {p}")))?;
+        let entry = tree::lookup(&cas, work, &p.parts).map_err(|e| tree_err(e, &p))?.ok_or_else(|| err(ErrorCode::NotFound, format!("没有 {p}")))?;
         let manifests: Vec<Hash> = match entry {
             Entry::File { manifest, .. } => vec![manifest],
             Entry::Symlink { .. } => vec![],
@@ -1111,7 +1290,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
             }
         }
-        let uncommitted = self.changes(&ws)?.len() as u32;
+        let uncommitted = self.changes_of(&p.ws, agent)?.len() as u32;
         let synced = !ws.replicas.is_empty() && ws.head.is_some() && ws.remote == ws.head;
         Ok(DriveResponse::Where(DriveWhere { path: p.to_string(), replicas: ws.replicas, synced, uncommitted, total_bytes: total, local_bytes: local }))
     }
