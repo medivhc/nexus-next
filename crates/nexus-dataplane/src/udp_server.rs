@@ -16,7 +16,7 @@ use nexus_mesh_core::types::NodeShortId;
 
 use crate::fib::FibStore;
 use crate::slab::SlabPool;
-use crate::worker::{DataPlaneWorker, ForwardResult};
+use crate::worker::{DataPlaneWorker, ForwardResult, SharedReplayState};
 
 /// 单个 UDP 数据面统计快照。
 #[derive(Debug, Clone, Copy, Default)]
@@ -63,12 +63,8 @@ impl DataPlaneUdpServer {
 
         let worker_count = workers.max(1);
         let shared_tx_counter = Arc::new(AtomicU64::new(1));
-        let (_, init_fib) = fib_store.load();
-        let mut init_replays = std::collections::HashMap::with_capacity(init_fib.session_count());
-        for &sid in init_fib.session_ids() {
-            init_replays.insert(sid, nexus_mesh_core::replay::ReplayWindow::new());
-        }
-        let shared_replay = Arc::new(std::sync::Mutex::new(init_replays));
+        let (init_gen, init_fib) = fib_store.load();
+        let shared_replay = Arc::new(std::sync::Mutex::new(SharedReplayState::new(init_gen, &init_fib)));
         let mut handles = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let sock = base_sock.try_clone()?;
