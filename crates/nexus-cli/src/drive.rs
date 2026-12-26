@@ -13,6 +13,12 @@ mod delivery;
 
 #[derive(Subcommand, Debug)]
 pub enum DriveCmd {
+    /// 本机所有者批准固定快照的 HTTPS 来源（只登记，不下载）。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Source {
+        #[command(subcommand)]
+        cmd: crate::source_authority::SourceCmd,
+    },
     /// 创建一个空的工作区
     ///
     /// 例：nexus drive create work
@@ -327,6 +333,8 @@ async fn put<C: Ctl, R: AsyncRead + Unpin>(ctl: &C, path: &str, exec: bool, mut 
 
 pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (result, json) = match cmd {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        DriveCmd::Source { .. } => return fail(sink, crate::EXIT_DENIED, "denied", "来源授权必须走本机所有者入口"),
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
         #[cfg(target_os = "linux")]
         DriveCmd::Deliver { path, dest, at, from, sources, race, json } => {

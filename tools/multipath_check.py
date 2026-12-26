@@ -44,6 +44,74 @@ def sh(*cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
 
+
+def r57_exec_id(events, direction, started_ms, cut_ms, ended_ms):
+    """Identify a single endpoint-local exec from this fixture, not the RPC cache."""
+    if not all(type(v) is int for v in (started_ms, cut_ms, ended_ms)) or not started_ms <= cut_ms <= ended_ms:
+        return None, []
+    candidates = set()
+    snapshots = []
+    before_cut = False
+    malformed = False
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("kind") != "r57.exec_connection" or ev.get("direction") != direction:
+            continue
+        stamp, conn = ev.get("t"), ev.get("conn")
+        if type(stamp) is not int:
+            malformed = True
+            continue
+        if not started_ms <= stamp <= ended_ms:
+            continue
+        if type(conn) is not int or conn < 0:
+            malformed = True
+            continue
+        candidates.add(conn)
+        before_cut |= stamp <= cut_ms
+        snapshots.append({k: ev[k] for k in ("t", "conn", "direction", "paths") if k in ev})
+        snapshots = snapshots[-8:]
+    if malformed or len(candidates) != 1 or not before_cut:
+        return None, snapshots
+    return next(iter(candidates)), snapshots
+
+
+def r57_pto_trace(lines, conn, cut_us, ended_us):
+    """Match the exact endpoint-local driver span and measured UTC interval first."""
+    from collections import deque
+    from datetime import datetime, timezone
+    import re
+
+    first, last = [], deque(maxlen=16)
+    unparsed = 0
+    if conn is None or cut_us is None or ended_us is None or ended_us < cut_us:
+        return {"status": "NOT_CAPTURED", "first": [], "last": [], "unparsed_matching": 0}
+    for line in lines:
+        if "R57_PTO " not in line:
+            continue
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()
+        # Only stable IDs in the driver span prefix, not payload/message fields.
+        prefix = clean.split("R57_PTO ", 1)[0]
+        ids = re.findall(r"\bdrive\{[^{}\n]*?\bstable_id=(\d+)(?=[\s,}])", prefix)
+        if len(ids) != 1 or int(ids[0]) != conn:
+            continue
+        try:
+            stamp = datetime.fromisoformat(clean.split()[0].replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                raise ValueError("missing UTC offset")
+            delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            stamp_us = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+        except (ValueError, IndexError, OverflowError):
+            unparsed += 1
+            continue
+        if not cut_us <= stamp_us <= ended_us:
+            continue
+        if len(first) < 48:
+            first.append(clean[:1200])
+        else:
+            last.append(clean[:1200])
+    return {"status": "CAPTURED" if first else "NOT_CAPTURED",
+            "first": first, "last": list(last), "unparsed_matching": unparsed}
+
+
 class NoNetem(Exception):
     pass
 
@@ -134,7 +202,11 @@ class Net:
 
     def env(self, node):
         d = os.path.join(self.tmp, node)
-        return dict(os.environ, NEXUS_DATA_DIR=d, NEXUS_AGENT_SOCKET=os.path.join(d, "agent.sock"))
+        env = dict(os.environ, NEXUS_DATA_DIR=d, NEXUS_AGENT_SOCKET=os.path.join(d, "agent.sock"))
+        if self.args.r57_diagnostic:
+            env["NEXUS_R57_DIAG"] = "1"
+            env["NEXUS_LOG"] = "noq::connection=debug,nexus_r57=trace"
+        return env
 
     def start(self, node):
         d = os.path.join(self.tmp, node)
@@ -176,7 +248,8 @@ class Net:
             time.sleep(0.2)
         return self.direct_links()
 
-    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery"):
+    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery",
+                              exec_started_ms=None, cut_us=None, ended_us=None):
         """Failure-only bounded diagnostics from this disposable netns fixture."""
         print(f"{label} {snapshot} path snapshot: " + json.dumps([
             {k: p[k] for k in ("kind", "local", "remote", "rx_bytes", "tx_bytes", "rtt_ms", "selected", "validated")
@@ -203,6 +276,30 @@ class Net:
                 except OSError:
                     continue
             print(f"{label} {node} final path events: " + json.dumps(events, ensure_ascii=False))
+            if self.args.r57_diagnostic:
+                def exec_events():
+                    for filename in ("diag.1.jsonl", "diag.jsonl"):
+                        try:
+                            with open(os.path.join(self.tmp, node, filename), encoding="utf-8") as source:
+                                for line in source:
+                                    try:
+                                        yield json.loads(line)
+                                    except ValueError:
+                                        continue
+                        except OSError:
+                            continue
+
+                conn, snapshots = r57_exec_id(exec_events(), "out" if node == "laptop" else "in",
+                                              exec_started_ms, cut_us // 1000, ended_us // 1000)
+                print(f"{label} {node} exec connection: " + json.dumps({
+                    "status": "CAPTURED" if conn is not None else "NOT_CAPTURED",
+                    "conn": conn, "snapshots": snapshots}))
+                try:
+                    with open(os.path.join(self.tmp, node, "daemon.log"), encoding="utf-8", errors="replace") as stream:
+                        trace = r57_pto_trace(stream, conn, cut_us, ended_us)
+                except OSError:
+                    trace = r57_pto_trace([], conn, cut_us, ended_us)
+                print(f"{label} {node} bounded PTO trace: " + json.dumps(trace))
 
     def bytes(self, link):
         _, va, _ = self.links[link]
@@ -283,6 +380,8 @@ def main():
     ap.add_argument("--bulk-ratio", type=float, default=1.7, help="两条链路时批量吞吐至少是只有一条时的几倍（R85）")
     ap.add_argument("--bulk-mb", type=float, default=16, help="批量检查取的文件大小（MB）")
     ap.add_argument("--only", default="failover,redundancy,relay,metered,bulk", help="只做这些检查（逗号分隔）")
+    ap.add_argument("--r57-diagnostic", action="store_true", help="opt-in bounded exec/PTO evidence on failure; enables fixture relay")
+    ap.add_argument("--r57-first-cut", choices=["link1", "link2"], help="explicit first cut in diagnostic runs only")
     ap.add_argument("--delay-ms", type=float, default=0, help="两条链路的往返延迟（毫秒，需要 netem；没有时跳过）")
     ap.add_argument("--delay2-ms", type=float, default=None, help="link2 的往返延迟（默认同 --delay-ms）：测延迟不同的两条链路")
     ap.add_argument("--daemon-arg", action="append", default=[], help="传给两边常驻程序的额外参数（对比测量用，例如 --no-scheduling）")
@@ -293,6 +392,10 @@ def main():
     ap.add_argument("--require", action="store_true", help="条件不满足时失败而不是跳过")
     ap.add_argument("--keep", action="store_true", help="保留临时目录（常驻程序的日志在里面）")
     args = ap.parse_args()
+    if args.r57_first_cut and not args.r57_diagnostic:
+        ap.error("--r57-first-cut requires --r57-diagnostic")
+    if args.r57_diagnostic and args.only != "failover":
+        ap.error("--r57-diagnostic is an R57-only reproduction, not an acceptance replacement")
     if args.delay2_ms is None:
         args.delay2_ms = args.delay_ms
     if not args.relay_bin:
@@ -302,6 +405,8 @@ def main():
         print(f"跳过多路径检查：{why}")
         return 1 if args.require else 0
     phases = set(args.only.split(","))
+    if args.r57_diagnostic and not os.path.exists(args.relay_bin):
+        raise RuntimeError("R57 diagnostic requires fixture relay executable")
     if "relay" in phases and not os.path.exists(args.relay_bin):
         print(f"跳过经中继的检查：没有测试用中继 {args.relay_bin}（cargo build --example local_relay -p nexus-fabric-iroh）")
         if args.require:
@@ -323,7 +428,7 @@ def main():
         except NoNetem:
             print("跳过多路径检查：内核没有 netem，不能加延迟")
             return 1 if args.require else 0
-        if "relay" in phases:
+        if "relay" in phases or args.r57_diagnostic:
             n.start_relay()
         n.start("home")
         n.start("laptop")
@@ -331,6 +436,7 @@ def main():
         code = n.cli("laptop", "join")["code"]
         n.cli("home", "device", "approve", code, "--name", "laptop")
 
+        exec_started_ms = time.time_ns() // 1_000_000
         ex = subprocess.Popen([n.bin, "exec", "home", "--", "sh", "-c", TICK], env=n.env("laptop"),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         n.procs.append(ex)
@@ -359,14 +465,18 @@ def main():
                         failures.append(f"{cut_before} 恢复 15 秒后还没有重新用上")
                         break
                 busy, before_use = n.busy(1.0)
+                if round_ == 0 and args.r57_first_cut:
+                    busy = args.r57_first_cut
                 if round_ == 1 and busy == cut_before:
                     busy = "link2" if cut_before == "link1" else "link1"
-                cut_wall_ms = int(time.time() * 1000)
+                cut_us = time.time_ns() // 1000
+                cut_wall_ms = cut_us // 1000
                 t_cut = time.monotonic()
                 n.cut(busy, True)
                 cut_setup_s = time.monotonic() - t_cut
                 time.sleep(args.hold)
                 measured_end = time.monotonic()
+                ended_us = time.time_ns() // 1000
                 gaps = exec_tick.gaps(t_cut, measured_end)
                 pause = gaps[-1]
                 alive = ex.poll() is None
@@ -379,12 +489,14 @@ def main():
                     label = f"R57 round {round_ + 1}"
                     print(f"{label} failover timing: " + json.dumps({
                         "cut": busy, "cut_wall_ms": cut_wall_ms,
+                        "measured_start_utc_us": cut_us, "measured_end_utc_us": ended_us,
                         "cut_setup_s": round(cut_setup_s, 6),
                         "measured_s": round(measured_end - t_cut, 6),
                         "max_pause_s": round(pause, 6), "alive": alive,
                         "pre_cut_link_bytes_1s": before_use,
                     }))
-                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links")
+                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links",
+                                            exec_started_ms=exec_started_ms, cut_us=cut_us, ended_us=ended_us)
                 if not alive:
                     failures.append(f"断开 {busy} 后命令结束了：{ex.stderr.read()}")
                     break

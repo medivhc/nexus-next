@@ -1334,6 +1334,9 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         // 回应方向的优先级由这一端定：和请求同一类。
         conn.set_priority(&mut stream, body.class().priority());
+        if matches!(&body, Request::Exec(_) | Request::ExecWithReason { .. }) {
+            conn.trace_exec_connection("in");
+        }
         if matches!(body, Request::RosterPush { .. } | Request::RootRotate { .. })
             && self.roster().is_some_and(|r| r.device(peer).is_some())
         {
@@ -2991,6 +2994,11 @@ impl<T: Transport, S: System> Node<T, S> {
             // 长流（终端/执行/服务连接）收到回应同样证明对端活着（R193）；
             // 只记建立时刻，流持续期间不刷新。
             self.note_contact(to.node_id);
+            if matches!(&resp, Response::Ok)
+                && matches!(&body, Request::Exec(_) | Request::ExecWithReason { .. })
+            {
+                conn.trace_exec_connection("out");
+            }
             let path = if observe && matches!(&resp, Response::Ok) { conn.selected_path() } else { (None, None) };
             return Ok((resp, stream, path));
         }

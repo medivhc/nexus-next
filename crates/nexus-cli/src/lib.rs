@@ -13,6 +13,8 @@ pub mod desktop;
 pub mod discovery_check;
 pub mod doctor;
 pub mod drive;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod source_authority;
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;

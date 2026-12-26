@@ -3309,6 +3309,24 @@ impl Connection {
         // NEXUS: 多路径故障转移：有别的健康路径时，这条路径上还没确认的包立刻算丢，
         // 让里面的数据马上在别的路径上重发（不等这条路径的丢包判定或超时）。
         // 这条路径之后只发探测包，收到确认就恢复（见 `scheduling_info`）。
+        if tracing::enabled!(target: "nexus_r57", tracing::Level::TRACE) && space == SpaceId::Data {
+            let failed = self.path_data(path_id);
+            let oldest_ms = self.spaces[SpaceId::Data].path_space(path_id)
+                .and_then(|pns| pns.sent_packets.iter().find(|(_, packet)| packet.ack_eliciting))
+                .map(|(_, packet)| now.saturating_duration_since(packet.time_sent).as_millis() as u64);
+            trace!(target: "nexus_r57", %path_id, pto_count = failed.pto_count,
+                in_flight = failed.in_flight.bytes, ?oldest_ms,
+                healthy_alternate = self.nexus_has_healthy_path_besides(path_id),
+                "R57_PTO decision");
+            for (id, path) in self.paths.iter().take(16) {
+                trace!(target: "nexus_r57", path_id = %id, failed_path = %path_id,
+                    validated = path.data.validated, pto_count = path.data.pto_count,
+                    available = path.data.nexus_status() == PathStatus::Available,
+                    cid = self.remote_cids.contains_key(id), abandoned = self.abandoned_paths.contains(id),
+                    rx_bytes = path.data.total_recvd, tx_bytes = path.data.total_sent,
+                    "R57_PTO path");
+            }
+        }
         if space == SpaceId::Data && self.nexus_has_healthy_path_besides(path_id) {
             self.nexus_fail_over(path_id, now);
         }
