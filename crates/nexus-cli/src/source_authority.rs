@@ -286,8 +286,21 @@ async fn pinned_file(ctl: &UnixCtl, path: &str, commit: &str) -> io::Result<(Str
 // mutation to generic run_client, MCP, web, remote RPC or source JSON.
 pub async fn run_owner(profile: &Path, cmd: &SourceCmd, as_agent: bool, sink: &mut impl Sink) -> i32 {
     if as_agent { return fail(sink, EXIT_DENIED, "denied", "来源授权只允许本机所有者"); }
+    let pinned = match trusted_profile(profile) {
+        Ok(pinned) => pinned,
+        Err(_) => return fail(sink, EXIT_INVALID_INPUT, "source_authority_rejected", "来源授权未确认；检查本机身份、固定提交、来源或版本"),
+    };
+    run_owner_pinned(pinned, cmd, sink).await
+}
+
+/// App-private Android entry. Caller is the trusted local Activity, not an RPC.
+/// The passed directory descriptor is already opened inside the app sandbox.
+/// Recheck its UID/mode before even contacting its owner control socket.
+pub async fn run_owner_pinned(pinned: fs::File, cmd: &SourceCmd, sink: &mut impl Sink) -> i32 {
     let run = async {
-        let pinned = trusted_profile(profile)?;
+        let m = pinned.metadata()?;
+        if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw()
+            || m.permissions().mode() & 0o7777 != 0o700 { return Err(denied()); }
         // Unix socket lookup also uses the pinned profile inode. This owner
         // entry intentionally fails closed on platforms without procfs fd paths.
         let socket = PathBuf::from(format!("/proc/self/fd/{}/ctl.sock", pinned.as_raw_fd()));

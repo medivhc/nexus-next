@@ -23,6 +23,7 @@ from change_plan import (  # noqa: F401
     is_document,
 )
 from ci_impact import groups_for_paths
+from verify_changed import classify_with_dependencies
 
 
 def main() -> None:
@@ -37,7 +38,7 @@ def main() -> None:
         if args.paths_json is not None
         else changed_files(args.base, args.head) if args.event == "pull_request" else []
     )
-    plan = classify(paths, args.event)
+    plan = classify_with_dependencies(paths, args.event)
     groups = list(groups_for_paths(paths, args.event))
     # ``groups`` is the real selection for gates/tests; ``matrix_groups`` keeps
     # GitHub's dynamic matrix non-empty when no Full-CI shard is selected.

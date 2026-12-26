@@ -27,6 +27,11 @@ def check(needs: dict, event_name: str = "") -> list[str]:
     if needs.get("plan", {}).get("result") != "success":
         return errors + ["CI plan failed; cannot trust selective skips"]
     plan_outputs = needs["plan"].get("outputs", {})
+    full_backstop = bool(event_name) and event_name != "pull_request"
+    if full_backstop:
+        for key in ("smoke", "full", "compat", "web", "platforms"):
+            if plan_outputs.get(key) != "true":
+                errors.append(f"{event_name}: required full-backstop output {key}=true")
     for job, key in (
         ("sanity", None), ("smoke", "smoke"),
         ("ci-lint", "full"), ("ci-build", "full"),
@@ -68,6 +73,8 @@ def check(needs: dict, event_name: str = "") -> list[str]:
                 f"ci-test: matrix_groups={matrix_raw!r} must equal groups when non-empty "
                 f"or ['__none__'] when empty"
             )
+        if full_backstop and set(groups) != set(TEST_SHARDS):
+            errors.append(f"{event_name}: all test shards required for full backstop")
         full_value = plan_outputs.get("full")
         if full_value == "false" and groups:
             errors.append(f"ci-test: groups={groups!r} selected while full=false")
@@ -80,7 +87,8 @@ def check(needs: dict, event_name: str = "") -> list[str]:
 
 def main() -> None:
     needs = json.loads(os.environ["CI_NEEDS_JSON"])
-    errors = check(needs, os.environ.get("CI_EVENT_NAME", ""))
+    event = os.environ.get("CI_EVENT_NAME", "")
+    errors = check(needs, event) if event else ["missing CI_EVENT_NAME; cannot verify backstop"]
     if errors:
         print("CI gate FAILED: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)
