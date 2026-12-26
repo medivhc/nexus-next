@@ -4,6 +4,7 @@
 //! 严格满足 `tools/check.py` `PURE` 约束：零 `unsafe`、零 I/O、零系统时钟、零隐式 RNG。
 
 pub mod dns;
+pub mod path_planner;
 pub mod pipeline;
 pub mod rules;
 pub mod sniff;
