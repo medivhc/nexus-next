@@ -101,6 +101,11 @@ public final class WorkspaceDownloadActivity extends Activity {
             @Override public void onClick(View v) { resumeDownload(); }
         });
         column.addView(resume);
+        Button sources = new Button(this);
+        sources.setText("管理 HTTPS 来源");
+        sources.setContentDescription("workspace_source_open");
+        sources.setOnClickListener(v -> manageSources());
+        column.addView(sources);
 
         addText(column, "当前网络最近一次下载");
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -229,6 +234,115 @@ public final class WorkspaceDownloadActivity extends Activity {
         } catch (IllegalArgumentException invalid) {
             return WorkspaceDownloadJob.Result.failed("下载回执的内容字节统计无效");
         }
+    }
+
+    /** Explicit local owner UI. Does not download or accept remote source descriptors. */
+    private void manageSources() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(8), dp(16), dp(8));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        final NetworkProfiles.Selection approvedProfile = selection;
+        final String profileLabel = approvedProfile.profile.networkName + " / "
+            + approvedProfile.profile.deviceName + "（配置 " + approvedProfile.profile.id + "）";
+        addText(panel, "固定配置：" + profileLabel + "\n仅登记此配置的文件来源，不访问链接。需要可信的 TLS 叶证书 SHA-256。");
+        EditText id = addInput(panel, "workspace_source_id", "来源 ID");
+        EditText sourcePath = addInput(panel, "workspace_source_path", "工作区文件路径");
+        sourcePath.setText(path.getText().toString());
+        EditText sourceCommit = addInput(panel, "workspace_source_commit", "完整提交");
+        sourceCommit.setText(commit.getText().toString());
+        EditText https = addInput(panel, "workspace_source_https", "HTTPS 地址（无凭据或查询）");
+        EditText cert = addInput(panel, "workspace_source_cert", "TLS 叶证书 SHA-256");
+        TextView result = addText(panel, "");
+        result.setContentDescription("workspace_source_result");
+        result.setTextIsSelectable(true);
+        Button[] actions = new Button[3];
+        String[] verbs = {"register", "inspect", "revoke"};
+        String[] labels = {"批准登记", "查看", "撤销来源"};
+        for (int i = 0; i < verbs.length; i++) {
+            final String action = verbs[i];
+            Button button = new Button(this);
+            actions[i] = button;
+            button.setText(labels[i]);
+            button.setContentDescription("workspace_source_" + action);
+            panel.addView(button);
+            button.setOnClickListener(v -> {
+                String[] args = {id.getText().toString(), sourcePath.getText().toString(),
+                    sourceCommit.getText().toString(), https.getText().toString(), cert.getText().toString()};
+                // Pin the exact directory before displaying confirmation. Even if
+                // the active profile changes later, this request never redirects.
+                final android.os.ParcelFileDescriptor pinned;
+                try {
+                    NetworkProfiles.Selection current = activeSelection();
+                    if (!sameSelection(current)
+                            || !approvedProfile.profile.networkName.equals(current.profile.networkName)
+                            || !approvedProfile.profile.deviceName.equals(current.profile.deviceName))
+                        throw new IOException("当前网络已变更");
+                    java.io.FileDescriptor raw = android.system.Os.open(approvedProfile.dataDir.toString(),
+                        android.system.OsConstants.O_RDONLY | android.system.OsConstants.O_DIRECTORY |
+                        android.system.OsConstants.O_NOFOLLOW | android.system.OsConstants.O_CLOEXEC, 0);
+                    try {
+                        if (android.system.Os.fstat(raw).st_uid != android.os.Process.myUid())
+                            throw new IOException("目录身份不符");
+                        pinned = android.os.ParcelFileDescriptor.dup(raw);
+                    } finally { android.system.Os.close(raw); }
+                } catch (Exception error) {
+                    result.setText("来源授权未确认");
+                    return;
+                }
+                java.util.concurrent.atomic.AtomicBoolean taken = new java.util.concurrent.atomic.AtomicBoolean();
+                Runnable execute = () -> {
+                    if (!taken.compareAndSet(false, true)) return;
+                    for (Button item : actions) item.setEnabled(false);
+                    result.setText("处理中");
+                    new Thread(() -> {
+                        String message;
+                        try (android.os.ParcelFileDescriptor fd = pinned) {
+                            // Tighten the app-owned directory only on an explicitly
+                            // approved registration; inspect/revoke never chmod.
+                            if (action.equals("register"))
+                                android.system.Os.fchmod(fd.getFileDescriptor(), 0700);
+                            JSONObject response = new JSONObject(NexusCore.nativeDriveSource(fd.getFd(), action,
+                                args[0], args[1], args[2], args[3], args[4], !action.equals("inspect")));
+                            if (!response.optBoolean("ok")) throw new IOException("来源授权未确认");
+                            JSONObject record = response.getJSONObject("source");
+                            message = (record.getBoolean("revoked") ? "已撤销" : "已登记")
+                                + " · " + record.getString("id") + " · 修订 " + record.getLong("revision")
+                                + "\n固定配置：" + profileLabel + "\n本机身份：" + record.get("owner")
+                                + "\n" + record.getString("path") + "\n" + record.getString("commit")
+                                + "\n" + record.getString("https") + "\n" + record.getString("manifest")
+                                + "\n" + record.getString("cert_sha256")
+                                + "\n" + record.getLong("size") + " 字节";
+                        } catch (Exception error) { message = "来源授权未确认"; }
+                        final String display = message;
+                        main.post(() -> {
+                            result.setText(display);
+                            for (Button item : actions) item.setEnabled(true);
+                        });
+                    }, "workspace-source-owner").start();
+                };
+                if (action.equals("inspect")) execute.run();
+                else {
+                    android.app.AlertDialog confirm = new android.app.AlertDialog.Builder(this)
+                        .setTitle(action.equals("register") ? "确认固定来源" : "永久撤销来源")
+                        .setMessage("固定配置：" + profileLabel + "\n即使当前网络切换，也只处理此配置。\n"
+                            + (action.equals("register")
+                            ? args[0] + "\n" + args[1] + "\n" + args[2] + "\n" + args[3] + "\n" + args[4]
+                            : args[0] + "\n仅撤销指定配置的修订 1，不可重用此 ID。"))
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认", (dialog, which) -> execute.run()).create();
+                    confirm.setOnDismissListener(dialog -> {
+                        if (taken.compareAndSet(false, true)) {
+                            try { pinned.close(); } catch (IOException ignored) { }
+                        }
+                    });
+                    confirm.show();
+                }
+            });
+        }
+        new android.app.AlertDialog.Builder(this).setTitle("当前网络 HTTPS 来源")
+            .setView(scroll).setNegativeButton("关闭", null).show();
     }
 
     private void render() {

@@ -13,6 +13,8 @@ final class NexusCore {
      * 返回 {"state": "starting"|"joined"|"joining"|"failed", ...}，字段见 nexus_cli::app::Screen。
      */
     /** 固定提交的 Workspace 只读下载；调用者使用后台线程、当前应用私有 dataDir 及独立任务号。 */
+    static native String nativeDriveSource(int profileFd, String action, String id, String path,
+        String commit, String https, String cert, boolean approve);
     static native String nativeDriveDownload(String dataDir, String job, String path, String commit);
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
     /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
