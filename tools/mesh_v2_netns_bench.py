@@ -98,6 +98,67 @@ else:
 """
 
 
+MIGRATION_CLIENT_PY = r"""
+import json, pathlib, socket, sys, time
+host, port, flag_file, after_s = sys.argv[1], int(sys.argv[2]), pathlib.Path(sys.argv[3]), float(sys.argv[4])
+s = socket.create_connection((host, port), 15)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+s.settimeout(5.0)
+msg = b"m" * 64
+
+def echo_once():
+    s.sendall(msg)
+    got = 0
+    while got < len(msg):
+        d = s.recv(4096)
+        if not d:
+            raise ConnectionError("eof")
+        got += len(d)
+
+tcp_drops = 0
+max_gap_ms = 0.0
+after_cut_ok = 0
+try:
+    for _ in range(10):
+        echo_once()
+        time.sleep(0.02)
+    # 通知父进程切断 A<->C 直连链路（模拟 Wi-Fi<->5G / 主路径中断）
+    flag_file.write_text("cut", encoding="utf-8")
+    cut_at = time.perf_counter()
+    last_ok = cut_at
+    end = cut_at + after_s
+    while time.perf_counter() < end:
+        t0 = time.perf_counter()
+        echo_once()
+        now = time.perf_counter()
+        gap_ms = (now - last_ok) * 1000.0
+        if gap_ms > max_gap_ms:
+            max_gap_ms = gap_ms
+        last_ok = now
+        after_cut_ok += 1
+        time.sleep(0.02)
+    if after_cut_ok == 0:
+        tcp_drops = 1
+except Exception:
+    tcp_drops = 1
+finally:
+    try:
+        s.close()
+    except OSError:
+        pass
+print(json.dumps({"recovery_ms": round(max_gap_ms, 2), "tcp_drops": tcp_drops, "after_cut_ok": after_cut_ok}))
+"""
+
+
+def compute_migration_metric(result: dict[str, object]) -> dict[str, object]:
+    """将迁移探针输出格式化为 bench_vs_easytier_mihomo.py 门禁指标。"""
+    return {
+        "value": round(float(result["recovery_ms"]), 2),
+        "tcp_drops": int(result["tcp_drops"]),
+        "env": "netns",
+    }
+
+
 def sh(*cmd: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
@@ -114,8 +175,10 @@ class NetnsBench:
         self.emu_cfg = self.tmp / "emu.json"
         self.srv_py = self.tmp / "srv.py"
         self.cli_py = self.tmp / "cli.py"
+        self.mig_py = self.tmp / "mig.py"
         self.srv_py.write_text(SERVER_PY, encoding="utf-8")
         self.cli_py.write_text(CLIENT_PY, encoding="utf-8")
+        self.mig_py.write_text(MIGRATION_CLIENT_PY, encoding="utf-8")
 
     def spawn(self, node: str, *cmd: str, name: str = "p") -> subprocess.Popen[bytes]:
         log = (self.tmp / f"{node}-{name}-{len(self.procs)}.log").open("wb")
@@ -123,14 +186,14 @@ class NetnsBench:
         self.procs.append(p)
         return p
 
-    def write_emu(self, loss: float) -> None:
-        cfg = {
+    def write_emu(self, loss: float, block_ac: bool = True) -> None:
+        cfg: dict[str, object] = {
             "links": {
                 NET["A"]: {"delay_ms": self.args.delay_a, "loss": loss},
                 NET["B"]: {"delay_ms": 0, "loss": 0.0},
                 NET["C"]: {"delay_ms": self.args.delay_c, "loss": 0.0},
             },
-            "block": [[NET["A"], NET["C"]]],
+            "block": [[NET["A"], NET["C"]]] if block_ac else [],
         }
         tmp = self.tmp / "emu.json.tmp"
         tmp.write_text(json.dumps(cfg), encoding="utf-8")
@@ -278,6 +341,65 @@ class NetnsBench:
         return rows
 
 
+    def run_migration_netns(self) -> dict[str, object]:
+        """R402 / F402-1：在活跃 OS L3 TUN TCP 长连接期间动态切断 A<->C 直连，实测恢复耗时与断流数。"""
+        self.up()
+        try:
+            self.write_emu(0.0, block_ac=False)
+            bin_path = str(self.args.nexus_mesh_bin)
+            st_c = self.tmp / "mig_st_c.json"
+            self.spawn(
+                "B", bin_path, "--insecure-isolated-lab", "--network", "bench-mig", "--node", "bob",
+                "--listen", "0.0.0.0:34400", "--members", "alice,bob,charlie",
+                "--peer", "alice=relay", "--peer", "charlie=relay",
+                "--no-tun", "--public-backbone", "--fec", "auto", name="mig-B",
+            )
+            time.sleep(0.3)
+            self.spawn(
+                "A", bin_path, "--insecure-isolated-lab", "--network", "bench-mig", "--node", "alice",
+                "--listen", "0.0.0.0:34400", "--members", "alice,bob,charlie",
+                "--peer", f"bob={NET['B']}.2:34400", "--peer", f"charlie={NET['C']}.2:34400",
+                "--tun", "nm0", "--fec", "auto", name="mig-A",
+            )
+            self.spawn(
+                "C", bin_path, "--insecure-isolated-lab", "--network", "bench-mig", "--node", "charlie",
+                "--listen", "0.0.0.0:34400", "--members", "alice,bob,charlie",
+                "--peer", f"bob={NET['B']}.2:34400", "--peer", f"alice={NET['A']}.2:34400",
+                "--tun", "nm0", "--fec", "auto", "--status-file", str(st_c), name="mig-C",
+            )
+            deadline = time.time() + 15.0
+            vip_c = None
+            while time.time() < deadline:
+                if st_c.is_file():
+                    try:
+                        vip_c = json.loads(st_c.read_text(encoding="utf-8"))["virtual_ipv4"]
+                        break
+                    except Exception:
+                        pass
+                time.sleep(0.2)
+            if not vip_c:
+                raise RuntimeError("migration test: nexus-mesh C did not write status file")
+            self.wait_ping("A", vip_c, 20.0)
+
+            flag = self.tmp / "cut.flag"
+            proc = subprocess.Popen(
+                in_ns("A", sys.executable, str(self.mig_py), vip_c, "9200", str(flag), "4.0"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            cut_deadline = time.time() + 10.0
+            while time.time() < cut_deadline and proc.poll() is None:
+                if flag.is_file():
+                    self.write_emu(0.0, block_ac=True)
+                    break
+                time.sleep(0.02)
+            out, err = proc.communicate(timeout=15)
+            if proc.returncode != 0:
+                raise RuntimeError(f"migration probe failed: {err.strip()}")
+            return json.loads(out.strip())
+        finally:
+            self.down()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Nexus Mesh v2 vs EasyTier Linux netns L3 TUN benchmark")
     parser.add_argument("--nexus-mesh-bin", type=pathlib.Path, default=ROOT / "target/release/nexus-mesh")
@@ -287,6 +409,7 @@ def main() -> int:
     parser.add_argument("--delay-a", type=float, default=20.0)
     parser.add_argument("--delay-c", type=float, default=15.0)
     parser.add_argument("--rate-mbit", type=int, default=50)
+    parser.add_argument("--skip-migration", action="store_true")
     parser.add_argument("--out", type=pathlib.Path, default=ROOT / "target/mesh-v2-netns-measurements.json")
     parser.add_argument("--require", action="store_true")
     args = parser.parse_args()
@@ -306,9 +429,12 @@ def main() -> int:
 
     losses = [float(x) for x in args.loss.split(",") if x.strip()]
     bench = NetnsBench(args)
+    mig_raw: dict[str, object] | None = None
     try:
         nx_rows, ospf_conv_ms = bench.run_nexus_mesh_v2(losses)
         et_rows = bench.run_easytier(losses)
+        if not args.skip_migration:
+            mig_raw = bench.run_migration_netns()
     finally:
         bench.down()
 
@@ -324,10 +450,16 @@ def main() -> int:
     }
     if ospf_conv_ms is not None:
         metrics["mesh_ospf_convergence_ms"] = {"value": round(ospf_conv_ms, 2), "env": "netns"}
+    if mig_raw is not None:
+        metrics["mesh_migration_recovery_ms"] = compute_migration_metric(mig_raw)
+
+    raw_bundle: dict[str, object] = {"nexus_mesh_v2": nx_rows, "easytier": et_rows}
+    if mig_raw is not None:
+        raw_bundle["migration"] = mig_raw
 
     bundle = {
         "env": "netns",
-        "raw": {"nexus_mesh_v2": nx_rows, "easytier": et_rows},
+        "raw": raw_bundle,
         "metrics": metrics,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
