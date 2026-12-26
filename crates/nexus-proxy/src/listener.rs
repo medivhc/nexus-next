@@ -25,7 +25,7 @@ use nexus_proxy_core::policy_sync::{
     EffectivePolicy, PolicyDelta, PolicySyncState, SignedPolicyEnvelope, SyncError,
 };
 use nexus_proxy_core::rules::{
-    parse_clash_rule_line, CompiledRuleEngine, MatchContext, NetworkProto,
+    parse_clash_rule_line, CompiledRuleEngine, MatchContext, NetworkProto, ProxyRule, RuleMatcher,
 };
 use nexus_proxy_core::sniff::sniff_tcp;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -206,9 +206,14 @@ impl NativeProxyEngine {
     ) -> Result<(EffectivePolicy, Option<PolicyDelta>), SyncError> {
         let mut sync_guard = self.policy_sync.write().await;
         let state = sync_guard.as_mut().ok_or(SyncError::UnauthorizedSigner)?;
-        let (eff, delta) = state.apply_envelope(envelope)?;
+        let mut candidate = state.clone();
+        let (eff, delta) = candidate.apply_envelope(envelope)?;
+        let compiled_rules = compile_signed_rules(&eff)?;
+        // Await the last lock before publishing either half. Cancelling here
+        // leaves the old revision and enforced policy unchanged.
         let mut pol = self.policy.write().await;
-        apply_effective_policy_to_engine(&mut pol, &eff);
+        apply_effective_policy_to_engine(&mut pol, &eff, compiled_rules);
+        *state = candidate;
         Ok((eff, delta))
     }
 
@@ -240,7 +245,11 @@ impl NativeProxyEngine {
     }
 }
 
-fn apply_effective_policy_to_engine(engine: &mut UnifiedPolicyEngine, eff: &EffectivePolicy) {
+fn apply_effective_policy_to_engine(
+    engine: &mut UnifiedPolicyEngine,
+    eff: &EffectivePolicy,
+    compiled_rules: CompiledRuleEngine,
+) {
     engine.global_reject_suffixes = eff.reject_suffixes.iter().cloned().collect();
     let mut r107_rules = Vec::new();
     let mut r107_policies = BTreeMap::new();
@@ -276,20 +285,137 @@ fn apply_effective_policy_to_engine(engine: &mut UnifiedPolicyEngine, eff: &Effe
     }
     engine.global_r107_domain_rules = r107_rules;
     engine.r107_policies = r107_policies;
-    let parsed_rules = eff
-        .proxy_rules
-        .iter()
-        .filter_map(|r| {
-            let line = if r.no_resolve {
-                format!("{},{},{},no-resolve", r.kind, r.pattern, r.action)
-            } else {
-                format!("{},{},{}", r.kind, r.pattern, r.action)
-            };
-            parse_clash_rule_line(&line)
-        })
-        .collect();
-    engine.clash_engine = CompiledRuleEngine::compile(parsed_rules);
+    engine.clash_engine = compiled_rules;
     engine.default_action = eff.default_action.clone();
+}
+
+fn signed_atomic_rule(
+    kind: &str,
+    pattern: &str,
+    action: &str,
+    no_resolve: bool,
+) -> Result<ProxyRule, SyncError> {
+    let kind = kind.trim().to_ascii_uppercase();
+    // Only matchers backed by NativeProxyEngine's actual TCP MatchContext
+    // can appear in a signed update. The generic rule engine supports more
+    // types, but absent source/app/geo fields and an unpopulated rule-set map
+    // would silently miss or invert a security rule (especially under NOT).
+    // DOMAIN-REGEX is deliberately omitted: this runtime's matcher is only
+    // a lightweight glob and cannot faithfully interpret signed regexes.
+    if !matches!(kind.as_str(),
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD"
+        | "IP-CIDR" | "IP-CIDR6" | "DST-PORT" | "NETWORK")
+        || (kind == "NETWORK" && !pattern.trim().eq_ignore_ascii_case("tcp"))
+        || pattern.trim().is_empty()
+        || pattern.contains(',')
+        || pattern.chars().any(char::is_control)
+    {
+        return Err(SyncError::InvalidPolicy);
+    }
+    // DomainTrie normalizes the final dot, but logical matchers compare
+    // the stored suffix/exact domain directly. Normalize signed input once
+    // for both code paths, and never compile an empty/root label.
+    let pattern = if matches!(kind.as_str(), "DOMAIN" | "DOMAIN-SUFFIX") {
+        let trimmed = pattern.trim();
+        let normalized = trimmed.strip_suffix('.').unwrap_or(trimmed);
+        if normalized.is_empty() || normalized.len() > 253
+            || normalized.split('.').any(|label| {
+                label.is_empty() || label.len() > 63
+                    || label.starts_with('-') || label.ends_with('-')
+                    || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(SyncError::InvalidPolicy);
+        }
+        normalized
+    } else {
+        pattern
+    };
+    let line = if no_resolve {
+        format!("{kind},{pattern},{action},no-resolve")
+    } else {
+        format!("{kind},{pattern},{action}")
+    };
+    let rule = parse_clash_rule_line(&line).ok_or(SyncError::InvalidPolicy)?;
+    if rule.action != action || rule.no_resolve != no_resolve
+        || matches!(&rule.matcher, RuleMatcher::DstPortRange(start, end) if start > end)
+    {
+        return Err(SyncError::InvalidPolicy);
+    }
+    Ok(rule)
+}
+
+fn signed_logical_matcher(kind: &str, pattern: &str) -> Result<RuleMatcher, SyncError> {
+    // Supported grammar is exactly ((TYPE,arg),(TYPE,arg),...).
+    // The current runtime supports atomic leaves only. Reject nested groups,
+    // parentheses in a leaf, extra arguments and trailing separators rather
+    // than applying a different matcher than the signed input describes.
+    let mut rest = pattern
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or(SyncError::InvalidPolicy)?
+        .trim();
+    let mut leaves = Vec::new();
+    loop {
+        let body = rest.strip_prefix('(').ok_or(SyncError::InvalidPolicy)?;
+        let (leaf, tail) = body.split_once(')').ok_or(SyncError::InvalidPolicy)?;
+        if leaf.contains('(') {
+            return Err(SyncError::InvalidPolicy);
+        }
+        let (leaf_kind, arg) = leaf.split_once(',').ok_or(SyncError::InvalidPolicy)?;
+        let rule = signed_atomic_rule(leaf_kind, arg, "REJECT", false)?;
+        leaves.push(rule.matcher);
+        let tail = tail.trim();
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail.strip_prefix(',').ok_or(SyncError::InvalidPolicy)?.trim();
+        if rest.is_empty() {
+            return Err(SyncError::InvalidPolicy);
+        }
+    }
+    match kind {
+        "AND" => Ok(RuleMatcher::And(leaves)),
+        "OR" => Ok(RuleMatcher::Or(leaves)),
+        "NOT" if leaves.len() == 1 => Ok(RuleMatcher::Not(Box::new(leaves.remove(0)))),
+        _ => Err(SyncError::InvalidPolicy),
+    }
+}
+
+fn compile_signed_rules(eff: &EffectivePolicy) -> Result<CompiledRuleEngine, SyncError> {
+    // SyncedRule is structured. A malformed field must not change the parsed
+    // action, lose a rule, or silently turn a Reject into the default route.
+    if eff.default_action.trim().is_empty() || eff.default_action.contains(',')
+        || eff.default_action.chars().any(char::is_control)
+    {
+        return Err(SyncError::InvalidPolicy);
+    }
+    let mut parsed = Vec::with_capacity(eff.proxy_rules.len());
+    for rule in &eff.proxy_rules {
+        let kind = rule.kind.trim().to_ascii_uppercase();
+        let action = rule.action.trim();
+        if action.is_empty() || action.contains(',') || rule.action.chars().any(char::is_control) {
+            return Err(SyncError::InvalidPolicy);
+        }
+        let compiled = match kind.as_str() {
+            "MATCH" if rule.pattern.trim().is_empty() && !rule.no_resolve => ProxyRule {
+                matcher: RuleMatcher::MatchAll,
+                action: action.to_string(),
+                no_resolve: false,
+            },
+            "MATCH" => return Err(SyncError::InvalidPolicy),
+            "AND" | "OR" | "NOT" if !rule.no_resolve => ProxyRule {
+                matcher: signed_logical_matcher(&kind, &rule.pattern)?,
+                action: action.to_string(),
+                no_resolve: false,
+            },
+            "AND" | "OR" | "NOT" => return Err(SyncError::InvalidPolicy),
+            _ => signed_atomic_rule(&kind, &rule.pattern, action, rule.no_resolve)?,
+        };
+        parsed.push(compiled);
+    }
+    Ok(CompiledRuleEngine::compile(parsed))
 }
 
 fn compute_flow_hash(target: &TargetAddr) -> u64 {
@@ -870,4 +996,72 @@ async fn parse_http_connect(client: &mut TcpStream, first_byte: u8) -> io::Resul
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid CONNECT port"))?;
     Ok(TargetAddr::new(host, port))
+}
+
+
+#[cfg(test)]
+mod signed_policy_atomic_tests {
+    use super::*;
+    use nexus_proxy_core::policy_sync::{GlobalPolicySnapshot, LocalPolicyOverride, LocalPowerProfile};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[tokio::test]
+    async fn cancelled_policy_update_keeps_revision_and_allows_retry() {
+        let engine = NativeProxyEngine::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            UnifiedPolicyEngine {
+                global_reject_suffixes: vec!["old.invalid".to_string()],
+                global_r107_domain_rules: vec![],
+                r107_policies: BTreeMap::new(),
+                app_cross_rules: vec![],
+                app_whole_rules: BTreeMap::new(),
+                proxy_groups: BTreeMap::new(),
+                selected_overrides: BTreeMap::new(),
+                clash_engine: CompiledRuleEngine::compile(vec![]),
+                default_action: "REJECT".to_string(),
+            },
+            BTreeMap::new(),
+            vec![],
+            HealthCache::new(),
+        )
+        .await
+        .unwrap();
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[0x43; 32]).unwrap();
+        let signer_pub: [u8; 32] = signer.public_key().as_ref().try_into().unwrap();
+        engine.attach_policy_sync(PolicySyncState::new(
+            "atomic-test",
+            [signer_pub],
+            LocalPolicyOverride::new("local", LocalPowerProfile::UltraSaveLeaf),
+        )).await;
+        let signed = SignedPolicyEnvelope::sign(
+            GlobalPolicySnapshot {
+                network_id: "atomic-test".to_string(),
+                revision: 1,
+                issued_at_ms: 1,
+                reject_suffixes: vec!["new.invalid".to_string()],
+                r107_fixed_exit_rules: BTreeMap::new(),
+                r107_region_rules: BTreeMap::new(),
+                proxy_rules: vec![],
+                default_action: "REJECT".to_string(),
+            },
+            &signer,
+        ).unwrap();
+
+        // Hold the last lock and poll exactly once: a pending update must
+        // not publish its revision before the engine can publish live rules.
+        let live = engine.policy.write().await;
+        let mut update = Box::pin(engine.apply_signed_policy(&signed));
+        assert!(std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(update.as_mut().poll(cx).is_pending())
+        }).await);
+        drop(update);
+        assert_eq!(live.global_reject_suffixes, vec!["old.invalid".to_string()]);
+        drop(live);
+        assert_eq!(engine.synced_policy_revision().await, 0);
+
+        engine.apply_signed_policy(&signed).await.unwrap();
+        assert_eq!(engine.synced_policy_revision().await, 1);
+        assert_eq!(engine.policy.read().await.global_reject_suffixes,
+                   vec!["new.invalid".to_string()]);
+    }
 }
