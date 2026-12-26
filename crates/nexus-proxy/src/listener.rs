@@ -25,7 +25,7 @@ use nexus_proxy_core::policy_sync::{
     EffectivePolicy, PolicyDelta, PolicySyncState, SignedPolicyEnvelope, SyncError,
 };
 use nexus_proxy_core::rules::{
-    parse_clash_rule_line, CompiledRuleEngine, MatchContext, NetworkProto, RuleMatcher,
+    parse_clash_rule_line, CompiledRuleEngine, MatchContext, NetworkProto, ProxyRule, RuleMatcher,
 };
 use nexus_proxy_core::sniff::sniff_tcp;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -289,41 +289,103 @@ fn apply_effective_policy_to_engine(
     engine.default_action = eff.default_action.clone();
 }
 
+fn signed_atomic_rule(
+    kind: &str,
+    pattern: &str,
+    action: &str,
+    no_resolve: bool,
+) -> Result<ProxyRule, SyncError> {
+    let kind = kind.trim().to_ascii_uppercase();
+    if matches!(kind.as_str(), "MATCH" | "AND" | "OR" | "NOT")
+        || kind.contains(',')
+        || pattern.trim().is_empty()
+        || pattern.contains(',')
+        || pattern.chars().any(char::is_control)
+    {
+        return Err(SyncError::InvalidPolicy);
+    }
+    let line = if no_resolve {
+        format!("{kind},{pattern},{action},no-resolve")
+    } else {
+        format!("{kind},{pattern},{action}")
+    };
+    let rule = parse_clash_rule_line(&line).ok_or(SyncError::InvalidPolicy)?;
+    if rule.action != action || rule.no_resolve != no_resolve
+        || matches!(&rule.matcher, RuleMatcher::DstPortRange(start, end) if start > end)
+    {
+        return Err(SyncError::InvalidPolicy);
+    }
+    Ok(rule)
+}
+
+fn signed_logical_matcher(kind: &str, pattern: &str) -> Result<RuleMatcher, SyncError> {
+    // Supported grammar is exactly ((TYPE,arg),(TYPE,arg),...).
+    // The current runtime supports atomic leaves only. Reject nested groups,
+    // parentheses in a leaf, extra arguments and trailing separators rather
+    // than applying a different matcher than the signed input describes.
+    let mut rest = pattern
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or(SyncError::InvalidPolicy)?
+        .trim();
+    let mut leaves = Vec::new();
+    loop {
+        let body = rest.strip_prefix('(').ok_or(SyncError::InvalidPolicy)?;
+        let (leaf, tail) = body.split_once(')').ok_or(SyncError::InvalidPolicy)?;
+        if leaf.contains('(') {
+            return Err(SyncError::InvalidPolicy);
+        }
+        let (leaf_kind, arg) = leaf.split_once(',').ok_or(SyncError::InvalidPolicy)?;
+        let rule = signed_atomic_rule(leaf_kind, arg, "REJECT", false)?;
+        leaves.push(rule.matcher);
+        let tail = tail.trim();
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail.strip_prefix(',').ok_or(SyncError::InvalidPolicy)?.trim();
+        if rest.is_empty() {
+            return Err(SyncError::InvalidPolicy);
+        }
+    }
+    match kind {
+        "AND" => Ok(RuleMatcher::And(leaves)),
+        "OR" => Ok(RuleMatcher::Or(leaves)),
+        "NOT" if leaves.len() == 1 => Ok(RuleMatcher::Not(Box::new(leaves.remove(0)))),
+        _ => Err(SyncError::InvalidPolicy),
+    }
+}
+
 fn compile_signed_rules(eff: &EffectivePolicy) -> Result<CompiledRuleEngine, SyncError> {
     // SyncedRule is structured. A malformed field must not change the parsed
     // action, lose a rule, or silently turn a Reject into the default route.
-    if eff.default_action.trim().is_empty() {
+    if eff.default_action.trim().is_empty() || eff.default_action.contains(',')
+        || eff.default_action.chars().any(char::is_control)
+    {
         return Err(SyncError::InvalidPolicy);
     }
     let mut parsed = Vec::with_capacity(eff.proxy_rules.len());
     for rule in &eff.proxy_rules {
         let kind = rule.kind.trim().to_ascii_uppercase();
-        if rule.action.trim().is_empty() || rule.action.contains(',') {
+        let action = rule.action.trim();
+        if action.is_empty() || action.contains(',') || rule.action.chars().any(char::is_control) {
             return Err(SyncError::InvalidPolicy);
         }
-        let line = match kind.as_str() {
-            "MATCH" if rule.pattern.trim().is_empty() && !rule.no_resolve => {
-                format!("MATCH,{}", rule.action)
-            }
+        let compiled = match kind.as_str() {
+            "MATCH" if rule.pattern.trim().is_empty() && !rule.no_resolve => ProxyRule {
+                matcher: RuleMatcher::MatchAll,
+                action: action.to_string(),
+                no_resolve: false,
+            },
             "MATCH" => return Err(SyncError::InvalidPolicy),
-            "AND" | "OR" | "NOT" if !rule.no_resolve => {
-                format!("{kind},{},{}", rule.pattern, rule.action)
-            }
+            "AND" | "OR" | "NOT" if !rule.no_resolve => ProxyRule {
+                matcher: signed_logical_matcher(&kind, &rule.pattern)?,
+                action: action.to_string(),
+                no_resolve: false,
+            },
             "AND" | "OR" | "NOT" => return Err(SyncError::InvalidPolicy),
-            _ if rule.pattern.trim().is_empty() || rule.pattern.contains(',') => {
-                return Err(SyncError::InvalidPolicy);
-            }
-            _ if rule.no_resolve => {
-                format!("{kind},{},{},no-resolve", rule.pattern, rule.action)
-            }
-            _ => format!("{kind},{},{}", rule.pattern, rule.action),
+            _ => signed_atomic_rule(&kind, &rule.pattern, action, rule.no_resolve)?,
         };
-        let compiled = parse_clash_rule_line(&line).ok_or(SyncError::InvalidPolicy)?;
-        if compiled.action != rule.action.trim() || compiled.no_resolve != rule.no_resolve
-            || matches!(&compiled.matcher, RuleMatcher::And(items) | RuleMatcher::Or(items) if items.is_empty())
-        {
-            return Err(SyncError::InvalidPolicy);
-        }
         parsed.push(compiled);
     }
     Ok(CompiledRuleEngine::compile(parsed))

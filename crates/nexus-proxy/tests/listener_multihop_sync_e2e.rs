@@ -590,6 +590,42 @@ async fn signed_policy_sync_hot_reloads_live_listener_and_rejects_tamper_rollbac
             action: "REJECT".to_string(),
             no_resolve: false,
         },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN,example.invalid,DIRECT))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN,))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN,example.invalid),)".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((OR,((DOMAIN,example.invalid))))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DST-PORT".to_string(),
+            pattern: "443-1".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "AND".to_string(),
+            pattern: "((DOMAIN,example.invalid),(DST-PORT,443-1))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
     ] {
         let mut malformed = signed2.snapshot.clone();
         malformed.revision = 3;
@@ -605,6 +641,14 @@ async fn signed_policy_sync_hot_reloads_live_listener_and_rejects_tamper_rollbac
     }
     let mut corrected = signed2.snapshot.clone();
     corrected.revision = 3;
+    // Positive control: an unambiguous logical rule really rejects the
+    // same local target after the corrected revision is accepted.
+    corrected.proxy_rules = vec![SyncedRule {
+        kind: "AND".to_string(),
+        pattern: format!("((IP-CIDR,127.0.0.1/32),(DST-PORT,{}))", target.port()),
+        action: "REJECT".to_string(),
+        no_resolve: false,
+    }];
     let signed3 = SignedPolicyEnvelope::sign(corrected, &signer).unwrap();
     engine.apply_signed_policy(&signed3).await.unwrap();
     assert_eq!(engine.synced_policy_revision().await, 3);
