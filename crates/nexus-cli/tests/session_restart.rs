@@ -225,9 +225,9 @@ scenario! {
         w.take_offline("target");
         w.run_for(Duration::from_secs(2)).await;
         let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(unknown)) =
-            authority_ctl(&w,"owner",status(second.job.id)).await else {panic!("expiry receipt")};
+            authority_ctl(&w,"owner",status(second.job.id.clone())).await else {panic!("expiry receipt")};
         assert_eq!(unknown.job.status,JobStatus::Failed);
-        assert_eq!(unknown.job.error.unwrap().code,"outcome_unknown");
+        assert_eq!(unknown.job.error.as_ref().unwrap().code,"outcome_unknown");
         // Submit a different job while the target is still truly offline.
         let authority_id = authority.to_string();
         let target_id = target.to_string();
