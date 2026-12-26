@@ -373,12 +373,14 @@ def main() -> int:
                 "A", nx, "--insecure-isolated-lab", "--network", f"c1-{sc}", "--node", "alice",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob,charlie",
                 "--peer", f"bob={WAN_IP['B']}:34500", "--peer", "charlie=relay",
+                "--trusted-endpoint-introducer", "bob",
                 "--tun", "nm0", name=f"nxA-{sc}",
             )
             spawn(
                 "C", nx, "--insecure-isolated-lab", "--network", f"c1-{sc}", "--node", "charlie",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob,charlie",
                 "--peer", f"bob={WAN_IP['B']}:34500", "--peer", "alice=relay",
+                "--trusted-endpoint-introducer", "bob",
                 "--tun", "nm0", "--status-file", str(st_c), name=f"nxC-{sc}",
             )
             vip_c = None

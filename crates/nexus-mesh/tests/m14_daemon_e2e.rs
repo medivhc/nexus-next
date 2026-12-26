@@ -522,12 +522,11 @@ async fn m15_wss_443_relay_fallback_when_udp_blocked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
-    for preknow_peer in [false, true] {
-        let tag = if preknow_peer {
-            "preknow"
-        } else {
-            "bootstrap-only"
-        };
+    for (tag, trust_bob, preknow_peer) in [
+        ("untrusted", false, false),
+        ("bootstrap-only", true, false),
+        ("preknow", true, true),
+    ] {
         let root_seed = seed_for(&format!("root-{tag}"));
         let net_id = NetworkId(seed_for(&format!("net-{tag}")));
         let sa = seed_for(&format!("alice-{tag}"));
@@ -578,7 +577,7 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
         let (tun_a, tx_a, _rx_a) = L3TunInterface::open_virtual(64);
         let (tun_c, _tx_c, mut rx_c) = L3TunInterface::open_virtual(64);
 
-        let alice = MeshDaemon::start(
+        let alice = MeshDaemon::start_with_endpoint_introducers(
             MeshDaemonConfig {
                 node_name: "alice".into(),
                 node_seed: sa,
@@ -609,12 +608,15 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
                 status_file: None,
             },
             tun_a,
+            None,
+            None,
+            if trust_bob { [kpb.node_id()].into_iter().collect() } else { Default::default() },
         )
         .await
         .unwrap();
         let alice_addr = alice.listen_addr();
 
-        let charlie = MeshDaemon::start(
+        let charlie = MeshDaemon::start_with_endpoint_introducers(
             MeshDaemonConfig {
                 node_name: "charlie".into(),
                 node_seed: sc,
@@ -645,9 +647,47 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
                 status_file: None,
             },
             tun_c,
+            None,
+            None,
+            if trust_bob { [kpb.node_id()].into_iter().collect() } else { Default::default() },
         )
         .await
         .unwrap();
+
+        if !trust_bob {
+            // Bob really advertises over authenticated sessions, even though
+            // A and C did not grant introduction authority. The rejected
+            // counter distinguishes this from a fixture that never advertises.
+            wait_for_established(&alice, 1, 2).await;
+            wait_for_established(&charlie, 1, 2).await;
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let a = alice.status().await;
+                    let c = charlie.status().await;
+                    if a.rejected_endpoint_announcements > 0
+                        && c.rejected_endpoint_announcements > 0
+                        && a.route_count >= 2 && c.route_count >= 2
+                        && a.ospf_convergence_ms.is_some() && c.ospf_convergence_ms.is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("authenticated untrusted announcements were not observed");
+            assert_eq!(alice.status().await.established_peers, vec!["bob".to_string()]);
+            assert_eq!(charlie.status().await.established_peers, vec!["bob".to_string()]);
+            let before_fwd = bob.status().await.forwarded_hops;
+            let pkt = build_ipv4_packet(alice.virtual_address().ipv4,
+                                        charlie.virtual_address().ipv4, 17, b"untrusted-via-bob");
+            tx_a.send(pkt.clone()).await.unwrap();
+            let got = timeout(Duration::from_secs(2), rx_c.recv()).await
+                .expect("untrusted introduction must not break existing route").unwrap();
+            assert_eq!(got, pkt);
+            assert!(bob.status().await.forwarded_hops > before_fwd);
+            assert_eq!(alice.status().await.established_peers, vec!["bob".to_string()]);
+            assert_eq!(charlie.status().await.established_peers, vec!["bob".to_string()]);
+            continue;
+        }
 
         // 等待 A 与 C 通过骨干 PeerEndpoint 通告自动建立直连会话（2 peers: bob + 对方）且 OSPF 路由收敛。
         wait_for_established(&alice, 2, 2).await;
