@@ -6,7 +6,7 @@
   color-scheme: light;
   --fg: #0b1220;
   --fg-soft: #1e293b;
-  --bg: #f2f5fb;
+  --bg: #f4f6fa;
   --muted: #475569;
   --tertiary: #64748b;
   --accent: #005ec4;
@@ -52,7 +52,7 @@
     color-scheme: dark;
     --fg: #f1f5f9;
     --fg-soft: #cbd5e1;
-    --bg: #090e17;
+    --bg: #0b0f17;
     --muted: #94a3b8;
     --tertiary: #8494a9;
     --accent: #8dc2ff;
@@ -93,7 +93,8 @@ body {
   min-height: 100vh;
   font: 15px/1.55 var(--sans);
   color: var(--fg);
-  background: var(--mist);
+  background-color: var(--bg);
+  background-image: var(--mist);
   background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
