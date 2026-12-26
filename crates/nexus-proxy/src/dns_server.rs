@@ -277,7 +277,7 @@ mod quarantine_tests {
                 Ok(_) => panic!("non-loopback listener allowed"),
             }
         }
-        let result = forward_udp_dns(&[], "192.0.2.1:53".parse().unwrap(), Duration::from_secs(1)).await;
+        let result = forward_udp_dns(&[], 0, "192.0.2.1:53".parse().unwrap(), Duration::from_secs(1)).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 }
