@@ -221,6 +221,8 @@ def run_trial(binary, relay, link, run):
                 "--record", str(record)]
         state, exit_code, clean = "completed", None, True
         before = namespace_names()
+        if before:
+            raise RuntimeError("runner is not an empty netns fixture")
         try:
             with output.open("wb") as raw:
                 proc = subprocess.Popen(args, stdout=raw, stderr=subprocess.STDOUT,
@@ -253,10 +255,15 @@ def run_trial(binary, relay, link, run):
         return outcome(link, run, exit_code, doc, text, state, clean)
 
 
-def inventory(run_one, checkpoint):
+def inventory(run_one, checkpoint, preflight=namespace_names):
     result = [{"first_cut": link, "trial": run, "status": "NOT_RUN"} for link, run in PLANNED]
     checkpoint(result)
     for i, (link, run) in enumerate(PLANNED):
+        try:
+            if preflight():
+                break
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            break
         try:
             current = run_one(link, run)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):

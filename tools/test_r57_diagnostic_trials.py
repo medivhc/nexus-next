@@ -2,6 +2,7 @@
 import json
 import unittest
 from tools import r57_diagnostic_trials as r57
+from unittest.mock import patch
 
 
 def valid_record(first="link1", pause=0.08):
@@ -47,7 +48,7 @@ class DiagnosticTests(unittest.TestCase):
             calls.append((link, run))
             return r57.outcome(link, run, 1 if run == 2 else 0,
                                valid_record(link, 1.612 if run == 2 else .08), "", "completed", True)
-        rows = r57.inventory(trial, lambda rows: checkpoints.append([row["status"] for row in rows]))
+        rows = r57.inventory(trial, lambda rows: checkpoints.append([row["status"] for row in rows]), preflight=set)
         self.assertEqual(calls, r57.PLANNED)
         self.assertEqual([row["status"] for row in rows], ["PASS", "FAIL", "PASS"]*2)
         self.assertEqual(checkpoints[0], ["NOT_RUN"]*6)
@@ -60,9 +61,26 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(r57.outcome("link1", 1, 1, valid_record(), "")["status"], "FAIL")
 
     def test_unclean_timeout_preserves_inventory_and_stops(self):
-        rows = r57.inventory(lambda link, run: r57.outcome(link, run, -9, None, "", "timeout", False), lambda _: None)
+        rows = r57.inventory(lambda link, run: r57.outcome(link, run, -9, None, "", "timeout", False), lambda _: None, preflight=set)
         self.assertEqual([row["status"] for row in rows], ["TIMEOUT"]+["NOT_RUN"]*5)
 
+    def test_existing_namespace_preflight_does_not_run_or_clean(self):
+        calls, checkpoints = [], []
+        rows = r57.inventory(lambda *args: calls.append(args),
+                             lambda rows: checkpoints.append([row["status"] for row in rows]),
+                             preflight=lambda: {"nxma1234"})
+        self.assertEqual(calls, [])
+        self.assertEqual([row["status"] for row in rows], ["NOT_RUN"]*6)
+        self.assertEqual(checkpoints, [["NOT_RUN"]*6])
+        with patch.object(r57.tempfile, "TemporaryDirectory") as tmp, \
+             patch.object(r57, "namespace_names", return_value={"nxma1234"}), \
+             patch.object(r57.subprocess, "Popen") as popen, \
+             patch.object(r57, "cleanup_timeout") as cleanup:
+            tmp.return_value.__enter__.return_value = "/unused"
+            with self.assertRaises(RuntimeError):
+                r57.run_trial("test", "test", "link1", 1)
+            popen.assert_not_called()
+            cleanup.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
