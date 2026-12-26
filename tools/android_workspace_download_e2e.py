@@ -128,6 +128,55 @@ def check_ui(device, ws, pin, expected_hash, relay):
         wait_for("Android receipt separates logical payload from network traffic",
                  lambda: expected in field_text(device, "workspace_download_detail"), timeout=25)
 
+    # Local owner registration through actual production Activity + JNI.
+    # No endpoint is contacted; reserved .test host is merely metadata.
+    def source_dialog():
+        device.wait_tap("owner HTTPS source UI", lambda item: item == "workspace_source_open")
+
+    def source_status(prefix):
+        wait_for("source authority " + prefix,
+                 lambda: field_text(device, "workspace_source_result").startswith(prefix), timeout=45)
+
+    source_dialog()
+    source_id = "android-owner-source"
+    fill(device, "workspace_source_id", source_id)
+    fill(device, "workspace_source_path", ws + ":/nested/payload.bin")
+    fill(device, "workspace_source_commit", pin)
+    fill(device, "workspace_source_https", "https://source-fixture.test/payload.bin")
+    fill(device, "workspace_source_cert", "a" * 64)
+    device.wait_tap("register owner source", lambda item: item == "workspace_source_register")
+    device.wait_tap("cancel owner source", lambda item: item == "取消")
+    device.wait_tap("inspect cancelled source", lambda item: item == "workspace_source_inspect")
+    source_status("来源授权未确认")
+    device.wait_tap("register owner source again", lambda item: item == "workspace_source_register")
+    device.wait_tap("approve owner source", lambda item: item == "确认")
+    source_status("已登记 · " + source_id + " · 修订 1")
+    # Independent read of the app's persisted record, not just a UI message.
+    source_record = f"{DATA}/workspace-source-authority-v1/{source_id}.json"
+    record = json.loads(device.shell("cat", source_record))
+    assert record["commit"] == pin and record["path"] == ws + ":/nested/payload.bin"
+    assert record["https"] == "https://source-fixture.test/payload.bin"
+    assert record["cert_sha256"] == "a" * 64 and record["revoked"] is False
+    assert device.shell("stat", "-c", "%a", source_record) == "600"
+    device.wait_tap("close source dialog", lambda item: item == "关闭")
+    force_stop_reconnect()
+    source_dialog()
+    fill(device, "workspace_source_id", source_id)
+    device.wait_tap("inspect persisted source", lambda item: item == "workspace_source_inspect")
+    source_status("已登记 · " + source_id + " · 修订 1")
+    device.wait_tap("revoke source", lambda item: item == "workspace_source_revoke")
+    device.wait_tap("approve revoke", lambda item: item == "确认")
+    source_status("已撤销 · " + source_id + " · 修订 2")
+    revoked = json.loads(device.shell("cat", source_record))
+    assert revoked == dict(record, revision=2, revoked=True)
+    device.wait_tap("close source dialog", lambda item: item == "关闭")
+    force_stop_reconnect()
+    source_dialog()
+    fill(device, "workspace_source_id", source_id)
+    device.wait_tap("inspect revoked source", lambda item: item == "workspace_source_inspect")
+    source_status("已撤销 · " + source_id + " · 修订 2")
+    device.wait_tap("close source dialog", lambda item: item == "关闭")
+
     file_job = submit(ws + ":/nested/payload.bin", "下载完成")
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
     payload_bytes = int(device.shell("stat", "-c", "%s", file_job + "/content/payload.bin"))

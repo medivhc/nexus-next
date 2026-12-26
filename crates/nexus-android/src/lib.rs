@@ -1595,6 +1595,47 @@ mod diag_tests {
     }
 }
 
+/// Local UI only: no arbitrary profile path, credential or remote authority input.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveSource(
+    mut env: JNIEnv, _class: JClass, fd: jint, action: JString, id: JString,
+    path: JString, commit: JString, https: JString, cert: JString, approve: jboolean,
+) -> jstring {
+    let args = [action, id, path, commit, https, cert].map(|s| string(&mut env, &s));
+    let result = drive_source_json(fd, args, approve != 0);
+    env.new_string(result).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drive_source_json(fd: i32, [action, id, path, commit, https, cert]: [String; 6], approve: bool) -> String {
+    use nexus_cli::source_authority::SourceCmd;
+    use std::os::fd::BorrowedFd;
+    let denied = || serde_json::json!({"ok": false, "error":"来源授权未确认"}).to_string();
+    if fd < 0 { return denied(); }
+    // The synchronous JNI caller holds the ParcelFileDescriptor open until return.
+    let Ok(pinned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else { return denied(); };
+    let cmd = match action.as_str() {
+        "register" if approve => SourceCmd::Register { id, path, at: commit, https, cert_sha256: cert, approve },
+        "inspect" => SourceCmd::Inspect { id },
+        "revoke" if approve => SourceCmd::Revoke { id, revision: 1, approve },
+        _ => return denied(),
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return denied(); };
+    let mut output = nexus_cli::Captured::default();
+    let code = rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(30),
+            nexus_cli::source_authority::run_owner_pinned(std::fs::File::from(pinned), &cmd, &mut output)).await
+    });
+    if !matches!(code, Ok(0)) { return denied(); }
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else { return denied(); };
+    serde_json::json!({"ok": true, "source":record["source"]}).to_string()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn drive_source_json(_fd: i32, _args: [String; 6], _approve: bool) -> String {
+    serde_json::json!({"ok": false, "error":"该平台不支持来源授权"}).to_string()
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownload(
     mut env: JNIEnv, _class: JClass, data_dir: JString, job: JString, path: JString, commit: JString,
