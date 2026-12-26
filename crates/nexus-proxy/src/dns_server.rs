@@ -425,28 +425,86 @@ pub async fn forward_doh_dns_with_tls(
             )));
         }
         let body = &raw[header_end + 4..];
-        let mut out = body.to_vec();
-        if let Some(cl_line) = head_str
-            .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-        {
-            if let Some(val) = cl_line.split_once(':').map(|(_, v)| v.trim()) {
-                if let Ok(cl) = val.parse::<usize>() {
-                    if out.len() < cl {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated doh body",
-                        ));
+        let is_chunked = head_str.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let out = if is_chunked {
+            decode_http_chunked(body, MAX_DNS_MESSAGE_BYTES)?
+        } else {
+            let mut buf = body.to_vec();
+            if let Some(cl_line) = head_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+            {
+                if let Some(val) = cl_line.split_once(':').map(|(_, v)| v.trim()) {
+                    if let Ok(cl) = val.parse::<usize>() {
+                        if cl > MAX_DNS_MESSAGE_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "doh content-length exceeds limit",
+                            ));
+                        }
+                        if buf.len() < cl {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated doh body",
+                            ));
+                        }
+                        buf.truncate(cl);
                     }
-                    out.truncate(cl);
                 }
             }
-        }
+            buf
+        };
         validate_dns_response(&out, expected_tx_id)?;
         Ok(out)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doh dns upstream timeout"))?
+}
+
+fn decode_http_chunked(input: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    loop {
+        let rest = input
+            .get(off..)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk"))?;
+        let crlf = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing chunk size crlf"))?;
+        let size_line = std::str::from_utf8(&rest[..crlf])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 chunk size"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size hex"))?;
+        off += crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked doh body exceeds limit",
+            ));
+        }
+        let chunk = input
+            .get(off..off + chunk_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk data"))?;
+        out.extend_from_slice(chunk);
+        off += chunk_len;
+        if input.get(off..off + 2) != Some(b"\r\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing chunk trailing crlf",
+            ));
+        }
+        off += 2;
+    }
 }
 
 /// 计算 Question 段结束偏移（紧跟 Header 12B 之后）。

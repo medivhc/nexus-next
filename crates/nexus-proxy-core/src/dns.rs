@@ -143,6 +143,10 @@ impl DualStackFakeIpPool {
     pub fn allocate(&mut self, domain: &str) -> ([u8; 4], [u8; 16]) {
         let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if let (Some(&v4), Some(&v6)) = (self.domain_to_v4.get(&key), self.domain_to_v6.get(&key)) {
+            if let Some(pos) = self.lru_order.iter().position(|d| d == &key) {
+                self.lru_order.remove(pos);
+            }
+            self.lru_order.push_back(key);
             return (v4, v6);
         }
 

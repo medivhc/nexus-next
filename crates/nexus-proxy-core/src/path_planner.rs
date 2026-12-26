@@ -238,9 +238,13 @@ fn matches_hard_constraints(cand: &PathCandidate, hc: &PathHardConstraints) -> b
         }
     }
     if let Some(ref fixed) = hc.fixed_exit {
-        let ok = cand.id == *fixed
-            || matches!(&cand.kind, EgressKind::MeshExit { node_id } if node_id == fixed)
-            || matches!(&cand.kind, EgressKind::MultiHopExit { exit_node, .. } if exit_node == fixed);
+        // 严格按真实出口身份匹配，绝不允许仅凭路径名 cand.id 冒充固定出口（R107 红线）。
+        let ok = match &cand.kind {
+            EgressKind::MeshExit { node_id } => node_id == fixed,
+            EgressKind::MultiHopExit { exit_node, .. } => exit_node == fixed,
+            EgressKind::ProxyOutbound { name } => name == fixed,
+            EgressKind::SelfDirect => false,
+        };
         if !ok {
             return false;
         }

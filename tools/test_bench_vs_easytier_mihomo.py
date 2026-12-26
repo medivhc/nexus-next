@@ -104,6 +104,20 @@ class TestMeshV2BenchmarkGates(unittest.TestCase):
         self.assertGreaterEqual(info["cpu_cores"], 1)
         self.assertEqual(bench.self_test(), [])
 
+    def test_missing_require_zero_field_is_not_run(self) -> None:
+        bundle = {
+            "env": "netns",
+            "metrics": {
+                # 省略 tcp_drops 字段不得判为 PASS(netns)
+                "mesh_migration_recovery_ms": {"value": 240.0, "env": "netns"},
+            },
+        }
+        report = bench.evaluate_measurements(self.gates, bundle)
+        by_id = {r["id"]: r for r in report["results"]}
+        self.assertEqual(by_id["mesh_migration_recovery_ms"]["status"], "NOT_RUN")
+        self.assertEqual(by_id["mesh_migration_recovery_ms"]["verdict"], "NOT_RUN")
+        self.assertIn("tcp_drops", by_id["mesh_migration_recovery_ms"]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
