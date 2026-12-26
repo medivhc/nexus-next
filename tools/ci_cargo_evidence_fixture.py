@@ -132,7 +132,8 @@ def validate_case(name,plain,wrapped,receipt):
     require(plain["compile_fail_diagnostic"]==wrapped["compile_fail_diagnostic"]==(name=="compile_fail"),
             name+"_compile_diagnostic")
     require(isinstance(receipt,dict) and receipt.get("command_exit")==wrapper_rc and
-            receipt.get("diagnostic_only") is True and receipt.get("reuse_authorized") is False,name+"_receipt")
+            receipt.get("diagnostic_only") is True and receipt.get("reuse_authorized") is False and
+            receipt.get("hosted_safe_output") is True,name+"_receipt")
     require(receipt.get("source_identity_unchanged") is True,name+"_identity")
     clean=name!="dirty"
     require(receipt["identity"]["source_clean"] is clean and receipt["source_clean_after"] is clean,name+"_clean")
@@ -231,7 +232,7 @@ def run(report):
             case["plain"]=plain
             reset_target(root)
             sidecar=root/"target"/f"evidence-{name}.json"
-            w=command([sys.executable,str(WRAPPER),"--report",str(sidecar),"--"]+argv,root,env)
+            w=command([sys.executable,str(WRAPPER),"--hosted-safe-output","--report",str(sidecar),"--"]+argv,root,env)
             wrapped=observed(w,root)
             if name=="build":
                 observe_binary(wrapped,root,env)

@@ -27,7 +27,8 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}\Z")
 TARGET_KINDS = {"lib","rlib","dylib","cdylib","staticlib","proc-macro","bin",
                 "test","bench","example","custom-build"}
 CRATE_TYPES = {"lib","rlib","dylib","cdylib","staticlib","proc-macro","bin"}
-PROTOCOL_LOOKING = re.compile(rb'"reason"\s*:\s*"(?:compiler-artifact|build-finished)(?:"|\s|$)')
+PROTOCOL_LOOKING = re.compile(rb'"reason"\s*:\s*"(?:compiler-artifact|build-finished|compiler-message|build-script-executed)(?:"|[^A-Za-z0-9_-]|$)')
+JSON_PAIR_LOOKING = re.compile(rb'("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")')
 
 MAX_ROWS = 20000
 
@@ -88,7 +89,19 @@ def unique_json_object(pairs):
 
 def protocol_looking(line):
     raw=line.encode("utf8",errors="replace") if isinstance(line,str) else line
-    return raw.lstrip().startswith(b"{") and PROTOCOL_LOOKING.search(raw) is not None
+    if not raw.lstrip().startswith(b"{"):
+        return False
+    if PROTOCOL_LOOKING.search(raw):
+        return True
+    # Handle escaped but complete reason key/value pairs in a damaged frame.
+    for pair in JSON_PAIR_LOOKING.finditer(raw):
+        try:
+            key,value=(json.loads(x) for x in pair.groups())
+            if key=="reason" and isinstance(value,str) and value in KNOWN_EVENTS:
+                return True
+        except (ValueError,UnicodeError,RecursionError):
+            pass
+    return False
 
 
 def instrument(argv):
@@ -210,12 +223,22 @@ def artifact(event, root):
 
 
 class Capture:
-    def __init__(self,root):
+    def __init__(self,root,hosted_safe_output=False):
         self.root=root
+        self.hosted_safe_output=hosted_safe_output
         self.rows=[]
         self.finished=None
         self.errors=set()
         self.artifact_capture_s=0.0
+
+    def invalid_protocol(self,label):
+        """Suppress only recognized pre-build protocol metadata in hosted mode."""
+        first=label not in self.errors
+        self.errors.add(label)
+        if self.hosted_safe_output and first:
+            sys.stderr.write("Cargo evidence: suppressed invalid protocol metadata ("+label+")\n")
+            sys.stderr.flush()
+        return self.hosted_safe_output
 
     def consume(self,line):
         """Return True for Cargo protocol, False for ordinary output.
@@ -229,7 +252,7 @@ class Capture:
             event=json.loads(line,object_pairs_hook=unique_json_object)
         except (ValueError,UnicodeError,RecursionError):
             if protocol_looking(line):
-                self.errors.add("malformed_protocol_frame")
+                return self.invalid_protocol("malformed_protocol_frame")
             return False
         if type(event) is not dict or type(event.get("reason")) is not str:
             return False
@@ -238,21 +261,20 @@ class Capture:
             return False
         if reason=="build-finished":
             if type(event.get("success")) is not bool:
-                self.errors.add("invalid_build_finished")
-                self.finished=False
-                return False
+                # Invalid frame is not a valid harness boundary. Keep scanning
+                # until the first valid bool build-finished marker.
+                return self.invalid_protocol("invalid_build_finished")
             else:
                 self.finished=event["success"]
         elif reason=="compiler-artifact":
             if len(self.rows)>=MAX_ROWS:
-                self.errors.add("artifact_limit")
+                self.invalid_protocol("artifact_limit")
             else:
                 start=time.monotonic()
                 try:
                     self.rows.append(artifact(event,self.root))
                 except (ValueError,KeyError,TypeError,OSError,RuntimeError):
-                    self.errors.add("invalid_artifact")
-                    return False
+                    return self.invalid_protocol("invalid_artifact")
                 finally:
                     self.artifact_capture_s+=time.monotonic()-start
         elif reason=="compiler-message":
@@ -260,8 +282,12 @@ class Capture:
             # on stderr; if Cargo emits a rendered record, preserve it too.
             rendered=event.get("message",{}).get("rendered") if isinstance(event.get("message"),dict) else None
             if isinstance(rendered,str):
+                # Only the human-rendered diagnostic, never its raw JSON fields.
                 sys.stderr.write(rendered)
                 sys.stderr.flush()
+            elif not isinstance(event.get("message"),dict):
+                self.invalid_protocol("invalid_compiler_message")
+        # Valid build-script records contain raw linked paths/env, never relay.
         return True
 
     def report(self,returncode):
@@ -271,6 +297,7 @@ class Capture:
             self.errors.add("empty_inventory")
         return {"schema":1,"diagnostic_only":True,"reuse_authorized":False,
                 "command_exit":returncode,"build_finished":self.finished,
+                "hosted_safe_output":self.hosted_safe_output,
                 "complete_observation":not self.errors and self.finished is True,
                 "errors":sorted(self.errors),"artifact_count":len(self.rows),
                 "artifact_capture_s":round(self.artifact_capture_s,3),
@@ -312,11 +339,11 @@ def identity(root,argv):
             "command_sha256":digest(json.dumps(argv,separators=(",",":")).encode())}
 
 
-def run(argv, output):
+def run(argv, output, hosted_safe_output=False):
     root=Path.cwd().resolve()
     instrumented=instrument(argv)
     begin=time.monotonic()
-    capture=Capture(root)
+    capture=Capture(root,hosted_safe_output=hosted_safe_output)
     try:
         ident=identity(root,argv)
         if ident["source_clean"] is not True:
@@ -362,11 +389,12 @@ def run(argv, output):
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--report",type=Path,required=True)
+    ap.add_argument("--hosted-safe-output",action="store_true")
     ap.add_argument("command",nargs=argparse.REMAINDER)
     args=ap.parse_args()
     argv=args.command[1:] if args.command[:1]==["--"] else args.command
     try:
-        return run(argv,args.report)
+        return run(argv,args.report,hosted_safe_output=args.hosted_safe_output)
     except ValueError:
         print("Unsupported diagnostic command; no Cargo invocation or evidence produced",file=sys.stderr)
         return 2

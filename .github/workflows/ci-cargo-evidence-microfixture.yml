@@ -1,7 +1,7 @@
-name: Cargo evidence real microfixture
+name: Cargo hosted-safe evidence real microfixture
 on:
   push:
-    branches: [test/ci-cargo-evidence-microfixture]
+    branches: [test/ci-cargo-evidence-hosted-safe-microfixture]
     paths:
       - '.github/workflows/ci-cargo-evidence-microfixture.yml'
       - 'tools/ci_cargo_evidence.py'
@@ -11,11 +11,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: cargo-evidence-microfixture-${{ github.run_id }}
+  group: cargo-evidence-hosted-safe-microfixture-${{ github.run_id }}
   cancel-in-progress: false
 jobs:
   fixture:
-    if: github.ref == 'refs/heads/test/ci-cargo-evidence-microfixture'
+    if: github.ref == 'refs/heads/test/ci-cargo-evidence-hosted-safe-microfixture'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -32,12 +32,12 @@ jobs:
       - name: Actual Cargo dependency-free fixture
         run: |
           set -euo pipefail
-          python3 -B tools/ci_cargo_evidence_fixture.py --report "$RUNNER_TEMP/cargo-evidence-microfixture.json"
+          python3 -B tools/ci_cargo_evidence_fixture.py --report "$RUNNER_TEMP/cargo-evidence-hosted-safe-microfixture.json"
       - name: Upload sanitized comparison
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cargo-evidence-microfixture
-          path: ${{ runner.temp }}/cargo-evidence-microfixture.json
+          name: cargo-evidence-hosted-safe-microfixture
+          path: ${{ runner.temp }}/cargo-evidence-hosted-safe-microfixture.json
           retention-days: 7
           if-no-files-found: error

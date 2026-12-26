@@ -180,6 +180,69 @@ class Contract(unittest.TestCase):
                 self.assertTrue(report["complete_observation"])
             self.assertFalse(report["reuse_authorized"])
 
+    def test_hosted_mode_suppresses_hostile_protocol_before_valid_boundary(self):
+        hostile=row()
+        hostile["target"]["name"]="/private/fixture-token"
+        hostile["package_id"]="git+https://user:fixture-token@host/private"
+        cap=c.Capture(Path("/checkout"),hosted_safe_output=True)
+        stderr=io.StringIO()
+        with patch.object(c.sys,"stderr",stderr):
+            for line in (json.dumps(hostile).encode(),
+                         b'{"reason":"compiler-artifact","secret":"/private/fixture-token"',
+                         b'{"reason":"build-finished","success":"fixture-token"}',
+                         b'{"reason":"compiler-artifact","secret":"/private/fixture-token"',
+                         b'{"reason":"compiler-message","message":"/private/fixture-token"',
+                         b'{"reason":"build-script-executed","env":[["TOKEN","fixture-token"]]',
+                         rb'{"r\u0065ason":"compiler\u002dartifact","x":"/private/fixture-token"'):
+                self.assertTrue(cap.consume(line))
+                self.assertIsNone(cap.finished)
+            self.assertFalse(cap.consume(b"ordinary stdout"))
+            self.assertTrue(cap.consume(b'{"reason":"build-finished","success":true}'))
+            # Valid completion is the boundary: ordinary harness bytes,
+            # including JSON-looking text, must still be relayed unchanged.
+            self.assertFalse(cap.consume(b'{"reason":"compiler-artifact","harness":"post-build"}'))
+        message=stderr.getvalue()
+        self.assertIn("suppressed invalid protocol metadata",message)
+        self.assertNotIn("/private",message)
+        self.assertNotIn("fixture-token",message)
+        self.assertEqual(message.count("malformed_protocol_frame"),1)
+        receipt=cap.report(101)
+        self.assertTrue(receipt["hosted_safe_output"])
+        self.assertFalse(receipt["complete_observation"])
+        self.assertNotIn("fixture-token",json.dumps(receipt))
+
+    def test_hosted_failed_command_log_keeps_human_diagnostics_and_exit(self):
+        hostile=row();hostile["target"]["name"]="/private/fixture-token"
+        human=b"ordinary cargo text\n"
+        harness=b"test result: FAILED\n"
+        rendered={"reason":"compiler-message","message":{"rendered":"error: human diagnostic marker\n",
+                     "raw":{"url":"https://user:fixture-token@host/private"}}}
+        build_script={"reason":"build-script-executed","env":[["TOKEN","fixture-token"]]}
+        proc=MagicMock();proc.__enter__.return_value=proc
+        proc.stdout=[human,json.dumps(hostile).encode()+b"\n",
+                     b'{"reason":"build-script-executed","env":"/private/fixture-token"\n',
+                     json.dumps(build_script).encode()+b"\n",
+                     json.dumps(rendered).encode()+b"\n",
+                     json.dumps(row()).encode()+b"\n",
+                     b'{"reason":"build-finished","success":true}\n',harness]
+        proc.wait.return_value=101
+        writer=MagicMock();output=MagicMock();stdout=MagicMock();stderr=io.StringIO()
+        output.open.return_value.__enter__.return_value=writer
+        with patch.object(c.subprocess,"Popen",return_value=proc) as popen,patch.object(c,"identity",return_value=state()),patch.object(c,"source_state",return_value=state()),patch.object(c.sys,"stdout",stdout),patch.object(c.sys,"stderr",stderr):
+            self.assertEqual(c.run(["cargo","test","--no-run"],output,hosted_safe_output=True),101)
+        self.assertEqual(popen.call_count,1) # no fallback or retry
+        self.assertNotIn("stderr",popen.call_args.kwargs) # original human stderr inherited
+        self.assertEqual([x.args[0] for x in stdout.buffer.write.call_args_list],[human,harness])
+        log=stderr.getvalue()
+        self.assertIn("human diagnostic marker",log)
+        self.assertIn("suppressed invalid protocol metadata",log)
+        self.assertNotIn("fixture-token",log)
+        self.assertNotIn("/private",log)
+        receipt=json.loads("".join(x.args[0] for x in writer.write.call_args_list))
+        self.assertFalse(receipt["complete_observation"])
+        self.assertEqual(receipt["command_exit"],101)
+        self.assertNotIn("fixture-token",json.dumps(receipt))
+
 
 if __name__=="__main__":
     unittest.main()

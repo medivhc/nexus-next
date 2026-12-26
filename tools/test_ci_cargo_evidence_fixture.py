@@ -16,7 +16,7 @@ def observation(rc=0,marker="sim_pass",summary=None):
 
 
 def receipt(rc=0,complete=True,clean=True):
-    return {"command_exit":rc,"diagnostic_only":True,"reuse_authorized":False,
+    return {"command_exit":rc,"diagnostic_only":True,"reuse_authorized":False,"hosted_safe_output":True,
             "source_identity_unchanged":True,"identity":{"source_clean":clean},
             "source_clean_after":clean,"complete_observation":complete,
             "build_finished":True,"artifact_count":1,"fresh_count":0,"nonfresh_count":1,
@@ -36,6 +36,8 @@ class Contract(unittest.TestCase):
                 f.validate_case("pass",plain,bad,r)
         with self.assertRaises(RuntimeError):
             f.validate_case("pass",plain,wrapped,{**r,"reuse_authorized":True})
+        with self.assertRaises(RuntimeError):
+            f.validate_case("pass",plain,wrapped,{**r,"hosted_safe_output":False})
 
     def test_compile_failure_and_no_run_do_not_execute(self):
         plain=observation(101,None,[]);plain["compile_fail_diagnostic"]=True
