@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""One-off hosted compile-once/run-many evidence pilot; never caches a PASS."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+TARGET = "drive_sync"
+NAMES = (
+    "commits_are_replicated_to_the_storage_device",
+    "other_devices_read_on_demand",
+    "diverged_heads_are_reported_and_merged",
+    "agents_need_grants_for_workspaces",
+    "merging_diverged_heads_keeps_empty_directories",
+    "workspace_discovery_is_read_only_and_distinguishes_unknown",
+)
+CARGO = ["cargo", "test", "--locked", "--test", TARGET, "--message-format=json"]
+ENV_KEYS = ("CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "CARGO_TERM_COLOR",
+            "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "NEXUS_SIM_SEEDS", "NEXUS_SIM_SEED",
+            "RUST_TEST_THREADS", "RUST_TEST_NOCAPTURE")
+REQUIRED_ENV = {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_INCREMENTAL": "0", "CARGO_TERM_COLOR": "never"}
+ROOT = Path.cwd().resolve()
+PACKAGE = ROOT / "crates/nexus-cli"
+MAX_MANIFEST = 1024 * 1024
+
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def command(argv, cwd=ROOT):
+    started = time.monotonic()
+    p = subprocess.run(argv, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return p, round(time.monotonic() - started, 3)
+
+def checked(argv, cwd=ROOT):
+    p, _ = command(argv, cwd)
+    if p.returncode:
+        raise RuntimeError(f"command failed: {argv[0]} ({p.returncode}): {p.stderr[-2000:]}")
+    return p.stdout.strip()
+
+def identity():
+    env = {key: os.environ.get(key) for key in ENV_KEYS}
+    for key,value in REQUIRED_ENV.items():
+        if env[key] != value:
+            raise RuntimeError(f"unexpected profile environment {key}")
+    for key in ENV_KEYS:
+        if key not in REQUIRED_ENV and env[key] not in (None, ""):
+            raise RuntimeError(f"pilot requires default {key}")
+    if any(key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_")) and key not in ENV_KEYS for key in os.environ):
+        raise RuntimeError("unrecorded cargo profile/target override")
+    if not os.environ.get("ImageOS") or not os.environ.get("ImageVersion"):
+        raise RuntimeError("hosted runner image identity required")
+    if checked(["git", "status", "--porcelain", "--untracked-files=no"]):
+        raise RuntimeError("tracked checkout dirty")
+    return {"checkout": checked(["git", "rev-parse", "HEAD"]), "tree": checked(["git", "rev-parse", "HEAD^{tree}"]),
+            "root": str(ROOT), "lock_sha256": sha(ROOT/"Cargo.lock"),
+            "rustc": checked(["rustc", "-vV"]), "cargo": checked(["cargo", "-V"]),
+            "machine": platform.machine(), "libc": list(platform.libc_ver()),
+            "runner_os": os.environ.get("ImageOS"), "runner_image": os.environ.get("ImageVersion"),
+            "cargo_command": CARGO, "profile": "dev/default workspace, no feature override",
+            "environment": env}
+
+def expected_names(which):
+    if which not in ("sim", "real"):
+        raise ValueError("invalid filter")
+    return sorted(f"{name}::{which}" for name in NAMES)
+
+def parse_inventory(stdout, which):
+    found = sorted(line[:-6] for line in stdout.splitlines() if line.endswith(": test"))
+    if found != expected_names(which):
+        raise RuntimeError(f"wrong {which} test inventory: {found!r}")
+    return found
+
+def parse_results(stdout, which):
+    pairs = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)(?: .*)?$", stdout, re.M)
+    found = sorted(name for name, _ in pairs)
+    if found != expected_names(which) or any(status != "ok" for _,status in pairs):
+        raise RuntimeError(f"incomplete/failed {which} test results: {pairs!r}")
+    return sorted(pairs)
+
+def cargo_run(flags, report):
+    argv = CARGO + flags
+    p, sec = command(argv)
+    items = []
+    harness = []
+    for line in p.stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            harness.append(line)
+            continue
+        if isinstance(ev, dict) and ev.get("reason") == "compiler-artifact":
+            items.append(ev)
+    report["cargo"].append({"argv": argv, "wall_s": sec, "returncode": p.returncode,
+                            "artifacts": len(items), "fresh": sum(x.get("fresh") is True for x in items),
+                            "not_fresh": sum(x.get("fresh") is False for x in items)})
+    print(f"cargo wall={sec}s fresh={report['cargo'][-1]['fresh']} nonfresh={report['cargo'][-1]['not_fresh']} exit={p.returncode}")
+    if p.stderr:
+        print(p.stderr[-5000:])
+    output = "\n".join(harness)
+    if output:
+        print(output[-12000:])
+    if p.returncode != 0:
+        raise RuntimeError("cargo command failed; no PASS recorded")
+    return items, output
+
+def artifact_paths(items):
+    def find(name, kind):
+        hits = [Path(e["executable"]) for e in items if e.get("executable")
+                and e.get("target", {}).get("name") == name and kind in e["target"]["kind"]]
+        hits = list(dict.fromkeys(hits))
+        if len(hits) != 1:
+            raise RuntimeError(f"expected one Cargo executable {name}/{kind}, got {hits}")
+        p = hits[0]
+        if not p.is_absolute() or p.resolve() != p or not p.is_file():
+            raise RuntimeError("unsafe/non-file Cargo executable")
+        rel = p.relative_to(ROOT).as_posix()
+        return rel
+    test = find(TARGET, "test")
+    helper = find("nexus", "bin")
+    if not re.fullmatch(r"target/debug/deps/drive_sync-[0-9a-f]+", test) or helper != "target/debug/nexus":
+        raise RuntimeError(f"unexpected executable paths: {test}, {helper}")
+    return test, helper
+
+def runtime_libraries(paths):
+    libs = {}
+    for rel in paths:
+        p, _ = command(["ldd", str(ROOT/rel)])
+        output = p.stdout+p.stderr
+        if p.returncode and "not a dynamic executable" not in output:
+            raise RuntimeError(f"ldd failed: {rel}")
+        if "not found" in output:
+            raise RuntimeError(f"missing runtime library: {rel}")
+        for line in output.splitlines():
+            m = re.search(r"(?:=>\s+|^\s*)(/\S+)\s+\(", line)
+            if m:
+                path = Path(m.group(1)).resolve()
+                libs[str(path)] = sha(path)
+    return libs
+
+def inventory(test, which):
+    return parse_inventory(checked([str(ROOT/test), which, "--list", "--format", "terse"], PACKAGE), which)
+
+def manifest(items, ident):
+    test, helper = artifact_paths(items)
+    paths = [test, helper]
+    return {"schema": 1, "identity": ident, "test": test, "helper": helper,
+            "files": {rel: {"sha256": sha(ROOT/rel), "size": (ROOT/rel).stat().st_size}
+                      for rel in paths},
+            "runtime_libraries": runtime_libraries(paths),
+            "inventory": {mode: inventory(test, mode) for mode in ("sim","real")}}
+
+def setcap(helper):
+    checked(["sudo", "-n", "setcap", "cap_net_admin+ep", str(ROOT/helper)])
+    if "cap_net_admin=ep" not in checked(["getcap", str(ROOT/helper)]):
+        raise RuntimeError("helper capability not installed")
+
+def pack(bundle, m):
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    before=time.monotonic()
+    data=json.dumps(m, sort_keys=True).encode()
+    with tarfile.open(bundle, "w:gz", compresslevel=1) as tar:
+        info=tarfile.TarInfo("manifest.json");info.size=len(data)
+        tar.addfile(info, io.BytesIO(data))
+        for rel in m["files"]:
+            tar.add(ROOT/rel, arcname=rel, recursive=False)
+    return round(time.monotonic()-before,3)
+
+def unpack(bundle, ident):
+    started=time.monotonic()
+    if not 0 < bundle.stat().st_size <= 2 * 1024**3:
+        raise RuntimeError("invalid bundle size")
+    with tarfile.open(bundle, "r:gz") as tar:
+        members=[]
+        for member in tar:
+            members.append(member)
+            if len(members)>3:
+                raise RuntimeError("oversized artifact inventory")
+        names=[m.name for m in members]
+        if len(names)!=len(set(names)) or "manifest.json" not in names or any(not m.isfile() for m in members):
+            raise RuntimeError("invalid archive members")
+        meta=tar.getmember("manifest.json")
+        if meta.size>MAX_MANIFEST:
+            raise RuntimeError("oversized manifest")
+        m=json.loads(tar.extractfile(meta).read())
+        if m.get("schema")!=1 or m.get("identity")!=ident:
+            raise RuntimeError("artifact input identity mismatch (no cache fallback)")
+        test,helper=m["test"],m["helper"]
+        if not re.fullmatch(r"target/debug/deps/drive_sync-[0-9a-f]+",test) or helper!="target/debug/nexus":
+            raise RuntimeError("invalid artifact path")
+        if set(names)!={"manifest.json",test,helper} or set(m["files"])!={test,helper}:
+            raise RuntimeError("unexpected artifact inventory")
+        if m["inventory"]!={mode: expected_names(mode) for mode in ("sim","real")}:
+            raise RuntimeError("unexpected test inventory")
+        for rel in (test,helper):
+            item=tar.getmember(rel); expected=m["files"][rel]
+            if item.size!=expected["size"] or not 0<item.size<=1024**3:
+                raise RuntimeError("invalid member size")
+            dest=ROOT/rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.parent.resolve()!=dest.parent or dest.exists() or dest.is_symlink():
+                raise RuntimeError("consumer target not fresh or path unsafe")
+            with tar.extractfile(item) as src, open(dest,"xb") as out:
+                shutil.copyfileobj(src,out)
+            if sha(dest)!=expected["sha256"]:
+                raise RuntimeError("artifact hash mismatch")
+            dest.chmod(0o755)
+    if runtime_libraries([test,helper])!=m["runtime_libraries"]:
+        raise RuntimeError("runtime library identity mismatch")
+    for mode in ("sim","real"):
+        if inventory(test,mode)!=m["inventory"][mode]:
+            raise RuntimeError("relocated test inventory mismatch")
+    return m,round(time.monotonic()-started,3)
+
+def run_direct(test,which):
+    p,sec=command([str(ROOT/test),which,"--format","pretty"],PACKAGE)
+    print(p.stdout[-12000:]);print(p.stderr[-4000:])
+    if p.returncode:
+        raise RuntimeError(f"test execution failed {p.returncode}")
+    return parse_results(p.stdout,which),sec
+
+def execute(kind, which, bundle, report):
+    ident=identity();report["identity"]=ident
+    report["cache_policy"]={"compiler_cache":"disabled","registry_restore_only":True,
+                            "registry_cache_hit":os.environ.get("PILOT_REGISTRY_CACHE_HIT","not_applicable")}
+    if kind=="traditional":
+        if which=="real":
+            items,_=cargo_run(["--no-run"],report)
+            test,helper=artifact_paths(items)
+            prior={rel:sha(ROOT/rel) for rel in (test,helper)}
+            setcap(helper)
+        items,out=cargo_run(["--",which,"--format","pretty"],report)
+        m=manifest(items,ident)
+        if which=="real":
+            if {rel:sha(ROOT/rel) for rel in (m["test"],m["helper"])}!=prior:
+                raise RuntimeError("traditional prebuilt helper/test changed")
+            if "cap_net_admin=ep" not in checked(["getcap",str(ROOT/m["helper"])]):
+                raise RuntimeError("traditional helper capability lost")
+        report["manifest"]=m
+        report["results"]=parse_results(out,which)
+    elif kind=="producer":
+        items,_=cargo_run(["--no-run"],report)
+        m=manifest(items,ident);report["manifest"]=m
+        report["pack_s"]=pack(bundle,m)
+        report["bundle_sha256"]=sha(bundle);report["bundle_bytes"]=bundle.stat().st_size
+    else:
+        before=time.monotonic()
+        report["bundle_sha256"]=sha(bundle);report["bundle_bytes"]=bundle.stat().st_size
+        m,sec=unpack(bundle,ident);report["unpack_s"]=sec
+        report["manifest"]=m
+        if which=="real":setcap(m["helper"])
+        report["results"],report["test_s"]=run_direct(m["test"],which)
+        if any(sha(ROOT/rel)!=f["sha256"] for rel,f in m["files"].items()):
+            raise RuntimeError("artifact changed during execution")
+        report["consumer_wall_s"]=round(time.monotonic()-before,3)
+
+def compare(reports):
+    by={(r["kind"],r.get("filter")):r for r in reports}
+    keys={("traditional","sim"),("traditional","real"),("producer",None),("consumer","sim"),("consumer","real")}
+    if len(reports)!=5 or set(by)!=keys or any(r.get("status")!="PASS" for r in reports):
+        raise RuntimeError("missing or failed pilot evidence")
+    prod=by[("producer",None)]
+    if len(prod["cargo"])!=1 or len(by[("traditional","sim")]["cargo"])!=1 or len(by[("traditional","real")]["cargo"])!=2 or any(by[("consumer",mode)]["cargo"] for mode in ("sim","real")):
+        raise RuntimeError("compile-once contract violated")
+    if any(r["identity"]!=prod["identity"] for r in reports):
+        raise RuntimeError("comparison input identity differs")
+    for mode in ("sim","real"):
+        a,b=by[("traditional",mode)],by[("consumer",mode)]
+        if a["results"]!=b["results"] or sorted(x[0] for x in b["results"])!=expected_names(mode) or any(x[1]!="ok" for x in b["results"]):
+            raise RuntimeError("test execution evidence differs")
+        if b["manifest"]!=prod["manifest"] or b["bundle_sha256"]!=prod["bundle_sha256"]:
+            raise RuntimeError("consumer artifact evidence differs from producer")
+    return {"status":"PASS","checkout":prod["identity"]["checkout"],
+            "inventory":prod["manifest"]["inventory"],
+            "traditional_build_invocations":sum(len(by[("traditional",m)]["cargo"]) for m in ("sim","real")),
+            "shared_build_invocations":len(prod["cargo"]),
+            "traditional_worker_s":round(sum(by[("traditional",m)]["wall_s"] for m in ("sim","real")),3),
+            "shared_worker_s":round(prod["wall_s"]+sum(by[("consumer",m)]["wall_s"] for m in ("sim","real")),3),
+            "traditional_critical_s":max(by[("traditional",m)]["wall_s"] for m in ("sim","real")),
+            "shared_critical_s":round(prod["wall_s"]+max(by[("consumer",m)]["wall_s"] for m in ("sim","real")),3),
+            "bundle_bytes":prod["bundle_bytes"],"bundle_sha256":prod["bundle_sha256"],
+            "reports":reports}
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("kind",choices=("traditional","producer","consumer","compare"))
+    ap.add_argument("--filter",choices=("sim","real"))
+    ap.add_argument("--bundle",type=Path)
+    ap.add_argument("--report",type=Path,required=True)
+    ap.add_argument("--reports",type=Path,nargs="*")
+    args=ap.parse_args()
+    if args.kind=="compare":
+        result=compare([json.loads(p.read_text()) for p in args.reports or []])
+        args.report.write_text(json.dumps(result,indent=2)+"\n")
+        print(json.dumps({k:v for k,v in result.items() if k!="reports"},indent=2))
+        return
+    if (args.kind=="producer")!=(args.filter is None):
+        ap.error("producer takes no filter; consumers/traditional require filter")
+    if args.kind!="traditional" and args.bundle is None:
+        ap.error("bundle required")
+    report={"kind":args.kind,"filter":args.filter,"cargo":[],"status":"FAIL"}
+    started=time.monotonic()
+    try:
+        execute(args.kind,args.filter,args.bundle,report)
+        report["status"]="PASS"
+    except Exception as exc:
+        report["error"]=str(exc)
+        raise
+    finally:
+        report["wall_s"]=round(time.monotonic()-started,3)
+        args.report.parent.mkdir(parents=True,exist_ok=True)
+        args.report.write_text(json.dumps(report,indent=2)+"\n")
+
+if __name__=="__main__":
+    main()
