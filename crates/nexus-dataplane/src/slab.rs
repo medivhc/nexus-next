@@ -65,4 +65,16 @@ impl SlabPool {
         let start = slot * self.slot_bytes;
         &self.storage[start..start + self.slot_bytes]
     }
+
+    /// 借出前 `count` 个互不重叠的可变槽位切片（供 `recvmmsg` 零堆分配批量收包与原地解密重封）。
+    #[inline]
+    pub fn chunks_mut(&mut self, count: usize) -> impl Iterator<Item = &mut [u8]> {
+        self.storage.chunks_exact_mut(self.slot_bytes).take(count)
+    }
+
+    /// 借出前 `count` 个互不重叠的只读槽位切片（供 `sendmmsg` 批量发送）。
+    #[inline]
+    pub fn chunks(&self, count: usize) -> impl Iterator<Item = &[u8]> {
+        self.storage.chunks_exact(self.slot_bytes).take(count)
+    }
 }
