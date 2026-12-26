@@ -84,6 +84,21 @@ pub trait RelayDnsResolver: Send + Sync + Debug {
     }
 }
 
+// Explicit operation-local egress. Does not publish or lend authority to spawned tasks.
+struct ScopedEgress {
+    binder: Arc<dyn NetworkBinder>,
+    resolver: Arc<dyn RelayDnsResolver>,
+}
+tokio::task_local! { static SCOPED_EGRESS: ScopedEgress; }
+
+pub async fn with_scoped_egress<F: Future>(
+    binder: Arc<dyn NetworkBinder>,
+    resolver: Arc<dyn RelayDnsResolver>,
+    operation: F,
+) -> F::Output {
+    SCOPED_EGRESS.scope(ScopedEgress { binder, resolver }, operation).await
+}
+
 static PROTECTOR: RwLock<Option<Arc<dyn EgressProtector>>> = RwLock::new(None);
 static BINDER: RwLock<Option<Arc<dyn NetworkBinder>>> = RwLock::new(None);
 static DNS_RESOLVER: RwLock<Option<Arc<dyn RelayDnsResolver>>> = RwLock::new(None);
@@ -126,12 +141,21 @@ pub fn egress_protection_installed() -> bool {
     global_protector().is_some() || global_binder().is_some()
 }
 fn global_protector() -> Option<Arc<dyn EgressProtector>> {
+    if SCOPED_EGRESS.try_with(|_| ()).is_ok() {
+        return None;
+    }
     PROTECTOR.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 fn global_binder() -> Option<Arc<dyn NetworkBinder>> {
+    if let Ok(binder) = SCOPED_EGRESS.try_with(|scope| scope.binder.clone()) {
+        return Some(binder);
+    }
     BINDER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 pub fn global_dns_resolver() -> Option<Arc<dyn RelayDnsResolver>> {
+    if let Ok(resolver) = SCOPED_EGRESS.try_with(|scope| scope.resolver.clone()) {
+        return Some(resolver);
+    }
     DNS_RESOLVER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -304,10 +328,7 @@ pub fn relay_dial_socket_hook() -> iroh::endpoint::RelayDialSocketHook {
         }
         let protector = global_protector();
         let binder = global_binder();
-        if protector.is_none() && binder.is_none() {
-            return Ok(());
-        }
-        authorize_socket(protector.as_deref(), binder.as_deref(), handle as i32)
+        authorize_socket_for_platform(protector.as_deref(), binder.as_deref(), handle as i32, cfg!(target_os = "android"))
             .map(|_| ())
             .map_err(|e| e.to_string())
     })
@@ -325,6 +346,18 @@ pub fn authorize_socket_observed(
     binder: Option<&dyn NetworkBinder>,
     fd: i32,
 ) -> io::Result<(Option<NetworkHandle>, &'static str)> {
+    authorize_socket_for_platform(protector, binder, fd, cfg!(target_os = "android"))
+}
+
+fn authorize_socket_for_platform(
+    protector: Option<&dyn EgressProtector>,
+    binder: Option<&dyn NetworkBinder>,
+    fd: i32,
+    require_provider: bool,
+) -> io::Result<(Option<NetworkHandle>, &'static str)> {
+    if require_provider && protector.is_none() && binder.is_none() {
+        return Err(egress_blocked("Android socket protection provider unavailable"));
+    }
     let mut handle = None;
     let mut mode = "unknown";
     if let Some(binder) = binder {
@@ -585,6 +618,9 @@ pub async fn resolve_host_addrs(host: &str, port: u16) -> io::Result<(Vec<Socket
         let addrs = res.addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
         return Ok((addrs, res));
     }
+    if cfg!(target_os = "android") {
+        return Err(egress_blocked("Android DNS provider unavailable"));
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("DNS 解析失败：{e}")))?
@@ -720,6 +756,33 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct StageDns;
+    impl RelayDnsResolver for StageDns {
+        fn resolve<'a>(&'a self, _host: &'a str, _port: u16)
+            -> Pin<Box<dyn Future<Output = Result<DnsResolution, String>> + Send + 'a>>
+        {
+            Box::pin(async { Err("test-only DNS".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn operation_local_egress_does_not_cross_task_or_outlive_scope() {
+        let binder = Arc::new(FakeProvider {
+            outcome: ProtectOutcome::Protected(NetworkHandle(42)),
+            calls: AtomicUsize::new(0),
+        });
+        with_scoped_egress(binder.clone(), Arc::new(StageDns), async {
+            assert!(global_protector().is_none());
+            let selected = global_binder().expect("scoped binder");
+            assert_eq!(selected.bind_socket(7), ProtectOutcome::Protected(NetworkHandle(42)));
+            assert!(global_dns_resolver().unwrap().resolve("example.test", 80).await.is_err());
+            assert!(tokio::spawn(async { SCOPED_EGRESS.try_with(|_| ()).is_err() }).await.unwrap());
+        }).await;
+        assert_eq!(binder.calls.load(Ordering::SeqCst), 1);
+        assert!(SCOPED_EGRESS.try_with(|_| ()).is_err());
+    }
+
     // covers: R292 F292-1
     #[tokio::test]
     async fn fake_provider_protect_failure_blocks_dial_and_success_passes_handle() {
@@ -763,6 +826,12 @@ mod tests {
         .expect("保护成功应允许拨号");
         assert_eq!(seen.load(Ordering::SeqCst), 42);
         assert!(ok.calls.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn absent_provider_is_denied_on_android_not_desktop() {
+        assert_eq!(authorize_socket_for_platform(None, None, 9, true).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(authorize_socket_for_platform(None, None, 9, false).unwrap(), (None, "unknown"));
     }
 
     // covers: R292 F292-2

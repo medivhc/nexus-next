@@ -1,5 +1,5 @@
 //! Bounded, side-effect-free inspection of a signed R122 invite before opening a profile.
-use jni::{objects::{JClass, JString}, sys::jstring, JNIEnv};
+use jni::{objects::{JClass, JObject, JString}, sys::jstring, JNIEnv};
 use nexus_core_proto::{
     enrollment::{split_discovery_pin, valid_discovery_url, EnrollmentStatus, SignedNetworkInvite},
     NodeId, PublicKey, Timestamp,
@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-static ENROLLMENT: Mutex<()> = Mutex::new(());
+pub(crate) static ENROLLMENT: Mutex<()> = Mutex::new(());
 
 fn now() -> Result<Timestamp, &'static str> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "设备时间不正确")?;
@@ -77,8 +77,18 @@ fn stage_directory(dir: &Path) -> bool {
 
 // This only runs one enrollment operation. It never opens the daemon, a UNIX
 // control socket, a TUN interface, public relay discovery, or the VPN singleton.
-fn staged_enrollment(dir: &Path, root: &str, name: String, raw: String) -> Result<Value, &'static str> {
+fn staged_enrollment(dir: &Path, root: &str, name: String, raw: String,
+    env: &mut JNIEnv, network: &JObject,
+) -> Result<Value, &'static str> {
     let _guard = ENROLLMENT.try_lock().map_err(|_| "已有入网操作正在进行")?;
+    if crate::STOP.lock().map_err(|_| "无法确认 VPN 状态")?.is_some() {
+        return Err("请先断开 VPN");
+    }
+    #[cfg(target_os = "android")]
+    let provider = std::sync::Arc::new(crate::egress::android_jni::StagedNetwork::new(env, network)
+        .map_err(|_| "没有可用的非 VPN 网络")?);
+    #[cfg(not(target_os = "android"))]
+    let _ = (env, network);
     if !stage_directory(dir) {
         return Err("待入网档案目录无效");
     }
@@ -97,7 +107,7 @@ fn staged_enrollment(dir: &Path, root: &str, name: String, raw: String) -> Resul
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
         .map_err(|_| "无法启动入网请求")?;
-    runtime.block_on(async {
+    let operation = async {
         tokio::time::timeout(Duration::from_secs(25), async {
             let system = RealSystem::new(dir).map_err(|_| "无法读取待入网身份")?;
             let key = load_or_create_device_key(&system).map_err(|_| "无法读取待入网身份")?;
@@ -119,7 +129,12 @@ fn staged_enrollment(dir: &Path, root: &str, name: String, raw: String) -> Resul
                 "confirmation_code": pending.then_some(report.record.challenge_sas),
             }))
         }).await.map_err(|_| "入网响应超时，可再次检查此档案")?
-    })
+    };
+    #[cfg(target_os = "android")]
+    return runtime.block_on(nexus_fabric_iroh::egress_guard::with_scoped_egress(
+        provider.clone(), provider, operation));
+    #[cfg(not(target_os = "android"))]
+    runtime.block_on(operation)
 }
 
 #[unsafe(no_mangle)]
@@ -130,6 +145,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeStagedNetworkEnrol
     expected_network: JString,
     device_name: JString,
     invite: JString,
+    network: JObject,
 ) -> jstring {
     let result = (|| {
         let mut read = |value: &JString| -> Result<String, &'static str> {
@@ -139,7 +155,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeStagedNetworkEnrol
         let expected = read(&expected_network)?;
         let name = read(&device_name)?;
         let invite = read(&invite)?;
-        staged_enrollment(Path::new(&directory), &expected, name, invite)
+        staged_enrollment(Path::new(&directory), &expected, name, invite, &mut env, &network)
     })();
     let output = match result {
         Ok(data) => json!({"ok": true, "data": data}),
