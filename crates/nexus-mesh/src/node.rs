@@ -960,8 +960,12 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             if g.session.is_some() && now.saturating_sub(g.last_any_rx_ms) < 2_000 {
                 return;
             }
-            // 同时发起握手时由 NodeId 较小的一侧保持发起方身份，忽略较大一侧的并行 Init
+            // 同时发起握手时由 NodeId 较小的一侧保持发起方身份，忽略较大一侧的并行 Init；
+            // 但 Init 已通过 MembershipProof 鉴权，若来自直连（如对称 NAT 打洞新端口），仍记录源地址供下一轮握手直达。
             if g.session.is_none() && g.pending_init.is_some() && st.keypair.node_id() < peer_id {
+                if !from_relay {
+                    g.direct_addr = Some(src);
+                }
                 return;
             }
             g.session = Some(sess);
