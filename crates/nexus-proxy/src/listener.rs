@@ -11,7 +11,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
+use nexus_proxy_core::path_planner::{
+    select_optimal_path, ActiveChoice, EgressKind, FlowKind, PathCandidate, PathHardConstraints,
+    PathHealth, PathStatsTracker, PlanDecision, PlannerConfig,
+};
 use nexus_proxy_core::pipeline::{
     ExitCandidate, UidTrustState, UnifiedDecision, UnifiedPolicyEngine,
 };
@@ -49,6 +54,31 @@ pub trait MeshBridge: Send + Sync {
     fn dial(&self, target: MeshDialTarget) -> MeshDialFuture<'_>;
 }
 
+/// 绑定在 [`NativeProxyEngine`] 上的运行时最优路径规划状态（R107 / R108）。
+struct OptimalPathRuntime {
+    candidates: Vec<PathCandidate>,
+    tracker: PathStatsTracker,
+    active: Option<ActiveChoice>,
+    cfg: PlannerConfig,
+    epoch: Instant,
+}
+
+impl OptimalPathRuntime {
+    fn new(candidates: Vec<PathCandidate>, cfg: PlannerConfig) -> Self {
+        Self {
+            candidates,
+            tracker: PathStatsTracker::new(cfg),
+            active: None,
+            cfg,
+            epoch: Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+}
+
 /// 单进程混合代理引擎运行实例。
 pub struct NativeProxyEngine {
     listen_addr: SocketAddr,
@@ -56,6 +86,7 @@ pub struct NativeProxyEngine {
     outbounds: Arc<RwLock<BTreeMap<String, OutboundSpec>>>,
     exits: Arc<RwLock<Vec<ExitCandidate>>>,
     mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
+    path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>>,
     health: HealthCache,
 }
 
@@ -81,11 +112,13 @@ impl NativeProxyEngine {
         let outbounds = Arc::new(RwLock::new(outbounds));
         let exits = Arc::new(RwLock::new(exits));
         let mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>> = Arc::new(RwLock::new(None));
+        let path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>> = Arc::new(RwLock::new(None));
 
         let p = Arc::clone(&policy);
         let o = Arc::clone(&outbounds);
         let e = Arc::clone(&exits);
         let mb = Arc::clone(&mesh_bridge);
+        let pr = Arc::clone(&path_runtime);
         let h = health.clone();
         tokio::spawn(async move {
             loop {
@@ -100,9 +133,10 @@ impl NativeProxyEngine {
                 let o = Arc::clone(&o);
                 let e = Arc::clone(&e);
                 let mb = Arc::clone(&mb);
+                let pr = Arc::clone(&pr);
                 let h = h.clone();
                 tokio::spawn(async move {
-                    let _ = handle_client(client, p, o, e, mb, h).await;
+                    let _ = handle_client(client, p, o, e, mb, pr, h).await;
                 });
             }
         });
@@ -113,6 +147,7 @@ impl NativeProxyEngine {
             outbounds,
             exits,
             mesh_bridge,
+            path_runtime,
             health,
         })
     }
@@ -138,6 +173,29 @@ impl NativeProxyEngine {
         *self.mesh_bridge.write().await = bridge;
     }
 
+    /// 启用运行时最优路径规划器（基于被动 EWMA、滞回与熔断在合法候选中自动选路）。
+    pub async fn set_path_planner(&self, candidates: Vec<PathCandidate>, cfg: PlannerConfig) {
+        *self.path_runtime.write().await = Some(OptimalPathRuntime::new(candidates, cfg));
+    }
+
+    /// 读取当前路径规划器的实时被动观测快照。
+    pub async fn path_stats_snapshot(&self) -> BTreeMap<String, PathHealth> {
+        let guard = self.path_runtime.read().await;
+        guard
+            .as_ref()
+            .map(|r| r.tracker.snapshot().clone())
+            .unwrap_or_default()
+    }
+
+    /// 记录一次候选路径失败（供外部探测或测试夹具触发熔断切换）。
+    pub async fn record_path_failure(&self, candidate_id: &str) {
+        let mut guard = self.path_runtime.write().await;
+        if let Some(rt) = guard.as_mut() {
+            let now_ms = rt.now_ms();
+            rt.tracker.record_failure(candidate_id, now_ms);
+        }
+    }
+
     pub fn health(&self) -> &HealthCache {
         &self.health
     }
@@ -149,6 +207,7 @@ async fn handle_client(
     outbounds: Arc<RwLock<BTreeMap<String, OutboundSpec>>>,
     exits: Arc<RwLock<Vec<ExitCandidate>>>,
     mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
+    path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>>,
     health: HealthCache,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
@@ -209,29 +268,75 @@ async fn handle_client(
             .decide(&ctx, UidTrustState::NotRequired, &e_snap, &h_snap, 0);
 
     match decision {
-        UnifiedDecision::Direct => {
-            let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            Ok(())
-        }
-        UnifiedDecision::ProxyOutbound(chain) => {
-            let Some(name) = chain.first() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "empty proxy outbound chain",
-                ));
+        UnifiedDecision::Direct | UnifiedDecision::ProxyOutbound(_) => {
+            let maybe_plan = {
+                let mut guard = path_runtime.write().await;
+                guard.as_mut().map(|rt| {
+                    let now_ms = rt.now_ms();
+                    let p = select_optimal_path(
+                        &PathHardConstraints::default(),
+                        &rt.candidates,
+                        rt.tracker.snapshot(),
+                        FlowKind::Interactive,
+                        rt.active.as_ref(),
+                        now_ms,
+                        &rt.cfg,
+                    );
+                    if let PlanDecision::Selected {
+                        ref candidate_id, ..
+                    } = p
+                    {
+                        if rt
+                            .active
+                            .as_ref()
+                            .is_none_or(|a| a.candidate_id != *candidate_id)
+                        {
+                            rt.active = Some(ActiveChoice {
+                                candidate_id: candidate_id.clone(),
+                                selected_at_ms: now_ms,
+                            });
+                        }
+                    }
+                    p
+                })
             };
-            let outbound_spec = if name.eq_ignore_ascii_case("DIRECT") {
-                OutboundSpec::Direct
-            } else if name.eq_ignore_ascii_case("REJECT") {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "rejected by rule",
-                ));
-            } else {
-                outbounds.read().await.get(name).cloned().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, format!("unknown outbound: {name}"))
-                })?
+            if let Some(plan) = maybe_plan {
+                return dial_planned_path(
+                    client,
+                    target,
+                    plan,
+                    outbounds,
+                    mesh_bridge,
+                    path_runtime,
+                )
+                .await;
+            }
+            let outbound_spec = match decision {
+                UnifiedDecision::Direct => OutboundSpec::Direct,
+                UnifiedDecision::ProxyOutbound(chain) => {
+                    let Some(name) = chain.first() else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "empty proxy outbound chain",
+                        ));
+                    };
+                    if name.eq_ignore_ascii_case("DIRECT") {
+                        OutboundSpec::Direct
+                    } else if name.eq_ignore_ascii_case("REJECT") {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "rejected by rule",
+                        ));
+                    } else {
+                        outbounds.read().await.get(name).cloned().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("unknown outbound: {name}"),
+                            )
+                        })?
+                    }
+                }
+                _ => unreachable!(),
             };
             let mut upstream = dial_outbound(&outbound_spec, &target).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
@@ -268,6 +373,104 @@ async fn handle_client(
                 io::ErrorKind::PermissionDenied,
                 format!("blocked by unified policy: {decision:?}"),
             ))
+        }
+    }
+}
+
+async fn dial_planned_path(
+    mut client: TcpStream,
+    target: TargetAddr,
+    plan: PlanDecision,
+    outbounds: Arc<RwLock<BTreeMap<String, OutboundSpec>>>,
+    mesh_bridge: Arc<RwLock<Option<Arc<dyn MeshBridge>>>>,
+    path_runtime: Arc<RwLock<Option<OptimalPathRuntime>>>,
+) -> io::Result<()> {
+    let (candidate_id, kind) = match plan {
+        PlanDecision::Selected {
+            candidate_id, kind, ..
+        } => (candidate_id, kind),
+        PlanDecision::FailClosed { reason } => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path planner fail-closed: {reason:?}"),
+            ));
+        }
+    };
+
+    let t0 = Instant::now();
+    let dial_res: io::Result<BoxedDuplexStream> = match kind {
+        EgressKind::SelfDirect => dial_outbound(&OutboundSpec::Direct, &target)
+            .await
+            .map(|s| Box::new(s) as BoxedDuplexStream),
+        EgressKind::ProxyOutbound { name } => {
+            let spec = outbounds.read().await.get(&name).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("unknown outbound: {name}"))
+            })?;
+            dial_outbound(&spec, &target)
+                .await
+                .map(|s| Box::new(s) as BoxedDuplexStream)
+        }
+        EgressKind::MeshExit { node_id } => {
+            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "mesh exit requires mesh bridge",
+                )
+            })?;
+            bridge
+                .dial(MeshDialTarget::Exit {
+                    exit_id: node_id,
+                    target,
+                })
+                .await
+        }
+        EgressKind::MultiHopExit {
+            via_node,
+            exit_node,
+        } => {
+            let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "multi-hop exit requires mesh bridge",
+                )
+            })?;
+            bridge
+                .dial(MeshDialTarget::Exit {
+                    exit_id: format!("{via_node}->{exit_node}"),
+                    target,
+                })
+                .await
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match dial_res {
+        Ok(mut upstream) => {
+            {
+                let mut guard = path_runtime.write().await;
+                if let Some(rt) = guard.as_mut() {
+                    let now_ms = rt.now_ms();
+                    rt.tracker.record_success(
+                        &candidate_id,
+                        elapsed_ms.max(0.1),
+                        0.0,
+                        None,
+                        now_ms,
+                    );
+                }
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
+        }
+        Err(err) => {
+            {
+                let mut guard = path_runtime.write().await;
+                if let Some(rt) = guard.as_mut() {
+                    let now_ms = rt.now_ms();
+                    rt.tracker.record_failure(&candidate_id, now_ms);
+                }
+            }
+            Err(err)
         }
     }
 }
