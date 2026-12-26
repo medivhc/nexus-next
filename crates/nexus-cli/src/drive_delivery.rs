@@ -868,14 +868,27 @@ pub struct PrivateSourceRequest<'a> {
 /// This is an integration seam, not exposed to JNI, CLI, or remote task input.
 pub trait PrivateStreamSource {
     type Reader: tokio::io::AsyncRead + Unpin;
+    /// Holds the same synchronization boundary as the adapter's revocation
+    /// callbacks until dropped. No permissive default: all implementations
+    /// must make the generation check and native publication mutually exclusive.
+    type PublicationGuard<'a> where Self: 'a;
     fn current(&self, request: &PrivateSourceRequest<'_>) -> bool;
     fn open(&self, request: &PrivateSourceRequest<'_>)
         -> impl std::future::Future<Output = io::Result<Self::Reader>>;
+    /// Acquire the revocation lock, validate every newly fetched request under
+    /// that lock and return the live guard. Err must deny before publication.
+    /// The publisher performs its own rename, never calls platform file code.
+    fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
+        -> io::Result<Self::PublicationGuard<'a>>;
 }
 
 struct NoSource;
 impl PrivateStreamSource for NoSource {
     type Reader = tokio::io::Empty;
+    type PublicationGuard<'a> = () where Self: 'a;
+    fn publication_guard<'a>(&'a self, _: &[PrivateSourceRequest<'_>]) -> io::Result<Self::PublicationGuard<'a>> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
+    }
     fn current(&self, _: &PrivateSourceRequest<'_>) -> bool { false }
     async fn open(&self, _: &PrivateSourceRequest<'_>) -> io::Result<Self::Reader> {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
@@ -1010,20 +1023,23 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
         f.sync_all().map_err(local)?;
     }
     private_tree_state(&stage, &desired, true)?;
-    // Only the already verified local tree is installed. Reject an observed
-    // revocation before publication of newly fetched content. A future JNI
-    // adapter must coordinate this check with its callback/publication lock.
-    if let Some(source) = source {
-        for (rel, file) in &desired.files {
-            if complete.contains(rel) { continue; }
-            let absolute = remote_path(&base, rel);
-            if !source.current(&PrivateSourceRequest { job, path: &absolute, commit: at,
-                content: file.content, size: file.size }) {
-                return Err(invalid("文件下载授权已失效"));
-            }
-        }
+    // Only newly fetched material is subject to this invocation's network
+    // authorization. Previously verified local files can be reused offline.
+    // Hold the adapter's generation/revocation guard across native rename;
+    // checking current() again and then releasing the lock would race a callback.
+    if let Some(source) = source.filter(|_| complete.len() < desired.files.len()) {
+        let fresh: Vec<_> = desired.files.iter().filter(|(rel, _)| !complete.contains(*rel))
+            .map(|(rel, file)| (remote_path(&base, rel), file)).collect();
+        let requests: Vec<_> = fresh.iter().map(|(path, file)| PrivateSourceRequest {
+            job, path, commit: at, content: file.content, size: file.size,
+        }).collect();
+        let guard = source.publication_guard(&requests)
+            .map_err(|_| invalid("文件下载授权已失效"))?;
+        fs::rename(&stage, &result).map_err(local)?;
+        drop(guard);
+    } else {
+        fs::rename(&stage, &result).map_err(local)?;
     }
-    fs::rename(&stage, &result).map_err(local)?;
     fs::File::open(&owner).and_then(|f| f.sync_all()).map_err(local)?;
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
         "files": desired.files.len(), "bytes": total, "path": result,

@@ -378,7 +378,8 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
     use nexus_cli::{Ctl, drive::{PrivateSourceRequest, PrivateStreamSource, download_private_from_source}};
     use nexus_runtime::CtlClient;
     use nexus_wire::{CtlRequest, DriveRequest};
-    use std::{cell::Cell, io};
+    use std::{cell::Cell, io, sync::{Mutex, MutexGuard}};
+    use nexus_drive_core::{chunk, FileManifest, Hash};
     struct MetadataOnly<'a>(&'a nexus_cli::UnixCtl);
     impl Ctl for MetadataOnly<'_> {
         async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
@@ -387,18 +388,46 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
             self.0.open(req).await
         }
     }
-    struct Source<'a> { job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize> }
-    impl PrivateStreamSource for Source<'_> {
-        type Reader = io::Cursor<Vec<u8>>;
-        fn current(&self, req: &PrivateSourceRequest<'_>) -> bool {
+    struct Source<'a> {
+        job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize>,
+        revoked: Mutex<bool>,
+    }
+    impl<'a> Source<'a> {
+        fn new(job: &'a str, pin: &'a str, mode: &'a str) -> Self {
+            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), revoked: Mutex::new(false) }
+        }
+        fn check_request(&self, req: &PrivateSourceRequest<'_>) {
             assert_eq!(req.job, self.job);
             assert_eq!(req.commit, self.pin);
-            assert!(matches!(req.path, "work:/a" | "work:/z"));
-            assert_eq!(req.size, 4);
+            let expected = match req.path { "work:/a" => b"old!", "work:/z" => b"tail", _ => panic!("unexpected path") };
+            assert_eq!(req.size, expected.len() as u64);
+            assert_eq!(req.content, Hash::of(&FileManifest::from_chunks(&chunk::chunk_all(expected)).encode()));
+        }
+    }
+    impl PrivateStreamSource for Source<'_> {
+        type Reader = io::Cursor<Vec<u8>>;
+        type PublicationGuard<'a> = MutexGuard<'a, bool> where Self: 'a;
+        fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
+            -> io::Result<Self::PublicationGuard<'a>> {
+            // Deterministically simulate callback revocation immediately before
+            // acquiring the publication guard, not during earlier reads.
+            if self.mode == "publish-denied" { *self.revoked.lock().unwrap() = true; }
+            let guard = self.revoked.lock().unwrap();
+            if *guard { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked")); }
+            for req in requests { self.check_request(req); }
+            Ok(guard)
+        }
+        fn current(&self, req: &PrivateSourceRequest<'_>) -> bool {
+            self.check_request(req);
+            if *self.revoked.lock().unwrap() { return false; }
             let n = self.checks.get();
             self.checks.set(n + 1);
-            self.mode != "denied" && !(self.mode == "lost" && n >= 2)
-                && !(self.mode == "tail-denied" && req.path == "work:/z")
+            match self.mode {
+                "denied" => false,
+                "lost" => n < 2,
+                "tail-denied" => req.path != "work:/z",
+                _ => true,
+            }
         }
         async fn open(&self, req: &PrivateSourceRequest<'_>) -> io::Result<Self::Reader> {
             self.opens.set(self.opens.get() + 1);
@@ -426,21 +455,29 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         w.cli_ok("laptop", &["drive", "commit", "work", "-m", "new"]).await;
         for (job, mode, expected_opens) in [("denied","denied",0), ("lost","lost",1),
             ("corrupt","corrupt",1), ("partial","partial",1), ("excess","excess",1)] {
-            let source = Source { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0) };
+            let source = Source::new(job, pin, mode);
             let receipt = download_private_from_source(&no_cat, dir.path(), job, "work:/", pin, &source).await;
             assert_eq!(receipt["ok"], false, "{receipt}");
             assert_eq!(source.opens.get(), expected_opens);
             assert!(!dir.path().join("downloads").join(job).join("content").exists());
             assert!(!dir.path().join("downloads").join(job).join(".partial/a").exists());
         }
-        let source = Source { job: "resume", pin, mode: "tail-denied", opens: Cell::new(0), checks: Cell::new(0) };
+        let source = Source::new("publish-denied", pin, "publish-denied");
+        let denied = download_private_from_source(&no_cat, dir.path(), "publish-denied", "work:/", pin, &source).await;
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_eq!(source.opens.get(), 2);
+        let denied_owner = dir.path().join("downloads/publish-denied");
+        assert!(!denied_owner.join("content").exists());
+        assert_eq!(fs::read(denied_owner.join(".partial/a")).unwrap(), b"old!");
+        assert_eq!(fs::read(denied_owner.join(".partial/z")).unwrap(), b"tail");
+        let source = Source::new("resume", pin, "tail-denied");
         let interrupted = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
         assert_eq!(interrupted["ok"], false);
         assert_eq!(source.opens.get(), 1);
         let owner = dir.path().join("downloads/resume");
         assert_eq!(fs::read(owner.join(".partial/a")).unwrap(), b"old!");
         assert!(!owner.join("content").exists());
-        let source = Source { job: "resume", pin, mode: "good", opens: Cell::new(0), checks: Cell::new(0) };
+        let source = Source::new("resume", pin, "good");
         let receipt = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
         assert_eq!(receipt["ok"], true, "{receipt}");
         assert_eq!(receipt["snapshot"], pin);
