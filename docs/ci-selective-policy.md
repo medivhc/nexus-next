@@ -24,16 +24,17 @@ Clippy + compile-only 共 1616.5 秒，占脚本步骤总耗时 2533.1 秒的 63
 | 修改范围 | Smoke | Full L0–L3 | 真实跨版本 | 浏览器 |
 | --- | --- | --- | --- | --- |
 | 仅文档（Markdown、docs/ 下常见文档与图片；`docs/manual.md` 除外） | – | – | – | – |
-| `docs/manual.md`（L3 用户手册照着执行） | – | 仅 `l3-infra` | – | – |
+| `docs/manual.md`（L3 用户手册照着执行） | ✓ | 仅 `l3-infra` | – | – |
 | Web UI、web E2E、nexus-web | ✓ | – | – | ✓ |
-| nexus-web-core（L2/L3 的浏览器场景直接跑它） | ✓ | 仅 `l1-core`、`l2-sim-a/b`、`l3-core-a/b/c`、`l3-real-a/b` | – | ✓ |
-| nexus-web-ssh（share_ssh 场景 + 网页 SSH） | ✓ | 仅 `l3-core-c` | – | ✓ |
-| nexus-drive-core（驱动模拟与真实 Drive 场景） | ✓ | 仅 `l1-core`、`l2-sim-a/b`、`l3-real-a/b`、`l3-infra` | ✓ | ✓ |
+| nexus-web-core（L2/L3 的浏览器场景直接跑它） | ✓ | 全部分片（依赖闭包到核心） | ✓ | ✓ |
+| nexus-web-ssh（share_ssh 场景 + 网页 SSH） | ✓ | 全部分片（开发依赖到核心） | ✓ | ✓ |
+| nexus-drive-core（驱动模拟与真实 Drive 场景） | ✓ | 全部分片（依赖闭包到核心） | ✓ | ✓ |
 | nexus-proxy-core、nexus-proxy、nexus-dataplane、nexus-mesh、nexus-mesh-core、nexus-mobile-core（独立库，不进 nexus 二进制） | ✓ | 仅 `l1-core` | – | – |
 | nexus-sys-real、nexus-sys、nexus-fabric-sim、nexus-testkit、nexus-sys-sim（核心/测试基座） | ✓ | 全部分片 | 按原规则 | 按原规则 |
 | `nexus-web`（纯浏览器） | ✓ | – | – | ✓ |
-| `nexus-android`、`android-forest/`（非 native CI 应用） | – | – | – | – |
-| 非核心 `.github/workflows/*.yml`（release、Android app、benchmark 等） | – | – | – | – |
+| `nexus-android`（native Full L0；无独立 test shard） | ✓ | L0 | – | – |
+| `android-forest/`（未证明独立门禁） | ✓ | ✓ | ✓ | ✓ |
+| 所有工作流（包括新增或独立工作流） | ✓ | ✓ | ✓ | ✓ |
 | nexus-core-proto、nexus-wire、nexus-term-proto、nexus-net-core、nexus-runtime、nexus-fabric、nexus-fabric-iroh、nexus-cli | ✓ | 全部分片 | 按原规则 | 按原规则 |
 | 新 crate、tools/ 下未知脚本（fail closed，未登记默认全跑） | ✓ | ✓ | ✓ | ✓ |
 | Wire、协议、CLI、Runtime、Fabric 与核心网络 | ✓ | ✓ | ✓ | ✓ |
@@ -47,11 +48,11 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 
 ## 门禁与风险
 
-- tools/ci_plan.py 若无法计算 merge-base diff，计划 Job 失败；未知改动默认跑全部。
-- tools/ci_gate.py 验证每个应执行的 Job 为 success；不应执行的 Job 必须明确 skipped；任何失败、取消、未按计划执行、非法布尔输出、非法/重复/未知分片名均失败；`needs` 的键集合必须恰好是 plan/sanity/smoke/ci-lint/ci-build/ci-test/compat/web/platforms，多一个少一个都失败。`groups=[]` 时 `ci-test` 必须 skipped；`full=false` 时不得选择任何分片。
-- **Full CI 分片**：`full=true` 时 `ci-lint` 与 `ci-test` 立即并行执行；`ci-test` 的 matrix 由 `tools/ci_impact.py` 根据改动的 crate 影响范围选择 `groups`，再用 `fromJSON(needs.plan.outputs.matrix_groups)` 展开，只创建需要的 `l1-core`/`l2-sim-a`/`l2-sim-b`/`l3-core-a`/`l3-core-b`/`l3-core-c`/`l3-real-a`/`l3-real-b`/`l3-infra` shard。独立库 crate（如 `nexus-proxy*`、`nexus-dataplane`、`nexus-mesh*`、`nexus-mobile-core`）只跑 `l1-core`，不再触发全部 L2/L3；核心二进制路径、未知 crate、根配置、CI 配置继续 fail-closed 全分片。每个 shard 直接编译并执行自己拥有的 `tools/ci.sh` 步骤，不再等待一个集中的编译 job。`ci-lint` 跑 L0 与全量 clippy；`ci-build` 只在 main/nightly/manual 运行，保留原有的 compile-only 覆盖并保存供后续运行的 target cache，PR 模式下明确跳过（original PR 行为）。步骤到分片的唯一映射在 `tools/ci_shards.py`，新增步骤未登记时 sanity/脚本都会失败，不静默漏测。`sched_bench`、`multipath` 等全局资源步骤固定在独占的 `l3-infra` 分片；`l3-real-a`/`l3-real-b` 在运行各自场景前按精确 cargo test 命令预编译并 `setcap`，避免测试阶段重建二进制丢掉 CAP_NET_ADMIN。
+- tools/ci_plan.py 若无法计算 merge-base diff，计划 Job 失败；未知改动默认跑全部。禁用 Git rename detection，以同时保留删除源路径和新增目标路径；移动代码到 docs 不得隐去源代码变更。传递反向依赖（含 dev/build）不仅提升 test shards，也提升 smoke/full/compat/web/platform 通道。
+- tools/ci_gate.py 验证每个应执行的 Job 为 success；不应执行的 Job 必须明确 skipped；任何失败、取消、未按计划执行、非法布尔输出、非法/重复/未知分片名均失败；`needs` 的键集合必须恰好是 plan/sanity/smoke/ci-lint/ci-build/ci-test/compat/web/platforms，多一个少一个都失败。`groups=[]` 时 `ci-test` 必须 skipped；`full=false` 时不得选择任何分片。非 PR 门禁独立要求全部通道与全部分片，不信任空矩阵或部分矩阵。
+- **Full CI 分片**：`full=true` 时 `ci-lint` 与 `ci-test` 立即并行执行；`ci-test` 的 matrix 由 `tools/ci_impact.py` 根据改动 crate 的传递反向依赖闭包选择 `groups`，再用 `fromJSON(needs.plan.outputs.matrix_groups)` 展开，只创建需要的 `l1-core`/`l2-sim-a`/`l2-sim-b`/`l3-core-a`/`l3-core-b`/`l3-core-c`/`l3-real-a`/`l3-real-b`/`l3-infra` shard。独立库 crate（如 `nexus-proxy*`、`nexus-dataplane`、`nexus-mesh*`、`nexus-mobile-core`）只跑 `l1-core`，不再触发全部 L2/L3；核心二进制路径、未知 crate、根配置、CI 配置继续 fail-closed 全分片。每个 shard 直接编译并执行自己拥有的 `tools/ci.sh` 步骤，不再等待一个集中的编译 job。`ci-lint` 跑 L0 与全量 clippy；`ci-build` 只在 main/nightly/manual 运行，保留原有的 compile-only 覆盖并保存供后续运行的 target cache，PR 模式下明确跳过（original PR 行为）。步骤到分片的唯一映射在 `tools/ci_shards.py`，新增步骤未登记时 sanity/脚本都会失败，不静默漏测。`sched_bench`、`multipath` 等全局资源步骤固定在独占的 `l3-infra` 分片；`l3-real-a`/`l3-real-b` 在运行各自场景前按精确 cargo test 命令预编译并 `setcap`，避免测试阶段重建二进制丢掉 CAP_NET_ADMIN。
 - **必须在 GitHub 的 main 分支保护 / ruleset 中将 Required CI gate 设为必需检查**，建议同时保留 Fast sanity (no compilation)。不要只依赖按需执行的 Full CI (tools/ci.sh)：被条件跳过的 Job 不能替代 Gate 对覆盖范围的校验。
-- 合并规则更新前，不应以“跳过的 Full CI 是绿色”作为放行理由。
+- 合并规则更新前，不应以“跳过的 Full CI 是绿色”作为放行理由。本门禁与选路脚本由 PR 内容控制，旨在防止工程误配，不是针对恶意 PR 的可信隔离或不可篡改验收。
 - concurrency.cancel-in-progress 只在 pull_request 事件时取消同一 ref 的旧 run；push 到 main 与 nightly schedule 不互相取消。gate 用 `if: ${{ !cancelled() }}`，被取代的 run 不再跑 gate 变红。
 - 仅根目录文档与 docs/ 下的 `.md` 算文档跳过；crate 内的 `.md` 不跳过（可能被 `include_str!` 内嵌或另有他用）。
 - nexus-web 的 Clippy 覆盖在 smoke Job 里（`cargo clippy -p nexus-web`）：planner 把 nexus-web 的 PR 只派给 smoke+web，`ci-lint` 的 `clippy --all-targets` 在 PR 模式下跑不到它。

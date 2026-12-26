@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """No-network, no-compiler tests for CI selection and its required gate."""
 import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
-from ci_gate import check
-from ci_plan import Plan, classify
+from ci_gate import check, TEST_SHARDS
+from ci_plan import Plan, classify, changed_files
 
 
 class PolicyTests(unittest.TestCase):
@@ -64,16 +68,48 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(classify([".github/workflows/ci.yml"], "pull_request"), Plan(True, True, True, True, True))
         self.assertEqual(classify(["tools/ci_plan.py"], "pull_request"), Plan(True, True, True, True, True))
 
-    def test_non_product_workflow_and_android_app_only_need_sanity(self):
-        self.assertEqual(classify([".github/workflows/android-forest.yml"], "pull_request"), Plan())
-        self.assertEqual(classify(["android-forest/app/src/Main.kt"], "pull_request"), Plan())
-        self.assertEqual(classify([".github/workflows/mesh-v2-netns-bench.yml"], "pull_request"), Plan())
+    def test_unproven_standalone_workflow_and_android_app_run_full(self):
+        self.assertEqual(classify([".github/workflows/android-forest.yml"], "pull_request"), Plan(True, True, True, True, True))
+        self.assertEqual(classify(["android-forest/app/src/Main.kt"], "pull_request"), Plan(True, True, True, True, True))
+        self.assertEqual(classify([".github/workflows/mesh-v2-netns-bench.yml"], "pull_request"), Plan(True, True, True, True, True))
 
     def test_standalone_crates_do_not_trigger_compat_or_web(self):
         for crate in ("nexus-proxy-core", "nexus-proxy", "nexus-dataplane", "nexus-mesh", "nexus-mesh-core", "nexus-mobile-core"):
             with self.subTest(crate=crate):
                 self.assertEqual(classify([f"crates/{crate}/src/lib.rs"], "pull_request"),
                                  Plan(True, True, False, False, False))
+
+    def test_rename_to_docs_cannot_hide_deleted_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "CI fixture")
+            git("config", "user.email", "ci@example.invalid")
+            path = Path(tmp) / "crates/nexus-cli/src/critical.rs"
+            path.parent.mkdir(parents=True)
+            path.write_text("fn fixture() {}\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            target = Path(tmp) / "docs/critical.md"
+            target.parent.mkdir()
+            path.rename(target)
+            git("add", "-A")
+            git("commit", "-qm", "rename")
+            head = git("rev-parse", "HEAD")
+            old = os.getcwd()
+            try:
+                os.chdir(tmp)
+                paths = changed_files(base, head)
+            finally:
+                os.chdir(old)
+            self.assertCountEqual(paths, ["crates/nexus-cli/src/critical.rs", "docs/critical.md"])
+            self.assertEqual(classify(paths, "pull_request"), Plan(True, True, True, True, True))
+
+    def test_unknown_workflow_fails_closed(self):
+        self.assertEqual(classify([".github/workflows/new-security-gate.yml"], "pull_request"),
+                         Plan(True, True, True, True, True))
 
     def test_unknown_fails_closed(self):
         self.assertEqual(classify(["some-new-dir/file.bin"], "pull_request"), Plan(True, True, True, True, True))
@@ -186,6 +222,19 @@ class GateTests(unittest.TestCase):
         needs = self.make_needs(full=False)
         needs["plan"]["outputs"]["matrix_groups"] = '["__none__"]'
         self.assertEqual(check(needs), [])
+
+    def test_non_pr_gate_requires_all_lanes_and_shards(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                needs = self.make_needs(smoke=True, full=True, compat=True, web=True, platforms=True)
+                self.assertTrue(check(needs, event))  # incomplete shard list
+                outputs = needs["plan"]["outputs"]
+                outputs["groups"] = outputs["matrix_groups"] = json.dumps(TEST_SHARDS)
+                self.assertEqual(check(needs, event), [])
+                outputs["groups"], outputs["matrix_groups"] = "[]", '["__none__"]'
+                needs["ci-test"]["result"] = "skipped"
+                self.assertTrue(check(needs, event))
+                self.assertTrue(check(self.make_needs(), event))
 
     def test_pull_request_skips_compile_only_job(self):
         needs = self.make_needs(full=True)
