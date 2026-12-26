@@ -1,0 +1,37 @@
+name: R57 isolated diagnostic (not acceptance)
+on:
+  push:
+    branches: [diagnostic/r57-fea6364-isolated]
+permissions:
+  contents: read
+concurrency:
+  group: r57-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  trials:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify sanitized diagnostic adapter
+        run: |
+          python3 -m unittest tools.test_r57_diagnostic_trials -v
+          python3 tools/test_r57_diagnostic.py
+      - name: Build exact CLI and relay once
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+      - name: Run six independent strict R57 trials
+        run: |
+          sudo -n python3 tools/r57_diagnostic_trials.py \
+            --bin target/release/nexus --relay-bin target/release/examples/local_relay \
+            --report target/r57-diagnostic-sanitized.json
+      - name: Retain only sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r57-diagnostic-sanitized
+          path: target/r57-diagnostic-sanitized.json
+          if-no-files-found: error
