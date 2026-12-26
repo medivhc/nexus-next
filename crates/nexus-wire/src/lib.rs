@@ -1047,6 +1047,14 @@ pub enum DriveRequest {
     Copy { from: String, to: String },
     /// 本机所有者主动查询其他存储设备；只复用已有的节点间 DriveInfo。
     Discover,
+    /// 工作区的副本和它们的状态（R230）。
+    Replicas { ws: String },
+    /// 加一个保存完整副本的设备：在它上面登记，把完整的内容交给它（R230）。
+    ReplicaAdd { ws: String, device: String },
+    /// 不再把这个设备当副本；会只剩本机时要 `force`（R230）。
+    ReplicaRemove { ws: String, device: String, force: bool },
+    /// 本机作为存储设备时，马上和其他存储设备对齐登记在这里的工作区（R232；平时定时进行）。
+    Reconcile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1073,6 +1081,10 @@ pub enum DriveResponse {
     Where(DriveWhere),
     Deleted { ws: String },
     Discovered(Vec<DriveDiscoveryNode>),
+    /// 工作区的副本和它们的状态（R230）。
+    Replicas(DriveReplicas),
+    /// 存储设备之间对齐的结果（R232）。
+    Reconciled(Vec<DriveReconcile>),
 }
 
 /// 一次只读的远端工作区发现。每台设备分别保留状态，绝不把未回应当成空目录。
@@ -1096,6 +1108,32 @@ pub enum DriveDiscoveryState {
 pub struct DriveDiscoveryWorkspace {
     pub name: String,
     pub head: Option<String>,
+}
+
+/// 一个工作区的副本（R230）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReplicas {
+    pub ws: String,
+    pub head: Option<String>,
+    pub replicas: Vec<DriveReplica>,
+    pub candidates: Vec<String>,
+    pub warning: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReplica {
+    pub device: String,
+    pub state: String,
+    pub head: Option<String>,
+}
+
+/// 存储设备之间对齐一个工作区的结果（R232）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReconcile {
+    pub ws: String,
+    pub device: String,
+    pub state: String,
+    pub message: String,
 }
 
 /// 一次同步的结果。

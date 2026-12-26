@@ -216,7 +216,6 @@ pub enum DriveCmd {
     ///
     /// 例：nexus drive mv work:/a.txt work:/b.txt
     Mv {
-        /// <工作区>:/<路径>
         from: String,
         to: String,
         #[arg(long)]
@@ -226,7 +225,6 @@ pub enum DriveCmd {
     ///
     /// 例：nexus drive cp work:/src work:/src-备份
     Cp {
-        /// <工作区>:/<路径>
         from: String,
         to: String,
         #[arg(long)]
@@ -236,7 +234,6 @@ pub enum DriveCmd {
     ///
     /// 例：nexus drive mkdir work:/notes/2026/12
     Mkdir {
-        /// <工作区>:/<路径>
         path: String,
         #[arg(long)]
         json: bool,
@@ -245,7 +242,6 @@ pub enum DriveCmd {
     ///
     /// 例：nexus drive chmod work:/build.sh --exec
     Chmod {
-        /// <工作区>:/<路径>
         path: String,
         /// 设上可执行位
         #[arg(long)]
@@ -260,11 +256,48 @@ pub enum DriveCmd {
     ///
     /// 例：nexus drive delete bench
     Delete {
-        /// 工作区名
         ws: String,
-        /// 有未提交的改动也删掉
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 副本：查看、增加、去掉保存完整副本的设备；存储设备之间对齐
+    ///
+    /// 例：nexus drive replica ls work；nexus drive replica add work nas
+    Replica {
+        #[command(subcommand)]
+        cmd: ReplicaCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ReplicaCmd {
+    /// 每个副本的状态：和本机一致、落后、领先、分叉、连不上；副本不够时提醒
+    Ls {
+        ws: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 加一个保存完整副本的设备（要开着 serve）：在它上面登记，把完整的内容交给它
+    Add {
+        ws: String,
+        device: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 不再把这个设备当副本（它上面已有的内容不删）
+    Rm {
+        ws: String,
+        device: String,
+        /// 去掉后只剩本机时也去掉
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 本机作为存储设备时，马上和其他存储设备对齐（平时每 5 分钟一次）
+    Sync {
         #[arg(long)]
         json: bool,
     },
@@ -397,7 +430,15 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
         }
         DriveCmd::Put { path, exec, json } => (put(ctl, path, *exec, Source::Stream(stdin)).await, *json),
         DriveCmd::Create { ws, replicas, json } => {
-            (ask(ctl, DriveRequest::Create { ws: ws.clone(), replicas: replicas.clone() }).await, *json)
+            let created = ask(ctl, DriveRequest::Create { ws: ws.clone(), replicas: replicas.clone() }).await;
+            if let Ok(DriveResponse::Created { ws }) = &created {
+                // 创建后说清楚副本在哪里，副本不够时提醒（R230）。
+                if let Ok(DriveResponse::Replicas(r)) = ask(ctl, DriveRequest::Replicas { ws: ws.clone() }).await {
+                    sink.out(created_text(&r, *json).as_bytes());
+                    return 0;
+                }
+            }
+            (created, *json)
         }
         DriveCmd::Serve { state, json } => {
             let on = match state.as_str() {
@@ -430,6 +471,16 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
             (ask(ctl, DriveRequest::Chmod { path: path.clone(), exec: *exec && !*off }).await, *json)
         }
         DriveCmd::Delete { ws, force, json } => (ask(ctl, DriveRequest::Delete { ws: ws.clone(), force: *force }).await, *json),
+        DriveCmd::Replica { cmd } => match cmd {
+            ReplicaCmd::Ls { ws, json } => (ask(ctl, DriveRequest::Replicas { ws: ws.clone() }).await, *json),
+            ReplicaCmd::Add { ws, device, json } => {
+                (ask(ctl, DriveRequest::ReplicaAdd { ws: ws.clone(), device: device.clone() }).await, *json)
+            }
+            ReplicaCmd::Rm { ws, device, force, json } => {
+                (ask(ctl, DriveRequest::ReplicaRemove { ws: ws.clone(), device: device.clone(), force: *force }).await, *json)
+            }
+            ReplicaCmd::Sync { json } => (ask(ctl, DriveRequest::Reconcile).await, *json),
+        },
         DriveCmd::Record { ws, name, stop, json } => {
             let name = (!stop).then(|| name.clone());
             (ask(ctl, DriveRequest::Record { ws: ws.clone(), name }).await, *json)
@@ -657,10 +708,95 @@ fn render(r: &DriveResponse, json: bool) -> String {
                 "agent": c.agent, "agent_key": c.agent_key,
             })).collect::<Vec<_>>() })
         }
+        DriveResponse::Replicas(r) => {
+            if !json {
+                return replicas_text(r);
+            }
+            replicas_json(r)
+        }
+        DriveResponse::Reconciled(list) => {
+            if !json {
+                if list.is_empty() {
+                    return "没有要对齐的：本机不是存储设备，或者没有其他存储设备登记了同样的工作区\n".into();
+                }
+                return list
+                    .iter()
+                    .map(|r| {
+                        let what = match r.state.as_str() {
+                            "same" => "一致",
+                            "pulled" => "已取到对方更新的提交",
+                            "pushed" => "已补给对方",
+                            "diverged" => "分叉",
+                            _ => "连不上",
+                        };
+                        if r.message.is_empty() || r.state == "pulled" || r.state == "pushed" {
+                            format!("{}  {:<12} {what}\n", r.ws, r.device)
+                        } else {
+                            format!("{}  {:<12} {what}：{}\n", r.ws, r.device, r.message)
+                        }
+                    })
+                    .collect();
+            }
+            json!({ "results": list.iter().map(|r| json!({ "ws": r.ws, "device": r.device, "state": r.state, "message": r.message })).collect::<Vec<_>>() })
+        }
     };
     let mut v = v;
     v["schema"] = json!(JSON_SCHEMA);
     doc(v)
+}
+
+fn replicas_json(r: &nexus_wire::DriveReplicas) -> Value {
+    json!({
+        "ws": r.ws, "head": r.head, "candidates": r.candidates, "warning": r.warning,
+        "replicas": r.replicas.iter().map(|x| json!({ "device": x.device, "state": x.state, "head": x.head })).collect::<Vec<_>>(),
+    })
+}
+
+fn replica_state_text(state: &str) -> &'static str {
+    match state {
+        "same" => "和本机一致",
+        "behind" => "比本机旧（下次同步补齐）",
+        "ahead" => "有本机没有的提交（nexus drive sync）",
+        "diverged" => "和本机分叉（sync 后 merge）",
+        "empty" => "还没有提交",
+        "missing" => "没有登记这个工作区",
+        "not_serving" => "没有开 serve",
+        _ => "连不上",
+    }
+}
+
+fn replicas_text(r: &nexus_wire::DriveReplicas) -> String {
+    let mut t = format!("{} 的副本\n", r.ws);
+    for x in &r.replicas {
+        t.push_str(&format!("  {:<12} {}\n", x.device, replica_state_text(&x.state)));
+    }
+    if r.replicas.is_empty() {
+        t.push_str("  （没有）\n");
+    }
+    if !r.candidates.is_empty() {
+        t.push_str(&format!("  可以加为副本的设备：{}\n", r.candidates.join("、")));
+    }
+    if !r.warning.is_empty() {
+        t.push_str(&format!("提醒：{}\n", r.warning));
+    }
+    t
+}
+
+/// 创建后：工作区、副本、提醒。
+fn created_text(r: &nexus_wire::DriveReplicas, json: bool) -> String {
+    let devices: Vec<&str> = r.replicas.iter().map(|x| x.device.as_str()).collect();
+    if json {
+        return doc(json!({ "schema": JSON_SCHEMA, "workspace": r.ws, "replicas": devices, "warning": r.warning }));
+    }
+    let mut t = if devices.is_empty() {
+        format!("已创建工作区 {}\n", r.ws)
+    } else {
+        format!("已创建工作区 {}，副本：{}\n", r.ws, devices.join("、"))
+    };
+    if !r.warning.is_empty() {
+        t.push_str(&format!("提醒：{}\n", r.warning));
+    }
+    t
 }
 
 fn sync_json(r: &nexus_wire::DriveSyncReport) -> Value {
