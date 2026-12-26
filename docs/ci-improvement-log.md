@@ -22,3 +22,7 @@ Pilot: new files only on isolated branch from exact main above. Build inputs exa
 Current status: implementation prepared; actual isolated run pending. No speed/runner-minute claim yet. Next record exact workflow SHA/run/job links, each build/run/pack/unpack wall, actual job start/end/runner minutes, cache freshness/hit, execution inventory/status, artifact hashes and comparisons. If failure, preserve evidence and fix narrow issue without reducing acceptance. Do not merge experimental workflow; keep existing tools/ci.sh default and no release/deploy.
 
 Phased backlog: (1) controlled single target proof, (2) small compatible build groups with exact helper inventory, (3) independent evidence gate integration and opt-in rollout, (4) safe source-equivalent cross-commit keys/provenance, (5) full regression/impact coverage and ongoing performance monitoring.
+
+### Experiment submitted
+
+Exact test commit `3388a5b572cca051efd55f0f50a357f818adce3e`, [isolated hosted run 51955245171](https://github.com/medivhc/nexus-next/actions/runs/51955245171) queued (2026-12-26). Two local in-memory contract tests passed, workflow YAML and shell syntax passed. Archive tempfile regression is in hosted producer; actual native compile/execution and worker timings not yet available. Branch-only trigger limits this experiment and excludes docs-only evidence updates; no broader CI started. Existing CI untouched.
