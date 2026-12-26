@@ -182,3 +182,187 @@ async fn path_planner_selects_direct_records_ewma_fails_over_and_respects_reject
 
     Ok(())
 }
+
+async fn http_connect_read_all(proxy_addr: SocketAddr, host: &str, port: u16) -> Vec<u8> {
+    let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut hdr = Vec::new();
+    let mut b = [0u8; 1];
+    while hdr.len() < 4096 {
+        if s.read_exact(&mut b).await.is_err() {
+            return Vec::new();
+        }
+        hdr.push(b[0]);
+        if hdr.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+    out
+}
+
+async fn spawn_counted_tag_server(tag: &'static [u8]) -> (SocketAddr, Arc<Mutex<usize>>) {
+    let hits = Arc::new(Mutex::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits_bg = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            *hits_bg.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let _ = s.write_all(tag).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+async fn spawn_counted_socks5_proxy(tag: &'static [u8]) -> (SocketAddr, Arc<Mutex<usize>>) {
+    let hits = Arc::new(Mutex::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits_bg = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            *hits_bg.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let mut greet = [0u8; 3];
+                if s.read_exact(&mut greet).await.is_err() {
+                    return;
+                }
+                if s.write_all(&[0x05, 0x00]).await.is_err() {
+                    return;
+                }
+                let mut req_hdr = [0u8; 4];
+                if s.read_exact(&mut req_hdr).await.is_err() {
+                    return;
+                }
+                match req_hdr[3] {
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        let _ = s.read_exact(&mut skip).await;
+                    }
+                    0x04 => {
+                        let mut skip = [0u8; 18];
+                        let _ = s.read_exact(&mut skip).await;
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        let _ = s.read_exact(&mut len).await;
+                        let mut skip = vec![0u8; len[0] as usize + 2];
+                        let _ = s.read_exact(&mut skip).await;
+                    }
+                    _ => return,
+                }
+                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                let _ = s.write_all(tag).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+#[tokio::test]
+async fn path_planner_never_bypasses_required_or_missing_proxy_to_self_direct() -> io::Result<()> {
+    let (direct_addr, direct_hits) = spawn_counted_tag_server(b"SELF_DIRECT").await;
+    let (proxy_addr, proxy_hits) = spawn_counted_socks5_proxy(b"REQUIRED_PROXY").await;
+
+    let mut outbounds = BTreeMap::new();
+    outbounds.insert(
+        "required-proxy".to_string(),
+        nexus_proxy::outbound::OutboundSpec::Socks5 {
+            addr: proxy_addr,
+            username: None,
+            password: None,
+        },
+    );
+
+    let policy = UnifiedPolicyEngine {
+        global_reject_suffixes: vec!["blocked.test".to_string()],
+        global_r107_domain_rules: vec![],
+        r107_policies: BTreeMap::new(),
+        app_cross_rules: vec![],
+        app_whole_rules: BTreeMap::new(),
+        proxy_groups: BTreeMap::new(),
+        selected_overrides: BTreeMap::new(),
+        clash_engine: CompiledRuleEngine::compile(vec![]),
+        default_action: "required-proxy".to_string(),
+    };
+
+    let engine = NativeProxyEngine::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        policy,
+        outbounds,
+        vec![],
+        HealthCache::new(),
+    )
+    .await?;
+
+    // Baseline with planner OFF: goes through required-proxy.
+    let off = http_connect_read_all(engine.listen_addr(), "127.0.0.1", direct_addr.port()).await;
+    assert_eq!(String::from_utf8_lossy(&off), "REQUIRED_PROXY");
+    assert_eq!(*proxy_hits.lock().unwrap(), 1);
+    assert_eq!(*direct_hits.lock().unwrap(), 0);
+
+    // Enable planner containing a faster 0-hop SelfDirect candidate.
+    let candidates = vec![
+        PathCandidate {
+            id: "self-direct".to_string(),
+            kind: EgressKind::SelfDirect,
+            region: Some("US".to_string()),
+            is_exit_capable: true,
+            is_mobile_leaf: false,
+            metered: false,
+        },
+        PathCandidate {
+            id: "mesh-jp-01".to_string(),
+            kind: EgressKind::MeshExit {
+                node_id: "vps-jp-01".to_string(),
+            },
+            region: Some("JP".to_string()),
+            is_exit_capable: true,
+            is_mobile_leaf: false,
+            metered: false,
+        },
+    ];
+    engine
+        .set_path_planner(candidates, PlannerConfig::default())
+        .await;
+
+    // 1. Required available proxy MUST still be used (never bypassed to SelfDirect).
+    let on = http_connect_read_all(engine.listen_addr(), "127.0.0.1", direct_addr.port()).await;
+    assert_eq!(String::from_utf8_lossy(&on), "REQUIRED_PROXY");
+    assert_eq!(*proxy_hits.lock().unwrap(), 2);
+    assert_eq!(*direct_hits.lock().unwrap(), 0);
+
+    // 2. Explicit REJECT MUST stay rejected (never bypassed to SelfDirect or proxy).
+    let rej = http_connect_read_all(engine.listen_addr(), "ads.blocked.test", 80).await;
+    assert!(rej.is_empty());
+    assert_eq!(*proxy_hits.lock().unwrap(), 2);
+    assert_eq!(*direct_hits.lock().unwrap(), 0);
+
+    // 3. Unconfigured required proxy MUST fail closed (never bypassed to SelfDirect).
+    engine
+        .update_policy(UnifiedPolicyEngine {
+            global_reject_suffixes: vec!["blocked.test".to_string()],
+            global_r107_domain_rules: vec![],
+            r107_policies: BTreeMap::new(),
+            app_cross_rules: vec![],
+            app_whole_rules: BTreeMap::new(),
+            proxy_groups: BTreeMap::new(),
+            selected_overrides: BTreeMap::new(),
+            clash_engine: CompiledRuleEngine::compile(vec![]),
+            default_action: "missing-proxy".to_string(),
+        })
+        .await;
+    let miss = http_connect_read_all(engine.listen_addr(), "127.0.0.1", direct_addr.port()).await;
+    assert!(miss.is_empty());
+    assert_eq!(*proxy_hits.lock().unwrap(), 2);
+    assert_eq!(*direct_hits.lock().unwrap(), 0);
+
+    Ok(())
+}

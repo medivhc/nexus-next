@@ -268,38 +268,8 @@ async fn handle_client(
             .decide(&ctx, UidTrustState::NotRequired, &e_snap, &h_snap, 0);
 
     match decision {
-        UnifiedDecision::Direct | UnifiedDecision::ProxyOutbound(_) => {
-            let maybe_plan = {
-                let mut guard = path_runtime.write().await;
-                guard.as_mut().map(|rt| {
-                    let now_ms = rt.now_ms();
-                    let p = select_optimal_path(
-                        &PathHardConstraints::default(),
-                        &rt.candidates,
-                        rt.tracker.snapshot(),
-                        FlowKind::Interactive,
-                        rt.active.as_ref(),
-                        now_ms,
-                        &rt.cfg,
-                    );
-                    if let PlanDecision::Selected {
-                        ref candidate_id, ..
-                    } = p
-                    {
-                        if rt
-                            .active
-                            .as_ref()
-                            .is_none_or(|a| a.candidate_id != *candidate_id)
-                        {
-                            rt.active = Some(ActiveChoice {
-                                candidate_id: candidate_id.clone(),
-                                selected_at_ms: now_ms,
-                            });
-                        }
-                    }
-                    p
-                })
-            };
+        UnifiedDecision::Direct => {
+            let maybe_plan = select_runtime_plan(&path_runtime, None).await;
             if let Some(plan) = maybe_plan {
                 return dial_planned_path(
                     client,
@@ -311,36 +281,84 @@ async fn handle_client(
                 )
                 .await;
             }
-            let outbound_spec = match decision {
-                UnifiedDecision::Direct => OutboundSpec::Direct,
-                UnifiedDecision::ProxyOutbound(chain) => {
-                    let Some(name) = chain.first() else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "empty proxy outbound chain",
-                        ));
-                    };
-                    if name.eq_ignore_ascii_case("DIRECT") {
-                        OutboundSpec::Direct
-                    } else if name.eq_ignore_ascii_case("REJECT") {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "rejected by rule",
-                        ));
-                    } else {
-                        outbounds.read().await.get(name).cloned().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::NotFound,
-                                format!("unknown outbound: {name}"),
-                            )
-                        })?
-                    }
-                }
-                _ => unreachable!(),
-            };
-            let mut upstream = dial_outbound(&outbound_spec, &target).await?;
+            let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             Ok(())
+        }
+        UnifiedDecision::ProxyOutbound(chain) => {
+            let Some(first) = chain.first() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "empty proxy outbound chain",
+                ));
+            };
+            if first.eq_ignore_ascii_case("REJECT") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rejected by rule",
+                ));
+            }
+            if first.eq_ignore_ascii_case("DIRECT") {
+                let maybe_plan = select_runtime_plan(&path_runtime, None).await;
+                if let Some(plan) = maybe_plan {
+                    return dial_planned_path(
+                        client,
+                        target,
+                        plan,
+                        outbounds,
+                        mesh_bridge,
+                        path_runtime,
+                    )
+                    .await;
+                }
+                let mut upstream = dial_outbound(&OutboundSpec::Direct, &target).await?;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                Ok(())
+            } else {
+                // 先按策略代理链限定允许的已配置代理出站集合，严禁绕过指定代理改走 SelfDirect / MeshExit。
+                let configured_chain: Vec<String> = {
+                    let ob_guard = outbounds.read().await;
+                    chain
+                        .iter()
+                        .filter(|name| ob_guard.contains_key(name.as_str()))
+                        .cloned()
+                        .collect()
+                };
+                if configured_chain.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unknown outbound: {first}"),
+                    ));
+                }
+                // 仅在代理链内已注册的候选中执行路径规划（若无匹配候选则直接按策略链首个出站拨号）。
+                let maybe_plan =
+                    select_runtime_plan(&path_runtime, Some(&configured_chain)).await;
+                if let Some(plan) = maybe_plan {
+                    return dial_planned_path(
+                        client,
+                        target,
+                        plan,
+                        outbounds,
+                        mesh_bridge,
+                        path_runtime,
+                    )
+                    .await;
+                }
+                let spec = outbounds
+                    .read()
+                    .await
+                    .get(&configured_chain[0])
+                    .cloned()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("unknown outbound: {}", configured_chain[0]),
+                        )
+                    })?;
+                let mut upstream = dial_outbound(&spec, &target).await?;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                Ok(())
+            }
         }
         UnifiedDecision::MeshInternal => {
             let bridge = mesh_bridge.read().await.clone().ok_or_else(|| {
@@ -375,6 +393,65 @@ async fn handle_client(
             ))
         }
     }
+}
+
+async fn select_runtime_plan(
+    path_runtime: &Arc<RwLock<Option<OptimalPathRuntime>>>,
+    allowed_proxy_chain: Option<&[String]>,
+) -> Option<PlanDecision> {
+    let mut guard = path_runtime.write().await;
+    let rt = guard.as_mut()?;
+    let now_ms = rt.now_ms();
+    let plan = match allowed_proxy_chain {
+        None => select_optimal_path(
+            &PathHardConstraints::default(),
+            &rt.candidates,
+            rt.tracker.snapshot(),
+            FlowKind::Interactive,
+            rt.active.as_ref(),
+            now_ms,
+            &rt.cfg,
+        ),
+        Some(chain) => {
+            let scoped: Vec<PathCandidate> = rt
+                .candidates
+                .iter()
+                .filter(|c| match &c.kind {
+                    EgressKind::ProxyOutbound { name } => chain.iter().any(|a| a == name),
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+            if scoped.is_empty() {
+                return None;
+            }
+            select_optimal_path(
+                &PathHardConstraints::default(),
+                &scoped,
+                rt.tracker.snapshot(),
+                FlowKind::Interactive,
+                rt.active.as_ref(),
+                now_ms,
+                &rt.cfg,
+            )
+        }
+    };
+    if let PlanDecision::Selected {
+        ref candidate_id, ..
+    } = plan
+    {
+        if rt
+            .active
+            .as_ref()
+            .is_none_or(|a| a.candidate_id != *candidate_id)
+        {
+            rt.active = Some(ActiveChoice {
+                candidate_id: candidate_id.clone(),
+                selected_at_ms: now_ms,
+            });
+        }
+    }
+    Some(plan)
 }
 
 async fn dial_planned_path(
