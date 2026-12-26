@@ -116,6 +116,92 @@ enum ActivePath {
     Relay,
 }
 
+const INTRODUCED_ENDPOINT_TTL: Duration = Duration::from_secs(3);
+const INTRODUCED_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const INTRODUCED_SENDER_BUDGET: u32 = 16;
+const INTRODUCED_GLOBAL_BUDGET: u32 = 64;
+
+#[derive(Clone, Copy)]
+struct IntroducedEndpoint {
+    addr: SocketAddr,
+    introducer: NodeId,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct IntroducedEndpointState {
+    candidate: Option<IntroducedEndpoint>,
+    last_attempt: Option<Instant>,
+}
+
+impl IntroducedEndpointState {
+    fn live(&self, now: Instant) -> Option<IntroducedEndpoint> {
+        self.candidate.filter(|candidate| now < candidate.expires_at)
+    }
+
+    fn offer(&mut self, addr: SocketAddr, introducer: NodeId, now: Instant) {
+        // A repeat or different endpoint cannot overwrite a live candidate
+        // or restart its TTL. Authenticated new offers can replace it only
+        // after expiry; the per-target attempt budget survives replacement.
+        if self.live(now).is_none() {
+            self.candidate = Some(IntroducedEndpoint {
+                addr,
+                introducer,
+                expires_at: now + INTRODUCED_ENDPOINT_TTL,
+            });
+        }
+    }
+
+    fn claim(&mut self, now: Instant) -> Option<IntroducedEndpoint> {
+        let candidate = self.live(now)?;
+        if self.last_attempt.is_some_and(|last| now.saturating_duration_since(last) < INTRODUCED_PROBE_INTERVAL) {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        Some(candidate)
+    }
+
+    fn clear(&mut self) {
+        self.candidate = None;
+        // Do not reset the rate budget on a direct response or expiry.
+    }
+}
+
+#[derive(Default)]
+struct ProbeWindow {
+    start: Option<Instant>,
+    count: u32,
+}
+
+impl ProbeWindow {
+    fn refresh(&mut self, now: Instant) {
+        if self.start.is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1)) {
+            self.start = Some(now);
+            self.count = 0;
+        }
+    }
+}
+
+#[derive(Default)]
+struct IntroducedProbeBudget {
+    global: ProbeWindow,
+    by_sender: BTreeMap<NodeId, ProbeWindow>,
+}
+
+impl IntroducedProbeBudget {
+    fn claim(&mut self, sender: NodeId, now: Instant) -> bool {
+        self.global.refresh(now);
+        let window = self.by_sender.entry(sender).or_default();
+        window.refresh(now);
+        if self.global.count >= INTRODUCED_GLOBAL_BUDGET || window.count >= INTRODUCED_SENDER_BUDGET {
+            return false;
+        }
+        self.global.count += 1;
+        window.count += 1;
+        true
+    }
+}
+
 struct PeerRuntime {
     bootstrap: PeerBootstrap,
     session: Option<MeshSession>,
@@ -124,6 +210,7 @@ struct PeerRuntime {
     active_path: Option<ActivePath>,
     last_direct_rx_ms: u64,
     verified_direct_rx: Option<(SocketAddr, Instant)>,
+    introduced_endpoint: IntroducedEndpointState,
     last_any_rx_ms: u64,
     last_link_up: bool,
     rtt_ms: f32,
@@ -152,6 +239,7 @@ impl PeerRuntime {
             active_path,
             last_direct_rx_ms: 0,
             verified_direct_rx: None,
+            introduced_endpoint: IntroducedEndpointState::default(),
             last_any_rx_ms: 0,
             last_link_up: true,
             rtt_ms: 20.0,
@@ -199,6 +287,7 @@ impl PeerRuntime {
 struct SharedState {
     cfg: MeshDaemonConfig,
     trusted_endpoint_introducers: BTreeSet<NodeId>,
+    introduced_probe_budget: Mutex<IntroducedProbeBudget>,
     policy: HandshakePolicy,
     keypair: StaticKeypair,
     local_proof: MembershipProof,
@@ -351,6 +440,7 @@ impl MeshDaemon {
         let shared = Arc::new(SharedState {
             cfg,
             trusted_endpoint_introducers,
+            introduced_probe_budget: Mutex::new(IntroducedProbeBudget::default()),
             policy,
             keypair,
             local_proof,
@@ -540,6 +630,7 @@ impl MeshDaemon {
             let mut guard = p.lock().await;
             guard.direct_addr = None;
             guard.verified_direct_rx = None;
+            guard.introduced_endpoint.clear();
             if self.shared.cfg.relay_udp.is_some() {
                 guard.active_path = Some(ActivePath::Relay);
             }
@@ -693,12 +784,31 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             // - NodeId 较大一侧若显式配置了直连地址（例如连向无出站地址的被动路由器/中继汇聚节点），
             //   自第 2 个 tick 起主动发起，兼容非对称/被动路由器拓扑。
             let has_relay = st.cfg.relay_udp.is_some() || st.cfg.relay_wss.is_some();
+            let instant = Instant::now();
+            let has_candidate = guard.direct_addr.is_none()
+                && guard.introduced_endpoint.live(instant).is_some();
+            let has_direct = guard.direct_addr.is_some() || has_candidate;
             let should_initiate = if st.keypair.node_id() < peer_id {
-                guard.direct_addr.is_some() || has_relay
+                has_direct || has_relay
             } else {
-                guard.direct_addr.is_some() && round >= 2
+                has_direct && round >= 2
             };
             if should_initiate {
+                let try_relay = has_relay && (!has_direct || round.is_multiple_of(2));
+                let candidate_addr = if has_candidate && !try_relay {
+                    let Some(candidate) = guard.introduced_endpoint.claim(instant) else {
+                        continue;
+                    };
+                    if !st.introduced_probe_budget.lock().await.claim(candidate.introducer, Instant::now()) {
+                        continue;
+                    }
+                    if Instant::now() >= candidate.expires_at {
+                        continue;
+                    }
+                    Some(candidate)
+                } else {
+                    None
+                };
                 let mut entropy = [0u8; 32];
                 if getrandom::fill(&mut entropy).is_ok() {
                     let mut sid_bytes = [0u8; 8];
@@ -728,8 +838,6 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                             st.session_to_peer.write().await.insert(local_sid, peer_id);
                             // 每次 tick 仅发单条 HandshakeInit，奇数轮优先直连、偶数轮经中继，
                             // 防止同轮双发导致响应端覆写已建会话。
-                            let try_relay =
-                                has_relay && (direct.is_none() || round.is_multiple_of(2));
                             if try_relay {
                                 let _ = send_bytes_to_peer(
                                     st,
@@ -739,6 +847,13 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                                     &pkt,
                                 )
                                 .await;
+                            } else if let Some(candidate) = candidate_addr {
+                                // An introduction may only carry an authenticated
+                                // handshake attempt. Never use it as an active
+                                // route for application packets.
+                                if Instant::now() < candidate.expires_at {
+                                    let _ = st.udp_socket.send_to(&pkt, candidate.addr).await;
+                                }
                             } else {
                                 let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
                             }
@@ -1032,6 +1147,7 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                 g.direct_addr = Some(src);
                 g.active_path = Some(ActivePath::Direct(src));
                 g.last_direct_rx_ms = now;
+                g.introduced_endpoint.clear();
             }
         }
         st.session_to_peer.write().await.insert(local_sid, peer_id);
@@ -1078,6 +1194,7 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                     g.direct_addr = Some(src);
                     g.active_path = Some(ActivePath::Direct(src));
                     g.last_direct_rx_ms = now;
+                    g.introduced_endpoint.clear();
                 }
                 drop(g);
                 st.session_to_peer
@@ -1130,6 +1247,7 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             // Only a successfully decrypted direct network packet proves
             // this observation; bootstrap/introduction addresses do not.
             g.verified_direct_rx = Some((src, Instant::now()));
+            g.introduced_endpoint.clear();
         }
         g.note_rx_counter(hdr.counter, st.cfg.fec_mode, now);
 
@@ -1221,29 +1339,35 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                         return;
                     };
                     let mut g = target_arc.lock().await;
-                    if g.session.is_none() {
-                        // 允许已授权骨干通告的端点作为首次直连建连候选；
-                        // 不提前改动 active_path，不干扰当前经骨干的多跳 OSPF 转发。
-                        if g.direct_addr.is_none() || g.pending_init.is_none() {
-                            g.direct_addr = Some(addr);
-                        }
+                    let instant = Instant::now();
+                    // Never override an explicit bootstrap endpoint or a
+                    // recently authenticated direct observation.
+                    if g.bootstrap.direct_addr.is_some()
+                        || g.verified_direct_rx.is_some_and(|(_, at)| instant.saturating_duration_since(at) <= Duration::from_millis(500))
+                    {
                         return;
                     }
-                    let needs_probe = g.direct_addr.is_none()
-                        || g.last_direct_rx_ms == 0
-                        || now.saturating_sub(g.last_direct_rx_ms) > 500;
-                    if needs_probe {
-                        // 仅发送直连加密探测，不提前覆盖当前稳定 Relay 路径；收到直连加密包后再切换 active_path。
+                    g.introduced_endpoint.offer(addr, peer_id, instant);
+                    if g.session.is_none() {
+                        // Maintenance may initiate an authenticated handshake,
+                        // but this transient candidate is not a route.
+                        return;
+                    }
+                    if let Some(candidate) = g.introduced_endpoint.claim(instant) {
+                        if !st.introduced_probe_budget.lock().await.claim(candidate.introducer, Instant::now()) {
+                            return;
+                        }
                         let loss_pm = (g.loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u16;
                         if let Some(sess) = g.session.as_mut() {
                             let mut ping = [0u8; 11];
                             ping[0] = PING_KIND;
                             ping[1..9].copy_from_slice(&now.to_be_bytes());
                             ping[9..11].copy_from_slice(&loss_pm.to_be_bytes());
-                            if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &ping)
-                            {
+                            if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &ping) {
                                 drop(g);
-                                let _ = st.udp_socket.send_to(&pkt, addr).await;
+                                if Instant::now() < candidate.expires_at {
+                                    let _ = st.udp_socket.send_to(&pkt, candidate.addr).await;
+                                }
                             }
                         }
                     }
@@ -1475,5 +1599,56 @@ async fn flush_pending_fec(st: &SharedState) {
         for pkt in pkts {
             let _ = send_bytes_to_peer(st, peer_id, path, direct, &pkt).await;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod introduced_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn introduced_candidate_expiry_replay_and_replacement_keep_attempt_budget() {
+        let t = Instant::now();
+        let sender = NodeId([1; 32]);
+        let other = NodeId([2; 32]);
+        let first = "127.0.0.1:10001".parse().unwrap();
+        let next = "127.0.0.1:10002".parse().unwrap();
+        let mut state = IntroducedEndpointState::default();
+        state.offer(first, sender, t);
+        assert_eq!(state.claim(t).unwrap().addr, first);
+        state.offer(next, other, t + Duration::from_millis(50));
+        assert!(state.claim(t + Duration::from_millis(50)).is_none());
+        state.offer(first, sender, t + Duration::from_secs(2));
+        let old = state.live(t + Duration::from_secs(2)).unwrap();
+        assert_eq!(old.addr, first);
+        assert_eq!(old.introducer, sender);
+        assert_eq!(old.expires_at, t + INTRODUCED_ENDPOINT_TTL);
+        let near_expiry = t + INTRODUCED_ENDPOINT_TTL - Duration::from_millis(1);
+        assert!(state.claim(near_expiry).is_some());
+        let expired = t + INTRODUCED_ENDPOINT_TTL;
+        assert!(state.live(expired).is_none());
+        state.offer(next, other, expired);
+        assert!(state.claim(expired).is_none());
+        assert_eq!(state.claim(expired + INTRODUCED_PROBE_INTERVAL).unwrap().addr, next);
+        state.clear();
+        state.offer(first, sender, expired + INTRODUCED_PROBE_INTERVAL);
+        assert!(state.claim(expired + INTRODUCED_PROBE_INTERVAL).is_none());
+    }
+
+    #[test]
+    fn introduced_probe_budget_bounds_sender_and_global_across_targets() {
+        let t = Instant::now();
+        let mut budget = IntroducedProbeBudget::default();
+        for sender in 1u8..=4 {
+            for _ in 0..INTRODUCED_SENDER_BUDGET {
+                assert!(budget.claim(NodeId([sender; 32]), t));
+            }
+            assert!(!budget.claim(NodeId([sender; 32]), t));
+        }
+        assert!(!budget.claim(NodeId([5; 32]), t));
+        assert!(!budget.claim(NodeId([5; 32]), t + Duration::from_millis(999)));
+        assert!(budget.claim(NodeId([5; 32]), t + Duration::from_secs(1)));
+        assert!(budget.claim(NodeId([1; 32]), t + Duration::from_secs(1)));
     }
 }

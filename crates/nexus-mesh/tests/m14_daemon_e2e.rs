@@ -662,8 +662,12 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
             wait_for_established(&charlie, 1, 2).await;
             timeout(Duration::from_secs(3), async {
                 loop {
-                    if alice.status().await.rejected_endpoint_announcements > 0
-                        && charlie.status().await.rejected_endpoint_announcements > 0
+                    let a = alice.status().await;
+                    let c = charlie.status().await;
+                    if a.rejected_endpoint_announcements > 0
+                        && c.rejected_endpoint_announcements > 0
+                        && a.route_count >= 2 && c.route_count >= 2
+                        && a.ospf_convergence_ms.is_some() && c.ospf_convergence_ms.is_some()
                     {
                         break;
                     }
@@ -680,6 +684,8 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
                 .expect("untrusted introduction must not break existing route").unwrap();
             assert_eq!(got, pkt);
             assert!(bob.status().await.forwarded_hops > before_fwd);
+            assert_eq!(alice.status().await.established_peers, vec!["bob".to_string()]);
+            assert_eq!(charlie.status().await.established_peers, vec!["bob".to_string()]);
             continue;
         }
 
