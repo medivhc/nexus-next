@@ -300,8 +300,10 @@ fn signed_atomic_rule(
     // can appear in a signed update. The generic rule engine supports more
     // types, but absent source/app/geo fields and an unpopulated rule-set map
     // would silently miss or invert a security rule (especially under NOT).
+    // DOMAIN-REGEX is deliberately omitted: this runtime's matcher is only
+    // a lightweight glob and cannot faithfully interpret signed regexes.
     if !matches!(kind.as_str(),
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX"
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD"
         | "IP-CIDR" | "IP-CIDR6" | "DST-PORT" | "NETWORK")
         || (kind == "NETWORK" && !pattern.trim().eq_ignore_ascii_case("tcp"))
         || pattern.trim().is_empty()
@@ -310,6 +312,25 @@ fn signed_atomic_rule(
     {
         return Err(SyncError::InvalidPolicy);
     }
+    // DomainTrie normalizes the final dot, but logical matchers compare
+    // the stored suffix/exact domain directly. Normalize signed input once
+    // for both code paths, and never compile an empty/root label.
+    let pattern = if matches!(kind.as_str(), "DOMAIN" | "DOMAIN-SUFFIX") {
+        let trimmed = pattern.trim();
+        let normalized = trimmed.strip_suffix('.').unwrap_or(trimmed);
+        if normalized.is_empty() || normalized.len() > 253
+            || normalized.split('.').any(|label| {
+                label.is_empty() || label.len() > 63
+                    || label.starts_with('-') || label.ends_with('-')
+                    || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(SyncError::InvalidPolicy);
+        }
+        normalized
+    } else {
+        pattern
+    };
     let line = if no_resolve {
         format!("{kind},{pattern},{action},no-resolve")
     } else {
