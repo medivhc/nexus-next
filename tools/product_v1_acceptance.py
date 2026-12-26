@@ -134,14 +134,122 @@ def safe_evidence(output):
     return lines
 
 
-def run_step(argv, timeout):
+# Only fixed labels are derived from the fixture's failure output. Never
+# publish stderr details, addresses, or daemon logs.
+MULTIPATH_FAILURES = (
+    (r"直连路径只经过 ", "R56_DIRECT_PATHS"),
+    (r"有一条链路上没有流量：", "R56_NO_TRAFFIC"),
+    (r"link[12] 恢复 15 秒后还没有重新用上", "R57_RESTORE"),
+    (r"断开 link[12] 后命令结束了：", "R57_EXEC_EXIT"),
+    (r"断开 link[12] 后输出停了 ", "R57_PAUSE"),
+    (r"终端会话没有输出：", "R58_TERMINAL_NO_OUTPUT"),
+    (r"冗余测量前两条直连链路没有都恢复：", "R58_RESTORE"),
+    (r"终端输出没有两条链路都走：", "R58_REDUNDANCY"),
+    (r"一条链路丢包时终端输出最长间隔 ", "R58_LOSS_GAP"),
+    (r"直连都好时没有开着的中继路径", "R86_RELAY_MISSING"),
+    (r"直连都断开后命令结束了：", "R86_EXEC_EXIT"),
+    (r"直连都断开后输出停了 ", "R86_PAUSE"),
+    (r"直连都断开后 nexus path 没有列出中继路径：", "R86_RELAY_PATH"),
+    (r"直连都断开时取文件，中继路径只收了 ", "R86_RELAY_BYTES"),
+    (r"UDP 恢复 20 秒后直连路径只经过 ", "R86_RESTORE"),
+    (r"直连恢复后批量流量仍有 ", "R86_RELAY_SHARE"),
+    (r"直连恢复的过程中命令结束了", "R86_RESTORE_EXEC_EXIT"),
+)
+
+
+def multipath_failure_labels(output):
+    labels = []
+    for line in output.splitlines():
+        if not line.startswith("失败："):
+            continue
+        label = next((name for pattern, name in MULTIPATH_FAILURES
+                      if re.match(pattern, line[len("失败："):])), "MULTIPATH_OTHER")
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def numeric_record(record):
+    """Return only fixed-schema numbers/booleans, never arbitrary values or keys."""
+    def select(obj, fields, flags=()):
+        if not isinstance(obj, dict):
+            return {}
+        out = {}
+        for key in fields:
+            value = obj.get(key)
+            if type(value) in (int, float) and 0 <= value <= 1e18:
+                out[key] = value
+        for key in flags:
+            if type(obj.get(key)) is bool:
+                out[key] = obj[key]
+        return out
+
+    if not isinstance(record, dict):
+        return {}
+    out = select(record, ("rtt_ms", "rtt2_ms"))
+    rounds = record.get("failover")
+    if isinstance(rounds, list):
+        out["failover"] = [select(item, ("max_pause_s",), ("alive",)) for item in rounds[:2]]
+        for item, clean in zip(rounds, out["failover"]):
+            if isinstance(item, dict) and item.get("cut") in ("link1", "link2"):
+                clean["cut"] = item["cut"]
+    red = record.get("redundancy")
+    if isinstance(red, dict):
+        out["redundancy"] = {"bytes": select(red.get("bytes"), ("link1", "link2")),
+                             **{key: select(red.get(key), ("p99_gap_ms", "max_gap_ms"))
+                                for key in ("term", "exec")}}
+    rel = record.get("relay")
+    if isinstance(rel, dict):
+        out["relay"] = select(rel, ("cut_max_pause_s", "relay_mbit", "direct_back_s",
+                                    "after_mbit", "after_relay_share"), ("alive",))
+    return out
+
+
+def has_metrics(value):
+    """Empty containers are not evidence; zero and False metrics are evidence."""
+    if isinstance(value, dict):
+        return any(has_metrics(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_metrics(item) for item in value)
+    return type(value) in (int, float, bool) or value in ("link1", "link2")
+
+
+def run_multipath_step(argv, timeout):
+    # The underlying fixture runs via sudo. A fresh private directory ensures
+    # no stale record can be read and lets the runner unlink a root-owned file.
+    with tempfile.TemporaryDirectory(prefix="nexus-multipath-evidence-") as directory:
+        record = Path(directory) / "metrics.json"
+        result = run_step([*argv, "--record", str(record)], timeout, multipath=True)
+        result["argv"] = argv  # stable command identity; don't expose temp paths
+        try:
+            if record.stat().st_size > 1024 * 1024:
+                raise ValueError("record too large")
+            metrics = numeric_record(json.loads(record.read_text(encoding="utf-8")))
+            status = "available" if has_metrics(metrics) else "empty"
+        except FileNotFoundError:
+            metrics, status = {}, "missing"
+        except (OSError, ValueError, RecursionError):
+            metrics, status = {}, "invalid"
+        result["metrics"] = metrics
+        result["record_status"] = status
+        result["record_available"] = status == "available"
+        if result["exit_code"] != 0 and not result["failure_labels"]:
+            result["failure_labels"] = ["MULTIPATH_NO_SAFE_DETAIL"]
+        return result
+
+
+def run_step(argv, timeout, multipath=False):
     start = time.monotonic()
     result = {"argv": argv}
+    if multipath:
+        result["failure_labels"] = []
     try:
         process = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True,
                                  errors="replace", timeout=timeout, check=False)
-        result.update(exit_code=process.returncode,
-                      evidence=safe_evidence(process.stdout + "\n" + process.stderr))
+        output = process.stdout + "\n" + process.stderr
+        result.update(exit_code=process.returncode, evidence=safe_evidence(output))
+        if multipath:
+            result["failure_labels"] = multipath_failure_labels(output)
     except (OSError, subprocess.TimeoutExpired) as exc:
         result.update(exit_code=None, error=type(exc).__name__, evidence=[])
     result["duration_ms"] = round((time.monotonic() - start) * 1000)
@@ -163,11 +271,20 @@ def check_case(case, args):
         print(f"{case}: NOT_RUN ({missing})", flush=True)
         return result
     for argv in planned:
-        step = run_step(argv, args.timeout)
+        is_multipath = "tools/multipath_check.py" in argv
+        step = (run_multipath_step(argv, args.timeout) if is_multipath
+                else run_step(argv, args.timeout))
         result["steps"].append(step)
         for line in step["evidence"]:
             print(f"{case}: {line}", flush=True)
+        if is_multipath:
+            print(f"{case}: multipath evidence " + json.dumps({
+                "exit_code": step["exit_code"], "failure_labels": step["failure_labels"],
+                "record_available": step["record_available"], "record_status": step["record_status"],
+                "metrics": step["metrics"],
+            }, ensure_ascii=False), flush=True)
         if step["exit_code"] != 0:
+            result["failed_step"] = Path(next((arg for arg in argv if arg.startswith("tools/")), argv[0])).name
             result["status"] = "FAIL"
             break
     else:
