@@ -20,6 +20,34 @@ use crate::slab::SlabPool;
 use crate::worker::{DataPlaneWorker, ForwardResult, SharedReplayState};
 
 const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+/// Linux `recvmmsg` / `sendmmsg` 单次批量系统调用最大包数（稳态零堆分配）。
+pub const UDP_BATCH_SIZE: usize = 32;
+
+/// 数据面内核卸载能力快照（纯安全 Rust 探测，非 Linux 平台自动降级为 `false`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpOffloadCaps {
+    /// 是否启用了 Linux `recvmmsg` / `sendmmsg` 批量收发路径。
+    pub batch_mmsg: bool,
+    /// 内核套接字是否支持 `UDP_SEGMENT` (GSO)。
+    pub udp_gso_supported: bool,
+    /// 内核套接字是否支持 `UDP_GRO`。
+    pub udp_gro_supported: bool,
+    /// 是否为每个 worker 启用了 `SO_REUSEPORT` 独立接收队列。
+    pub reuseport_enabled: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn probe_kernel_gso_gro(sock: &UdpSocket) -> (bool, bool) {
+    use nix::sys::socket::{getsockopt, sockopt};
+    let gso = getsockopt(sock, sockopt::UdpGsoSegment).is_ok();
+    let gro = getsockopt(sock, sockopt::UdpGroSegment).is_ok();
+    (gso, gro)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_kernel_gso_gro(_sock: &UdpSocket) -> (bool, bool) {
+    (false, false)
+}
 
 fn active_bound_addrs() -> &'static Mutex<HashSet<SocketAddr>> {
     static REGISTRY: OnceLock<Mutex<HashSet<SocketAddr>>> = OnceLock::new();
@@ -63,7 +91,7 @@ pub struct UdpServerStats {
 /// 多线程 UDP 转发服务器。
 pub struct DataPlaneUdpServer {
     local_addr: SocketAddr,
-    reuseport_enabled: bool,
+    offload_caps: UdpOffloadCaps,
     worker_count: usize,
     stop: Arc<AtomicBool>,
     forwarded: Arc<AtomicU64>,
@@ -151,6 +179,200 @@ where
     Ok((socks, true))
 }
 
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn run_worker_loop(
+    sock: UdpSocket,
+    mut pool: SlabPool,
+    mut worker: DataPlaneWorker,
+    stop_flag: Arc<AtomicBool>,
+    fwd: Arc<AtomicU64>,
+    loc: Arc<AtomicU64>,
+    drp: Arc<AtomicU64>,
+) {
+    use std::io::{IoSlice, IoSliceMut};
+    use std::os::fd::AsRawFd;
+
+    use nix::errno::Errno;
+    use nix::sys::socket::{recvmmsg, sendmmsg, MsgFlags, MultiHeaders, SockaddrStorage};
+
+    let fd = sock.as_raw_fd();
+    let batch = UDP_BATCH_SIZE.min(pool.capacity()).max(1);
+    let mut rx_headers = MultiHeaders::<SockaddrStorage>::preallocate(batch, None);
+    let mut tx_headers = MultiHeaders::<SockaddrStorage>::preallocate(batch, None);
+    let mut rx_lens = [0usize; UDP_BATCH_SIZE];
+    let mut tx_slots = [0usize; UDP_BATCH_SIZE];
+    let mut tx_lens = [0usize; UDP_BATCH_SIZE];
+    let mut tx_addrs: [Option<SockaddrStorage>; UDP_BATCH_SIZE] = [None; UDP_BATCH_SIZE];
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let received = {
+            let mut slot_iter = pool.chunks_mut(batch);
+            let mut iovs: [[IoSliceMut<'_>; 1]; UDP_BATCH_SIZE] =
+                std::array::from_fn(|_| [IoSliceMut::new(slot_iter.next().unwrap_or(&mut []))]);
+            match recvmmsg(
+                fd,
+                &mut rx_headers,
+                &mut iovs[..batch],
+                MsgFlags::MSG_WAITFORONE,
+                None,
+            ) {
+                Ok(results) => {
+                    let mut n_rx = 0usize;
+                    for res in results {
+                        if n_rx < batch {
+                            rx_lens[n_rx] = res.bytes;
+                            n_rx += 1;
+                        }
+                    }
+                    n_rx
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => continue,
+                Err(_) => {
+                    drp.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        };
+
+        if received == 0 {
+            continue;
+        }
+
+        let mut tx_count = 0usize;
+        let mut local_count = 0u64;
+        let mut drop_count = 0u64;
+        for (slot_idx, &n) in rx_lens.iter().enumerate().take(received) {
+            let buf = pool.slot_mut(slot_idx);
+            match worker.process_in_place(buf, n) {
+                ForwardResult::Forwarded {
+                    next_session,
+                    frame_len,
+                } => {
+                    if let Some(dst) = worker.peer_addr(&next_session) {
+                        if dst.ip().is_loopback() {
+                            tx_slots[tx_count] = slot_idx;
+                            tx_lens[tx_count] = frame_len;
+                            tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
+                            tx_count += 1;
+                        } else {
+                            drop_count += 1;
+                        }
+                    } else {
+                        drop_count += 1;
+                    }
+                }
+                ForwardResult::LocalDeliver { .. } => {
+                    local_count += 1;
+                }
+                ForwardResult::Dropped(_) => {
+                    drop_count += 1;
+                }
+            }
+        }
+
+        if tx_count > 0 {
+            let mut offset = 0usize;
+            while offset < tx_count {
+                let rem = tx_count - offset;
+                let slices: [[IoSlice<'_>; 1]; UDP_BATCH_SIZE] = std::array::from_fn(|i| {
+                    if i < rem {
+                        let idx = offset + i;
+                        [IoSlice::new(&pool.slot(tx_slots[idx])[..tx_lens[idx]])]
+                    } else {
+                        [IoSlice::new(&[])]
+                    }
+                });
+                match sendmmsg(
+                    fd,
+                    &mut tx_headers,
+                    &slices[..rem],
+                    &tx_addrs[offset..tx_count],
+                    [],
+                    MsgFlags::empty(),
+                ) {
+                    Ok(results) => {
+                        let sent = results.count();
+                        if sent == 0 {
+                            drop_count += (tx_count - offset) as u64;
+                            break;
+                        }
+                        fwd.fetch_add(sent as u64, Ordering::Relaxed);
+                        offset += sent;
+                    }
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => {
+                        drop_count += (tx_count - offset) as u64;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if local_count > 0 {
+            loc.fetch_add(local_count, Ordering::Relaxed);
+        }
+        if drop_count > 0 {
+            drp.fetch_add(drop_count, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn run_worker_loop(
+    sock: UdpSocket,
+    mut pool: SlabPool,
+    mut worker: DataPlaneWorker,
+    stop_flag: Arc<AtomicBool>,
+    fwd: Arc<AtomicU64>,
+    loc: Arc<AtomicU64>,
+    drp: Arc<AtomicU64>,
+) {
+    let Some(slot) = pool.acquire() else {
+        return;
+    };
+    let buf = pool.slot_mut(slot);
+    while !stop_flag.load(Ordering::Relaxed) {
+        match sock.recv_from(buf) {
+            Ok((n, _peer)) => match worker.process_in_place(buf, n) {
+                ForwardResult::Forwarded {
+                    next_session,
+                    frame_len,
+                } => {
+                    if let Some(dst) = worker.peer_addr(&next_session) {
+                        if dst.ip().is_loopback() && sock.send_to(&buf[..frame_len], dst).is_ok() {
+                            fwd.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            drp.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        drp.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ForwardResult::LocalDeliver { .. } => {
+                    loc.fetch_add(1, Ordering::Relaxed);
+                }
+                ForwardResult::Dropped(_) => {
+                    drp.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                drp.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    pool.release(slot);
+}
+
 impl DataPlaneUdpServer {
     /// 启动单/多 worker UDP 转发服务（默认严格独占绑定端口，放大 4 MiB 缓冲并跨 worker 克隆同一套接字，零 `unsafe`）。
     ///
@@ -162,7 +384,14 @@ impl DataPlaneUdpServer {
         workers: usize,
         slab_slots: usize,
     ) -> io::Result<Self> {
-        Self::bind_inner(bind_addr, local_short, fib_store, workers, slab_slots, false)
+        Self::bind_inner(
+            bind_addr,
+            local_short,
+            fib_store,
+            workers,
+            slab_slots,
+            false,
+        )
     }
 
     /// 显式启用同实例多 worker `SO_REUSEPORT` 绑定（仅限已确保单主机单进程独占端口的部署场景）。
@@ -210,6 +439,13 @@ impl DataPlaneUdpServer {
         )?;
 
         let local_addr = worker_sockets[0].local_addr()?;
+        let (udp_gso_supported, udp_gro_supported) = probe_kernel_gso_gro(&worker_sockets[0]);
+        let offload_caps = UdpOffloadCaps {
+            batch_mmsg: cfg!(target_os = "linux"),
+            udp_gso_supported,
+            udp_gro_supported,
+            reuseport_enabled,
+        };
         let reservation = match pre_reservation {
             Some(r) => Some(r),
             None => Some(AddrReservation::reserve(local_addr)?),
@@ -234,63 +470,25 @@ impl DataPlaneUdpServer {
             let fwd = Arc::clone(&forwarded);
             let loc = Arc::clone(&local_delivered);
             let drp = Arc::clone(&dropped);
+            let min_slots = if cfg!(target_os = "linux") {
+                slab_slots.max(UDP_BATCH_SIZE)
+            } else {
+                slab_slots.max(4)
+            };
             let handle = thread::Builder::new()
                 .name(format!("nexus-dp-udp-{idx}"))
                 .spawn(move || {
-                    let mut pool = SlabPool::new(slab_slots.max(4), 2048);
-                    let mut worker =
+                    let pool = SlabPool::new(min_slots, 2048);
+                    let worker =
                         DataPlaneWorker::with_shared_state(local_short, fib, tx_ctr, replay_tbl);
-                    let Some(slot) = pool.acquire() else {
-                        return;
-                    };
-                    let buf = pool.slot_mut(slot);
-                    while !stop_flag.load(Ordering::Relaxed) {
-                        match sock.recv_from(buf) {
-                            Ok((n, _peer)) => match worker.process_in_place(buf, n) {
-                                ForwardResult::Forwarded {
-                                    next_session,
-                                    frame_len,
-                                } => {
-                                    if let Some(dst) = worker.peer_addr(&next_session) {
-                                        if dst.ip().is_loopback()
-                                            && sock.send_to(&buf[..frame_len], dst).is_ok()
-                                        {
-                                            fwd.fetch_add(1, Ordering::Relaxed);
-                                        } else {
-                                            drp.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    } else {
-                                        drp.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                ForwardResult::LocalDeliver { .. } => {
-                                    loc.fetch_add(1, Ordering::Relaxed);
-                                }
-                                ForwardResult::Dropped(_) => {
-                                    drp.fetch_add(1, Ordering::Relaxed);
-                                }
-                            },
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                continue;
-                            }
-                            Err(_) => {
-                                drp.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    pool.release(slot);
+                    run_worker_loop(sock, pool, worker, stop_flag, fwd, loc, drp);
                 })?;
             handles.push(handle);
         }
 
         Ok(Self {
             local_addr,
-            reuseport_enabled,
+            offload_caps,
             worker_count,
             stop,
             forwarded,
@@ -307,7 +505,12 @@ impl DataPlaneUdpServer {
 
     /// 返回是否已为每个 worker 成功启用 `SO_REUSEPORT` 独立内核接收队列。
     pub fn reuseport_enabled(&self) -> bool {
-        self.reuseport_enabled
+        self.offload_caps.reuseport_enabled
+    }
+
+    /// 返回当前数据面启用的内核卸载能力快照。
+    pub fn offload_caps(&self) -> UdpOffloadCaps {
+        self.offload_caps
     }
 
     pub fn worker_count(&self) -> usize {
@@ -398,14 +601,9 @@ mod quarantine_tests {
             std::collections::HashMap::new(),
         )));
 
-        let srv1 = DataPlaneUdpServer::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            local_short,
-            fib1,
-            4,
-            8,
-        )
-        .unwrap();
+        let srv1 =
+            DataPlaneUdpServer::bind("127.0.0.1:0".parse().unwrap(), local_short, fib1, 4, 8)
+                .unwrap();
         assert!(!srv1.reuseport_enabled());
         let addr = srv1.local_addr();
 
@@ -485,7 +683,10 @@ mod quarantine_tests {
             },
         )
         .unwrap();
-        assert!(!rp, "partial failure must disable reuseport for entire group");
+        assert!(
+            !rp,
+            "partial failure must disable reuseport for entire group"
+        );
         assert_eq!(socks.len(), 4);
         assert!(attempts >= 4);
         let addr0 = socks[0].local_addr().unwrap();
