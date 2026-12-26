@@ -10,6 +10,7 @@ CI_GROUP="${NEXUS_CI_GROUP:-all}"
 CI_LOG="${NEXUS_CI_LOG:-/tmp/nexus-ci.log}"
 CI_TIMINGS="${NEXUS_CI_TIMINGS:-target/ci/timings-${CI_GROUP}.jsonl}"
 mkdir -p "$(dirname "$CI_LOG")" "$(dirname "$CI_TIMINGS")"
+source tools/ci_compile_evidence.sh
 
 shard_includes() {
   local decision
@@ -27,7 +28,7 @@ step() {
   fi
   local start=$(date +%s.%N)
   local status=0
-  "$@" > "$CI_LOG" 2>&1 || status=$?
+  run_ci_command "$name" "$@" > "$CI_LOG" 2>&1 || status=$?
   local elapsed=$(awk -v a="$(date +%s.%N)" -v b="$start" 'BEGIN { print a - b }')
   python3 tools/ci_shards.py record \
     --file "$CI_TIMINGS" --name "$name" --seconds "$elapsed" --status "$status" -- "$@" \
