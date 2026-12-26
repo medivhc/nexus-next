@@ -2,8 +2,10 @@
 import json
 from pathlib import Path
 import re
+import subprocess
 import unittest
-from product_ci_plan import ALL_CASES, gate, selection
+from unittest.mock import patch
+from product_ci_plan import ALL_CASES, ALWAYS_CASES, gate, selection, validated_cases, verify_selection
 
 class ProductPlanTests(unittest.TestCase):
     def test_nightly_manual_all(self):
@@ -17,6 +19,9 @@ class ProductPlanTests(unittest.TestCase):
             run, cases = selection([path], "pull_request")
             self.assertTrue(run)
             self.assertIn("workspace_download", cases)
+    def test_shared_core_impact_conservatively_selects_all(self):
+        self.assertEqual(selection(["crates/nexus-runtime/src/lib.rs"], "pull_request"), (True, list(ALL_CASES)))
+
     def test_policy_change_exercises_all(self):
         self.assertEqual(selection([".github/workflows/product-v1.yml"], "pull_request"), (True, list(ALL_CASES)))
     def test_workflow_selects_every_declared_case_once(self):
@@ -27,14 +32,46 @@ class ProductPlanTests(unittest.TestCase):
 
     def test_gate_validates_full_and_skip(self):
         def needs(run, cases, job):
-            return {"plan": {"result":"success","outputs":{"run":run,"cases":json.dumps(cases)}},
-                    **{name:{"result":job} for name in ("netns","aosp","desktop")}}
+            result = {"plan": {"result":"success","outputs":{"run":run,"cases":json.dumps(cases)}},
+                      **{name:{"result":job} for name in ("netns","aosp","desktop")}}
+            if run == "true":
+                result["aosp"]["outputs"] = {"executed": json.dumps([[c,0] for c in (*ALWAYS_CASES,*cases)])}
+            return result
         self.assertEqual(gate(needs("false", [], "skipped"), "pull_request"), [])
         self.assertTrue(gate(needs("false", [], "skipped"), "schedule"))
         self.assertTrue(gate(needs("true", ["workspace_download"], "success"), "schedule"))
         self.assertEqual(gate(needs("true", list(ALL_CASES), "success"), "schedule"), [])
         self.assertTrue(gate(needs("true", list(ALL_CASES), "skipped"), "schedule"))
         self.assertTrue(gate(needs("true", ["bad"], "success"), "pull_request"))
+
+    def test_semantic_product_plan_mismatch_denies(self):
+        sha = "b"*40
+        needs = {"plan":{"outputs":{"run":"false","cases":"[]"}}}
+        with patch("product_ci_plan.subprocess.run", return_value=subprocess.CompletedProcess([],0,sha+"\n","")), \
+             patch("product_ci_plan.changed_files", return_value=["README.md"]):
+            self.assertEqual(verify_selection(needs,"pull_request",sha), [])
+            self.assertTrue(verify_selection(needs,"pull_request","c"*40))
+            self.assertTrue(verify_selection(needs,"schedule",sha))
+
+    def test_selector_invalid_input_denies(self):
+        for bad in ("not-json", "{}", '["unknown"]', '["capture","capture"]', "[1]"):
+            with self.assertRaises((ValueError,TypeError)):
+                validated_cases(bad)
+        self.assertEqual(validated_cases('["capture"]'), ["capture"])
+
+    def test_receipt_missing_duplicate_extra_failed_deny(self):
+        selected = ["workspace_download"]
+        good = [[c, 0] for c in (*ALWAYS_CASES, *selected)]
+        needs = {"plan":{"result":"success","outputs":{"run":"true","cases":json.dumps(selected)}},
+                 "netns":{"result":"success"}, "desktop":{"result":"success"},
+                 "aosp":{"result":"success","outputs":{"executed":json.dumps(good)}}}
+        self.assertEqual(gate(needs, "pull_request"), [])
+        for bad in ([], good[:-1], good + [good[0]], good + [["capture",0]],
+                    good[:-1] + [["workspace_download",1]], good[:-1] + [["workspace_download",False]]):
+            needs["aosp"]["outputs"]["executed"] = json.dumps(bad)
+            self.assertTrue(gate(needs, "pull_request"), bad)
+        needs["aosp"]["outputs"] = {}
+        self.assertTrue(gate(needs, "pull_request"))
 
 if __name__ == "__main__":
     unittest.main()

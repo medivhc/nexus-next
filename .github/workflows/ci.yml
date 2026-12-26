@@ -613,10 +613,17 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Verify all expected jobs succeeded
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_MAIN_IMPACT_ENABLED: ${{ vars.NEXUS_MAIN_IMPACT_ENABLED == 'true' && 'true' || 'false' }}
+          CI_EXPECTED_SHA: ${{ github.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_PUSH_BEFORE: ${{ github.event.before }}
+          CI_PUSH_AFTER: ${{ github.event.after }}
           CI_PUSH_FORCED: ${{ github.event.forced || false }}
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 tools/ci_gate.py

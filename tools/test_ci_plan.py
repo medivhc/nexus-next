@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ci_gate import check, TEST_SHARDS
+from ci_gate import check, TEST_SHARDS, verify_semantic_plan
 from ci_plan import Plan, classify, changed_files, select_plan
 
 
@@ -257,6 +257,25 @@ class GateTests(unittest.TestCase):
         needs["plan"]["outputs"]["smoke"] = "false"
         needs["smoke"]["result"] = "skipped"
         self.assertTrue(check(needs, "push", True))
+
+    def test_semantic_gate_recomputes_plan_and_checks_endpoint(self):
+        needs = self.make_needs(smoke=True)
+        needs["plan"]["outputs"].update(selection_mode="push_impact", selection_reason="push_endpoint_diff")
+        sha = "b"*40
+        with patch("ci_gate.subprocess.run", return_value=subprocess.CompletedProcess([],0,sha+"\n","")), \
+             patch("ci_gate.select_plan", return_value=("push_impact","push_endpoint_diff",[],Plan(smoke=True),[])) as select:
+            self.assertEqual(verify_semantic_plan(needs, "push", sha, before="a"*40, after=sha, enabled=True), [])
+            self.assertEqual(select.call_args.kwargs["before"], "a"*40)
+            self.assertTrue(verify_semantic_plan(needs,"push","c"*40,after=sha,enabled=True))
+            self.assertTrue(verify_semantic_plan(needs,"push",sha,after="c"*40,enabled=True))
+            needs["plan"]["outputs"]["smoke"] = "false"
+            self.assertTrue(verify_semantic_plan(needs,"push",sha,after=sha,enabled=True))
+        # Valid syntactic mode may still lie about groups/flags; recompute denies.
+        needs = self.make_needs(smoke=True)
+        needs["plan"]["outputs"].update(selection_mode="push_impact", selection_reason="push_endpoint_diff")
+        with patch("ci_gate.subprocess.run", return_value=subprocess.CompletedProcess([],0,sha+"\n","")), \
+             patch("ci_gate.select_plan", return_value=("full_backstop","push_diff_failed",[],Plan(True,True,True,True,True),list(TEST_SHARDS))):
+            self.assertTrue(verify_semantic_plan(needs,"push",sha,after=sha,enabled=True))
 
     def test_failure_or_cancel_fails(self):
         for result in ("failure", "cancelled"):

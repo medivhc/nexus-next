@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import subprocess
 
 from change_plan import changed_files
 from verify_changed import classify_with_dependencies
@@ -70,8 +71,18 @@ def selection(paths, event):
     if any(path in (".github/workflows/product-v1.yml", "tools/product_ci_plan.py",
                     "tools/test_product_ci_plan.py") for path in paths):
         return True, list(ALL_CASES)
-    run = bool(cases) or plan.compat or any(fnmatchcase(path, pat) for path in paths for pat in PRODUCT_PATHS)
+    # Shared/unknown native impact may affect any Android journey. Do not
+    # infer optional cases from a narrow filename list in that situation.
+    if plan.compat:
+        return True, list(ALL_CASES)
+    run = bool(cases) or any(fnmatchcase(path, pat) for path in paths for pat in PRODUCT_PATHS)
     return run, cases if run else []
+
+def validated_cases(raw):
+    cases = json.loads(raw)
+    if not isinstance(cases, list) or any(not isinstance(c, str) or c not in ALL_CASES for c in cases) or len(cases) != len(set(cases)):
+        raise ValueError("invalid Product V1 case selection")
+    return cases
 
 def gate(needs, event):
     errors = []
@@ -82,7 +93,7 @@ def gate(needs, event):
     out = needs["plan"].get("outputs", {})
     run = out.get("run")
     try:
-        cases = json.loads(out.get("cases", ""))
+        cases = validated_cases(out.get("cases", ""))
     except (TypeError, ValueError):
         cases = None
     if run not in ("true", "false") or not isinstance(cases, list) or any(
@@ -97,7 +108,42 @@ def gate(needs, event):
     for job in ("netns", "aosp", "desktop"):
         if needs[job].get("result") != expected:
             errors.append(f"{job}: expected {expected}, got {needs[job].get('result')}")
+    receipt_raw = needs["aosp"].get("outputs", {}).get("executed", "")
+    if run == "true":
+        try:
+            receipt = json.loads(receipt_raw)
+        except (TypeError, ValueError):
+            receipt = None
+        if not isinstance(receipt, list) or any(
+            not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
+            or type(item[1]) is not int for item in receipt
+        ):
+            errors.append("missing/invalid Android executed-case receipt")
+        else:
+            names = [item[0] for item in receipt]
+            if len(names) != len(set(names)) or set(names) != set(ALWAYS_CASES) | set(cases):
+                errors.append("Android receipt missing, duplicate or unexpected case")
+            if any(code != 0 for _, code in receipt):
+                errors.append("Android receipt includes failed case")
+    elif receipt_raw:
+        errors.append("skipped Product V1 unexpectedly reported execution")
     return errors
+
+def verify_selection(needs, event, expected_checkout, base="", head=""):
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_checkout):
+        return ["missing/invalid Product gate checkout SHA"]
+    try:
+        checked = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        if checked != expected_checkout.lower():
+            return ["Product gate checkout does not match event SHA"]
+        paths = changed_files(base, head) if event == "pull_request" else []
+        run, cases = selection(paths, event)
+        out = needs.get("plan", {}).get("outputs", {})
+        if out.get("run") != str(run).lower() or json.loads(out.get("cases", "")) != cases:
+            return ["Product semantic plan mismatch"]
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        return [f"Product plan could not be recomputed: {type(exc).__name__}"]
+    return []
 
 def main():
     parser = argparse.ArgumentParser()
@@ -107,7 +153,10 @@ def main():
     parser.add_argument("--gate", action="store_true")
     args = parser.parse_args()
     if args.gate:
-        errors = gate(json.loads(os.environ["PRODUCT_NEEDS_JSON"]), args.event)
+        needs = json.loads(os.environ["PRODUCT_NEEDS_JSON"])
+        errors = gate(needs, args.event)
+        if not errors:
+            errors.extend(verify_selection(needs, args.event, os.environ.get("PRODUCT_EXPECTED_SHA", ""), args.base, args.head))
         if errors:
             print("; ".join(errors), file=sys.stderr)
             return 1

@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import re
+import subprocess
+
+from ci_plan import select_plan
 
 from ci_shards import SHARD_NAMES
 
@@ -98,12 +102,46 @@ def check(needs: dict, event_name: str = "", main_impact_enabled: bool = False, 
     return errors
 
 
+def verify_semantic_plan(needs: dict, event: str, expected_checkout: str, *, base="", head="",
+                         before="", after="", enabled=False, forced=False) -> list[str]:
+    """Recompute selection on its own checked-out event revision.
+
+    This detects inconsistent PR-controlled planning, not malicious changes to
+    both planner and verifier. Branch protection/review remains required.
+    """
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_checkout):
+        return ["missing/invalid expected event checkout SHA"]
+    try:
+        checked = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+        if checked != expected_checkout.lower():
+            return ["gate checkout does not match triggering event SHA"]
+        if event == "push" and re.fullmatch(r"[0-9a-fA-F]{40}", after) and int(after, 16) != 0 and checked != after.lower():
+            return ["gate checkout does not match push after SHA"]
+        mode, reason, _paths, plan, groups = select_plan(
+            event, base=base, head=head, before=before, after=after, enabled=enabled, forced=forced)
+        out = needs.get("plan", {}).get("outputs", {})
+        expected = {"selection_mode": mode, "selection_reason": reason,
+                    **{key: str(getattr(plan, key)).lower() for key in ("smoke", "full", "compat", "web", "platforms")}}
+        errors = [f"semantic plan mismatch: {key}" for key, value in expected.items() if out.get(key) != value]
+        if json.loads(out.get("groups", "")) != groups:
+            errors.append("semantic plan mismatch: groups")
+        return errors
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        return [f"semantic plan could not be recomputed: {type(exc).__name__}"]
+
+
 def main() -> None:
     needs = json.loads(os.environ["CI_NEEDS_JSON"])
     event = os.environ.get("CI_EVENT_NAME", "")
     enabled = os.environ.get("CI_MAIN_IMPACT_ENABLED", "false") == "true"
     forced = os.environ.get("CI_PUSH_FORCED", "false") == "true"
     errors = check(needs, event, enabled, forced) if event else ["missing CI_EVENT_NAME; cannot verify backstop"]
+    if not errors:
+        errors.extend(verify_semantic_plan(needs, event, os.environ.get("CI_EXPECTED_SHA", ""),
+            base=os.environ.get("CI_BASE_SHA", ""), head=os.environ.get("CI_HEAD_SHA", ""),
+            before=os.environ.get("CI_PUSH_BEFORE", ""), after=os.environ.get("CI_PUSH_AFTER", ""),
+            enabled=enabled, forced=forced))
     if errors:
         print("CI gate FAILED: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)
