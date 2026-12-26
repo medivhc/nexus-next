@@ -88,6 +88,32 @@ class NavigationTests(unittest.TestCase):
                                        container_class="android.widget.ScrollView", direction="down", timeout=3)
         self.assertEqual(len(device.commands), 1)
 
+    def test_hidden_descendant_cannot_borrow_clickable_parent(self):
+        for bounds in ("bad", "[0,100][0,140]", "[0,600][100,640]", "[-100,100][-20,140]"):
+            with self.subTest(bounds=bounds):
+                body = ('<node class="android.widget.Button" clickable="true" enabled="true" bounds="[0,60][320,200]">'
+                        f'<node class="android.widget.TextView" text="saved" content-desc="switch_network" '
+                        f'enabled="true" clickable="false" bounds="{bounds}"/></node>')
+                device = Fake([tree(body=body)])
+                clock = Clock()
+                with patch("android_proxy_e2e.time", clock), self.assertRaises(RuntimeError):
+                    device.wait_scroll_control("hidden", page="连接", content_description="switch_network",
+                                               container_class="android.widget.ScrollView", direction="down", timeout=3)
+
+    def test_disabled_descendant_cannot_borrow_enabled_parent(self):
+        def body(enabled):
+            return ('<node class="android.widget.Button" clickable="true" enabled="true" bounds="[0,60][320,200]">'
+                    '<node class="android.widget.TextView" text="saved" content-desc="switch_network" '
+                    f'enabled="{enabled}" clickable="false" bounds="[-20,100][120,140]"/></node>')
+        device, position = self.run_scroll(
+            [tree(body=body("false")), tree(body=body("true"))],
+            page="连接", content_description="switch_network",
+            container_class="android.widget.ScrollView", direction="down")
+        self.assertEqual(device.commands, [])
+        self.assertEqual(position, (60, 120))
+        self.assertEqual(Emulator.parse_bounds("[-5,-2][10,20]"), (-5, -2, 10, 20))
+        self.assertIsNone(Emulator.parse_bounds("[-5,-2][-5,20]"))
+
     def test_tab_retries_only_after_observed_wrong_page(self):
         device = Fake([tree(), tree(), tree(), tree(page="设备")])
         clock = Clock()

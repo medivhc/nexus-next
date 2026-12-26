@@ -74,6 +74,7 @@ jobs:
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_impact.py' -q
+          python3 -m unittest discover -s tools -p 'test_android_proxy_navigation.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_cache_preflight.py' -q
           bash -n tools/ci_cache_preflight.sh
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q

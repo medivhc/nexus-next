@@ -252,6 +252,14 @@ class Emulator:
             return None
 
     @staticmethod
+    def parse_bounds(value):
+        match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", value or "")
+        if not match:
+            return None
+        x1, y1, x2, y2 = map(int, match.groups())
+        return (x1, y1, x2, y2) if x2 > x1 and y2 > y1 else None
+
+    @staticmethod
     def tree_position(root, text, resource_id=None, content_description=None, pattern=None):
         if root is None:
             return None
@@ -264,11 +272,10 @@ class Emulator:
                 continue
             if content_description and node.get("content-desc") != content_description:
                 continue
-            bounds = re.findall(r"\d+", node.get("bounds", ""))
-            if len(bounds) == 4:
-                x1, y1, x2, y2 = map(int, bounds)
-                if x2 > x1 and y2 > y1:
-                    return (x1 + x2) // 2, (y1 + y2) // 2
+            bounds = Emulator.parse_bounds(node.get("bounds"))
+            if bounds is not None:
+                x1, y1, x2, y2 = bounds
+                return (x1 + x2) // 2, (y1 + y2) // 2
         return None
 
     def text_position(self, text, resource_id=None, content_description=None, pattern=None):
@@ -291,11 +298,11 @@ class Emulator:
             for node in root.iter("node"):
                 if node.get("class") != container_class:
                     continue
-                bounds = re.findall(r"\d+", node.get("bounds", ""))
-                if len(bounds) != 4:
+                bounds = self.parse_bounds(node.get("bounds"))
+                if bounds is None:
                     continue
-                x1, y1, x2, y2 = map(int, bounds)
-                if x2 <= x1 or y2 - y1 < 60:
+                x1, y1, x2, y2 = bounds
+                if y2 - y1 < 60:
                     continue
                 containers.append(((x2 - x1) * (y2 - y1), (x1, y1, x2, y2), node))
             if not containers:
@@ -310,20 +317,31 @@ class Emulator:
                 if (text is not None and node.get("text") != text
                         or content_description is not None and node.get("content-desc") != content_description):
                     continue
-                node_bounds = re.findall(r"\d+", node.get("bounds", ""))
-                if len(node_bounds) == 4:
-                    a, b, c, d = map(int, node_bounds)
-                    visible_match |= min(x2, c) > max(x1, a) and min(y2, d) > max(y1, b)
+                # The label itself must be real, enabled and intersect the
+                # pane. A hidden/disabled child cannot borrow its parent's
+                # clickable bounds and accidentally satisfy acceptance.
+                node_bounds = self.parse_bounds(node.get("bounds"))
+                if node_bounds is None:
+                    continue
+                a, b, c, d = node_bounds
+                a, b, c, d = max(x1, a), max(y1, b), min(x2, c), min(y2, d)
+                if c <= a or d <= b:
+                    continue
+                visible_match = True
+                if node.get("enabled") != "true":
+                    continue
                 target = node
                 while target is not None and target is not pane and target.get("clickable") != "true":
                     target = parents.get(target)
                 if target is None or target is pane or target.get("enabled") != "true":
                     continue
-                bounds = re.findall(r"\d+", target.get("bounds", ""))
-                if len(bounds) != 4:
+                bounds = self.parse_bounds(target.get("bounds"))
+                if bounds is None:
                     continue
-                a, b, c, d = map(int, bounds)
-                a, b, c, d = max(x1, a), max(y1, b), min(x2, c), min(y2, d)
+                # Tap only the intersection of both leaf and ancestor within
+                # the visible pane, never a different area of a large parent.
+                u, v, w, z = bounds
+                a, b, c, d = max(a, u), max(b, v), min(c, w), min(d, z)
                 if c > a and d > b:
                     print(f"通过  {description}（滚动 {len(attempted)} 次）", flush=True)
                     return (a + c) // 2, (b + d) // 2
