@@ -1,0 +1,65 @@
+name: Mesh v2 Proxy RSS vs Mihomo+EasyTier
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/nexus-proxy-core/**"
+      - "crates/nexus-proxy/**"
+      - "tools/proxy_rss_vs_combined_bench.py"
+      - ".github/workflows/mesh-v2-proxy-rss-bench.yml"
+
+jobs:
+  proxy-rss-vs-combined:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mesh-v2-proxy-rss
+
+      - name: Build release proxy_bench
+        run: cargo build --release --locked -p nexus-proxy --bin proxy_bench
+
+      - name: Install Mihomo and EasyTier v2.7.1 baseline binaries
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/mihomo.gz \
+            https://github.com/MetaCubeX/mihomo/releases/download/v1.19.3/mihomo-linux-amd64-v1.19.3.gz
+          gunzip -f /tmp/mihomo.gz
+          sudo install -m 0755 /tmp/mihomo /usr/local/bin/mihomo
+          mihomo -v
+
+          curl -fsSL -o /tmp/easytier.zip \
+            https://github.com/EasyTier/EasyTier/releases/download/v2.7.1/easytier-linux-x86_64-v2.7.1.zip
+          unzip -o /tmp/easytier.zip -d /tmp/easytier
+          sudo install -m 0755 /tmp/easytier/easytier-linux-x86_64/easytier-core /usr/local/bin/easytier-core
+          easytier-core --version
+
+      - name: Run 100k-rule RSS benchmark (nexus-proxy vs mihomo + easytier-core)
+        run: |
+          python3 tools/proxy_rss_vs_combined_bench.py \
+            --proxy-bench-bin target/release/proxy_bench \
+            --mihomo-bin /usr/local/bin/mihomo \
+            --easytier-bin /usr/local/bin/easytier-core \
+            --out target/mesh-v2-proxy-rss-measurements.json \
+            --require
+
+      - name: Evaluate R400 KPI gates and publish scorecard
+        run: |
+          python3 tools/bench_vs_easytier_mihomo.py \
+            --evaluate target/mesh-v2-proxy-rss-measurements.json \
+            --markdown target/mesh-v2-proxy-rss-scorecard.md
+          cat target/mesh-v2-proxy-rss-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-v2-proxy-rss-scorecard
+          path: |
+            target/mesh-v2-proxy-rss-measurements.json
+            target/mesh-v2-proxy-rss-scorecard.md
