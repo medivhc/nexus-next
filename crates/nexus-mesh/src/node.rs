@@ -1145,15 +1145,26 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                     if target_peer == st.keypair.node_id() || addr.port() == 0 {
                         return;
                     }
+                    if !cfg!(feature = "insecure-mesh-lab") && !addr.ip().is_loopback() {
+                        return;
+                    }
                     let Some(target_arc) = st.peers.read().await.get(&target_peer).cloned() else {
                         return;
                     };
                     let mut g = target_arc.lock().await;
+                    if g.session.is_none() {
+                        // 允许已授权骨干通告的端点作为首次直连建连候选；
+                        // 不提前改动 active_path，不干扰当前经骨干的多跳 OSPF 转发。
+                        if g.direct_addr.is_none() || g.pending_init.is_none() {
+                            g.direct_addr = Some(addr);
+                        }
+                        return;
+                    }
                     let needs_probe = g.direct_addr.is_none()
                         || g.last_direct_rx_ms == 0
                         || now.saturating_sub(g.last_direct_rx_ms) > 500;
                     if needs_probe {
-                        // 仅更新直连候选探测，不提前覆盖当前稳定 Relay 路径；收到直连加密包后再切换 active_path。
+                        // 仅发送直连加密探测，不提前覆盖当前稳定 Relay 路径；收到直连加密包后再切换 active_path。
                         let loss_pm = (g.loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u16;
                         if let Some(sess) = g.session.as_mut() {
                             let mut ping = [0u8; 11];
