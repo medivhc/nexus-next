@@ -3,6 +3,7 @@
 import argparse
 import socket
 import socketserver
+import ssl
 import struct
 import threading
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument("--host", required=True)
 p.add_argument("--ready", required=True, type=Path)
+p.add_argument("--tls-dir", required=True, type=Path)
 args = p.parse_args()
 address = socket.inet_aton(args.host)
 
@@ -45,6 +47,14 @@ class DNS(socketserver.BaseRequestHandler):
 class TCP(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(35)
+        mode = getattr(self.server, "tls_mode", None)
+        if mode:
+            print("TLS_ATTEMPT_" + mode, flush=True)
+            try:
+                self.request = self.server.tls_context.wrap_socket(self.request, server_side=True)
+            except (ssl.SSLError, OSError):
+                print("TLS_REJECT_" + mode, flush=True)
+                return
         operation = self.request.recv(1)
         if operation == b"G":
             # Android NetworkMonitor must really reach this endpoint. A bounded
@@ -77,7 +87,8 @@ class TCP(socketserver.BaseRequestHandler):
             except OSError:
                 pass
     def pinned(self, operation):
-        print("HTTP_FIXTURE_" + operation.decode("ascii"), flush=True)
+        mode = getattr(self.server, "tls_mode", None)
+        print(("TLS_FIXTURE_" + mode + "_" if mode else "HTTP_FIXTURE_") + operation.decode("ascii"), flush=True)
         body = bytes((i * 31 + 7) & 255 for i in range(32768))
         header = b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n"
         if operation == b"R":
@@ -103,7 +114,10 @@ class TCP(socketserver.BaseRequestHandler):
                 # Wait until Wi-Fi is disabled during the staged download.
                 self.request.recv(1)
             else:
-                self.request.shutdown(socket.SHUT_WR)
+                if mode:
+                    self.request.unwrap().close()
+                else:
+                    self.request.shutdown(socket.SHUT_WR)
         except OSError:
             # Negative response tests intentionally close as soon as framing is rejected.
             pass
@@ -112,6 +126,15 @@ with socketserver.ThreadingUDPServer((args.host, 53), DNS) as dns, \
      socketserver.ThreadingTCPServer((args.host, 0), TCP) as tcp:
     threading.Thread(target=dns.serve_forever, daemon=True).start()
     # Host process runs with elevated bind privilege; keep the ready file readable.
-    args.ready.write_text(str(tcp.server_address[1]))
+    tls_servers = []
+    for mode in ("GOOD", "WRONG_HOST", "UNTRUSTED"):
+        server = socketserver.ThreadingTCPServer((args.host, 0), TCP)
+        server.tls_mode = mode
+        server.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        server.tls_context.load_cert_chain(args.tls_dir / (mode + ".pem"), args.tls_dir / (mode + ".key"))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        tls_servers.append(server)
+    args.ready.write_text(" ".join(str(server.server_address[1]) for server in [tcp] + tls_servers))
     args.ready.chmod(0o644)
     tcp.serve_forever()

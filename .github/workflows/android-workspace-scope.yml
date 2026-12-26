@@ -46,7 +46,19 @@ jobs:
           if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
           adb="$ANDROID_HOME/platform-tools/adb"
           # Host-only synthetic DNS and TCP server, no external download.
-          sudo python3 -u tools/android_scope_fixture.py --host "$host" --ready "$PWD/target/scope/ready" > target/scope/fixture.log 2>&1 &
+          mkdir -m 700 target/scope/tls
+          tlsdir="$PWD/target/scope/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=DisposableScopeCA -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$tlsdir/ca.key" -out "$tlsdir/ca.pem" 2>/dev/null
+          for mode in GOOD WRONG_HOST; do
+            name=scope-fixture.test
+            if test "$mode" = WRONG_HOST; then name=wrong-fixture.test; fi
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout "$tlsdir/$mode.key" -out "$tlsdir/$mode.csr" 2>/dev/null
+            printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' "$name" > "$tlsdir/$mode.ext"
+            openssl x509 -req -days 1 -in "$tlsdir/$mode.csr" -CA "$tlsdir/ca.pem" -CAkey "$tlsdir/ca.key" -CAcreateserial -extfile "$tlsdir/$mode.ext" -out "$tlsdir/$mode.pem" 2>/dev/null
+          done
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=scope-fixture.test -addext 'subjectAltName=DNS:scope-fixture.test' -keyout "$tlsdir/UNTRUSTED.key" -out "$tlsdir/UNTRUSTED.pem" 2>/dev/null
+          tls_ca=$(openssl x509 -in "$tlsdir/ca.pem" -outform DER | base64 -w0)
+          sudo python3 -u tools/android_scope_fixture.py --host "$host" --tls-dir "$tlsdir" --ready "$PWD/target/scope/ready" > target/scope/fixture.log 2>&1 &
           fixture_pid=$!
           emulator_pid=
           cleanup() {
@@ -64,7 +76,7 @@ jobs:
           trap cleanup EXIT
           for i in $(seq 1 50); do test -s target/scope/ready && break; sleep .2; done
           test -s target/scope/ready || { cat target/scope/fixture.log; exit 1; }
-          port=$(cat target/scope/ready)
+          read -r port tls_port bad_host_port untrusted_port < <(cat target/scope/ready; echo)
           accel=()
           if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
             export ANDROID_I_WANT_MY_TCG=yes
@@ -96,12 +108,18 @@ jobs:
           grep -Fxq VALIDATION_FIXTURE_HTTP_204 target/scope/fixture.log || { echo 'NOT_RUN: Android NetworkMonitor did not reach controlled validation endpoint'; exit 1; }
           "$adb" -s emulator-5554 install target/scope/test.apk
           "$adb" -s emulator-5554 shell appops set link.bewith.nexus.scopeprobe ACTIVATE_VPN allow
-          "$adb" -s emulator-5554 shell am instrument -w -e host scope-fixture.test -e route "$host" -e port "$port" link.bewith.nexus.scopeprobe/link.bewith.nexus.ScopeProbe | tee target/scope/instrument.log
+          "$adb" -s emulator-5554 shell am instrument -w -e host scope-fixture.test -e route "$host" -e port "$port" -e tlsPort "$tls_port" -e wrongHostPort "$bad_host_port" -e untrustedPort "$untrusted_port" -e tlsCa "$tls_ca" link.bewith.nexus.scopeprobe/link.bewith.nexus.ScopeProbe | tee target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: scope_probe=PASS' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: pinned_delivery=PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: pinned_http=PASS: redirect, duplicate length, transfer encoding, excess and truncation denied' target/scope/instrument.log
           test "$(grep -c '^HTTP_FIXTURE_P$' target/scope/fixture.log)" -eq 2
-          for op in C L R D T E S; do test "$(grep -c "^HTTP_FIXTURE_${op}$" target/scope/fixture.log)" -eq 1; done
+          for op in C R D T E S; do test "$(grep -c "^HTTP_FIXTURE_${op}$" target/scope/fixture.log)" -eq 1; done
+          grep -Fxq 'INSTRUMENTATION_RESULT: pinned_tls=PASS: trusted CA and hostname, untrusted and wrong-host denial, verified bytes and loss' target/scope/instrument.log
+          for op in P C L; do test "$(grep -c "^TLS_FIXTURE_GOOD_${op}$" target/scope/fixture.log)" -eq 1; done
+          for mode in WRONG_HOST UNTRUSTED; do
+            test "$(grep -c "^TLS_ATTEMPT_${mode}$" target/scope/fixture.log)" -eq 1
+            ! grep -q "^TLS_FIXTURE_${mode}_" target/scope/fixture.log
+          done
           grep -Fxq DNS_FIXTURE_A target/scope/fixture.log
           test "$(grep -c '^TCP_FIXTURE_Q$' target/scope/fixture.log)" -eq 1
       - name: Save non-secret fixture evidence

@@ -12,6 +12,9 @@ import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 
 /** Disposable test-only HTTP/1.1 subset; never a general HTTP or TLS client. */
 final class PinnedFixtureDelivery {
@@ -43,6 +46,12 @@ final class PinnedFixtureDelivery {
     static void deliver(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
                         String task, String host, int port, int allowedPort, File destination,
                         int length, byte[] expected, int operation, Checkpoint checkpoint) throws IOException {
+        deliver(scope, grant, task, host, port, allowedPort, destination, length, expected, operation, checkpoint, null);
+    }
+
+    static void deliver(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
+                        String task, String host, int port, int allowedPort, File destination,
+                        int length, byte[] expected, int operation, Checkpoint checkpoint, SSLContext tls) throws IOException {
         // The trusted instrumentation caller supplies the sole fixture endpoint.
         // The operation chooses a fixed test route; no remote URL or caller-supplied headers.
         if (!TASK.equals(task) || !HOST.equals(host) || port != allowedPort || port <= 0
@@ -57,8 +66,20 @@ final class PinnedFixtureDelivery {
             MessageDigest actual = sha256();
             try (WorkspaceNetworkScope.Connection connection = scope.connect(grant, host, port, LIMIT_MS);
                  FileOutputStream output = new FileOutputStream(temporary)) {
-                Socket socket = connection.socket();
+                Socket raw = connection.socket();
                 check(scope, grant, task, deadline);
+                // Wrap only the already authorized and bound socket. The tracked raw socket
+                // remains owned by the scope and is closed on network loss.
+                try (Socket socket = tls == null ? raw : tls.getSocketFactory().createSocket(raw, host, port, true)) {
+                if (tls != null) {
+                    SSLSocket secure = (SSLSocket)socket;
+                    SSLParameters parameters = secure.getSSLParameters();
+                    parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                    secure.setSSLParameters(parameters);
+                    secure.setSoTimeout((int)Math.max(1, deadline - SystemClock.elapsedRealtime()));
+                    secure.startHandshake();
+                    check(scope, grant, task, deadline);
+                }
                 String request = "GET /pinned/" + (char)operation + " HTTP/1.1\r\nHost: "
                         + HOST + ":" + allowedPort + "\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n";
                 socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
@@ -111,6 +132,7 @@ final class PinnedFixtureDelivery {
                         }
                         Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
                     }
+                }
                 }
             }
         } finally {
