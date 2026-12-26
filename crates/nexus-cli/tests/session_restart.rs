@@ -229,25 +229,48 @@ scenario! {
         assert_eq!(unknown.job.status,JobStatus::Failed);
         assert_eq!(unknown.job.error.unwrap().code,"outcome_unknown");
         // Submit a different job while the target is still truly offline.
-        let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(worker_job)) =
-            authority_ctl(&w,"owner",submit("fixture-autonomous")).await else {panic!("worker receipt")};
-        assert_eq!(worker_job.job.status, JobStatus::Queued);
-        assert_eq!(worker_job.job.attempts,0);
+        let authority_id = authority.to_string();
+        let target_id = target.to_string();
+        let owner_submit = |key| ["job", "authority", "submit", "--authority",
+            authority_id.as_str(), "--target", target_id.as_str(), "--capability", "echo",
+            "--idempotency-key", key, "--input", "isolated-echo"];
+        let queued_out = w.cli("owner", &owner_submit("fixture-autonomous")).await;
+        assert_eq!(queued_out.code, 0, "owner submit failed: {}", queued_out.stderr);
+        let worker_job: serde_json::Value = serde_json::from_str(&queued_out.stdout).unwrap();
+        assert_eq!(worker_job["job"]["status"], "queued");
+        assert_eq!(worker_job["job"]["attempts"], 0);
+        assert_eq!(worker_job["authority"], serde_json::to_value(authority).unwrap());
+        assert_eq!(worker_job["target"], serde_json::to_value(target).unwrap());
+        let worker_job_id = worker_job["job"]["id"].as_str().unwrap().to_owned();
+        // Retransmit an identical submit: the authority returns the same task.
+        let retry = w.cli("owner", &owner_submit("fixture-autonomous")).await;
+        assert_eq!(retry.code, 0);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&retry.stdout).unwrap(), worker_job);
+        // Cancellation through the real owner CLI must survive target downtime.
+        let cancel_submit = w.cli("owner", &owner_submit("fixture-canceled")).await;
+        assert_eq!(cancel_submit.code, 0);
+        let canceled: serde_json::Value = serde_json::from_str(&cancel_submit.stdout).unwrap();
+        let canceled_id = canceled["job"]["id"].as_str().unwrap();
+        let cancel_out = w.cli("owner", &["job","authority","cancel","--authority",&authority_id,canceled_id]).await;
+        assert_eq!(cancel_out.code,0,"cancel failed: {}",cancel_out.stderr);
+        let cancel_status = w.cli("owner", &["job","authority","status","--authority",&authority_id,canceled_id]).await;
+        assert_eq!(cancel_status.code,0);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&cancel_status.stdout).unwrap()["job"]["status"],"canceled");
         // Third deliberate kill of target also activates the startup backoff.
         w.restart_with_ready_timeout("target", &daemon_args, Duration::from_secs(45)).await;
         w.wait_for_peer_status("target", "authority", Duration::from_secs(20)).await;
         // This time a real native CLI process, not the test driver, claims and completes.
         let root_id = NodeId(root.0).to_string();
-        let authority_id = authority.to_string();
-        let target_id = target.to_string();
         let worker_output = w.cli("target", &["job", "work-authority-echo", "--root", &root_id,
             "--authority", &authority_id, "--target", &target_id, "--once"]).await;
         assert_eq!(worker_output.code, 0, "worker failed: {}", worker_output.stderr);
-        let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(worker_done)) =
-            authority_ctl(&w,"owner",status(worker_job.job.id.clone())).await else {panic!("worker result")};
-        assert_eq!(worker_done.job.status, JobStatus::Succeeded);
-        assert_eq!(worker_done.job.attempts,1);
-        assert_eq!(worker_done.job.result,Some(b"isolated-echo".to_vec()));
+        let worker_status = w.cli("owner", &["job","authority","status","--authority",&authority_id,&worker_job_id,"--result"]).await;
+        assert_eq!(worker_status.code,0,"owner status failed: {}",worker_status.stderr);
+        let worker_done: serde_json::Value = serde_json::from_str(&worker_status.stdout).unwrap();
+        assert_eq!(worker_done["job"]["id"],worker_job_id);
+        assert_eq!(worker_done["job"]["status"],"succeeded");
+        assert_eq!(worker_done["job"]["attempts"],1);
+        assert_eq!(worker_done["job"]["result_text"],"isolated-echo");
         let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(still_unknown)) =
             authority_ctl(&w,"owner",status(second.job.id.clone())).await else {panic!("unknown result")};
         assert_eq!(still_unknown,unknown);

@@ -97,6 +97,11 @@ pub enum JobCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Explicit experimental Task Authority owner interface (native Device only).
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCmd,
+    },
     /// Experimental pinned Task Authority worker; only the pure echo capability is supported.
     WorkAuthorityEcho {
         /// Exact enrolled network root public key (full ID)
@@ -128,6 +133,42 @@ pub enum JobCmd {
         once: bool,
         #[arg(last = true, required = true, value_name = "命令")]
         command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuthorityCmd {
+    /// Submit to an explicitly identified Task Authority (the target may be offline).
+    Submit {
+        #[arg(long)]
+        authority: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        capability: String,
+        #[arg(long)]
+        idempotency_key: String,
+        #[arg(long, default_value = "24h")]
+        ttl: String,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long, conflicts_with = "input")]
+        input_file: Option<PathBuf>,
+    },
+    /// Read the owner's receipt by exact authority and task ID.
+    Status {
+        #[arg(long)]
+        authority: String,
+        job_id: String,
+        /// Include the result as base64 (and text if UTF-8).
+        #[arg(long)]
+        result: bool,
+    },
+    /// Cancel an owned task by exact authority and task ID.
+    Cancel {
+        #[arg(long)]
+        authority: String,
+        job_id: String,
     },
 }
 
@@ -294,8 +335,102 @@ async fn keep_lease<C: Ctl>(ctl: &C, job: &Job, worker: &str, lease_ms: u64, mut
     }
 }
 
+fn authority_receipt_json(receipt: &nexus_core_proto::task_authority::Receipt, with_result: bool) -> Value {
+    json!({"schema": "nexus.task-authority.receipt.v1", "authority": receipt.authority,
+        "target": receipt.target, "job": job_json(&receipt.job, with_result)})
+}
+
+async fn run_authority<C: Ctl, R: AsyncRead + Unpin, K: Sink>(
+    cmd: &AuthorityCmd, ctl: &C, stdin: &mut R, sink: &mut K,
+) -> i32 {
+    use nexus_core_proto::{NodeId, job::{MAX_INPUT_BYTES, MAX_IDEMPOTENCY_KEY_CHARS, MAX_NAME_CHARS, MIN_TTL_MS, MAX_TTL_MS}};
+    use nexus_core_proto::task_authority::{OwnerReply, OwnerRequest};
+    let authority = match cmd {
+        AuthorityCmd::Submit { authority, .. } | AuthorityCmd::Status { authority, .. }
+        | AuthorityCmd::Cancel { authority, .. } => authority.parse::<NodeId>(),
+    };
+    let Ok(authority) = authority else {
+        return fail(sink, EXIT_USAGE, "usage", "必须指定完整有效的 authority ID");
+    };
+    let request = match cmd {
+        AuthorityCmd::Submit { target, capability, idempotency_key, ttl, input, input_file, .. } => {
+            let Ok(target) = target.parse::<NodeId>() else {
+                return fail(sink, EXIT_USAGE, "usage", "必须指定完整有效的 target ID");
+            };
+            if capability.is_empty() || capability.len() > MAX_NAME_CHARS
+                || !capability.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || idempotency_key.is_empty() || idempotency_key.chars().count() > MAX_IDEMPOTENCY_KEY_CHARS
+            {
+                return fail(sink, EXIT_USAGE, "usage", "能力或幂等键格式无效");
+            }
+            let Some(ttl_ms) = parse_ttl(ttl).filter(|ms| (MIN_TTL_MS..=MAX_TTL_MS).contains(ms)) else {
+                return fail(sink, EXIT_USAGE, "usage", "任务有效期超出允许范围");
+            };
+            let data = match (input, input_file) {
+                (Some(text), None) => Ok(text.as_bytes().to_vec()),
+                (None, Some(path)) => {
+                    use std::io::Read;
+                    (|| {
+                        let file = std::fs::File::open(path)?;
+                        if !file.metadata()?.is_file() {
+                            return Err(std::io::Error::other("not a regular file"));
+                        }
+                        let mut data = Vec::new();
+                        file.take((MAX_INPUT_BYTES + 1) as u64).read_to_end(&mut data)?;
+                        Ok(data)
+                    })()
+                }
+                (None, None) => read_bounded(stdin, MAX_INPUT_BYTES, true).await,
+                _ => return fail(sink, EXIT_USAGE, "usage", "--input 与 --input-file 不能一起使用"),
+            };
+            let data = match data {
+                Ok(bytes) if bytes.len() <= MAX_INPUT_BYTES => bytes,
+                _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "输入无法读取或超过上限"),
+            };
+            OwnerRequest::Submit { target, capability: capability.clone(), input: data, key: idempotency_key.clone(), ttl_ms }
+        }
+        AuthorityCmd::Status { job_id, .. } | AuthorityCmd::Cancel { job_id, .. } => {
+            if job_id.is_empty() || job_id.len() > MAX_NAME_CHARS {
+                return fail(sink, EXIT_USAGE, "usage", "任务 ID 无效");
+            }
+            if matches!(cmd, AuthorityCmd::Status { .. }) { OwnerRequest::Status { id: job_id.clone() } }
+            else { OwnerRequest::Cancel { id: job_id.clone() } }
+        }
+    };
+    // Device-only native IPC and authenticated roster lookup. The existing owner
+    // variant lacks an explicit root pin; never fake it or change wire layout.
+    let response = tokio::time::timeout(Duration::from_secs(30), call(ctl,
+        CtlRequest::TaskAuthorityOwner { authority, request: request.clone() })).await;
+    let reply = match response {
+        Ok(Ok(CtlResponse::TaskAuthorityOwner(reply))) => reply,
+        Ok(Ok(CtlResponse::Error(e))) => return fail_wire(sink, &e),
+        _ => return fail(sink, EXIT_INTERNAL, "outcome_unknown", "Authority 回执未确认；使用原幂等键查询或重试，不降级"),
+    };
+    match (&request, reply) {
+        (OwnerRequest::Submit { target, capability, input, key, .. }, OwnerReply::Receipt(receipt))
+            if receipt.authority == authority && receipt.target == *target
+                && !receipt.job.id.is_empty() && receipt.job.capability == *capability
+                && receipt.job.idempotency_key.as_deref() == Some(key.as_str()) && receipt.job.input == *input => {
+            sink.out(format!("{}\n", authority_receipt_json(&receipt, false)).as_bytes());
+            0
+        }
+        (OwnerRequest::Status { id }, OwnerReply::Receipt(receipt))
+            if receipt.authority == authority && receipt.job.id == *id => {
+            let include = matches!(cmd, AuthorityCmd::Status { result: true, .. });
+            sink.out(format!("{}\n", authority_receipt_json(&receipt, include)).as_bytes());
+            0
+        }
+        (OwnerRequest::Cancel { id }, OwnerReply::Canceled) => {
+            sink.out(format!("{}\n", json!({"schema":"nexus.task-authority.cancel.v1","authority":authority,"id":id,"canceled":true})).as_bytes());
+            0
+        }
+        _ => fail(sink, EXIT_INTERNAL, "invalid_receipt", "Authority 回执不匹配；请查询原任务，不降级"),
+    }
+}
+
 pub async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &JobCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     match cmd {
+        JobCmd::Authority { command } => Box::pin(run_authority(command, ctl, stdin, sink)).await,
         JobCmd::Submit { target, input, input_file, idempotency_key, ttl, wait, poll_interval, json } => {
             let Some(ttl_ms) = parse_ttl(ttl) else {
                 return fail(sink, EXIT_USAGE, "usage", &format!("--ttl 的格式应为 数字加单位（s、m、h、d），例如 1h：{ttl}"));
@@ -716,6 +851,45 @@ mod fenced_worker_tests {
         let code = run(&cmd, &ctl, &mut tokio::io::empty(), &mut sink).await;
         assert!(ctl.replies.borrow().is_empty());
         (code, sink, ctl.requests.into_inner())
+    }
+
+    #[tokio::test]
+    async fn authority_owner_typed_submit_and_bounded_input() {
+        use nexus_core_proto::{NodeId, task_authority::{OwnerReply, OwnerRequest, Receipt}};
+        let authority = NodeId([2;32]);
+        let target = NodeId([1;32]);
+        let cmd = |input| JobCmd::Authority { command: AuthorityCmd::Submit {
+            authority: authority.to_string(), target: target.to_string(), capability: "echo".into(),
+            idempotency_key: "stable".into(), ttl: "24h".into(), input: Some(input), input_file: None,
+        }};
+        let reply = |target| CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(Box::new(Receipt {
+            authority, target, job: Job::new("id".into(), "echo".into(), "owner".into(),
+                b"payload".to_vec(), Some("stable".into()), Timestamp(1000), DEFAULT_TTL_MS).unwrap(),
+        })));
+        for (input, replies, count, ok) in [
+            ("payload".into(), vec![Some(reply(target))], 1, true),
+            ("payload".into(), vec![Some(reply(NodeId([4;32])))], 1, false),
+            ("payload".into(), vec![None], 1, false),
+            ("x".repeat(nexus_core_proto::job::MAX_INPUT_BYTES+1), vec![], 0, false),
+        ] {
+            let ctl = Replies { replies: RefCell::new(replies.into()), requests: RefCell::new(Vec::new()) };
+            let mut sink = Captured::default();
+            let code = run(&cmd(input), &ctl, &mut tokio::io::empty(), &mut sink).await;
+            assert_eq!(code == 0, ok);
+            let req = ctl.requests.borrow();
+            assert_eq!(req.len(), count);
+            if count > 0 {
+                assert!(matches!(&req[0], CtlRequest::TaskAuthorityOwner { authority: a,
+                    request: OwnerRequest::Submit { target: t, key, input, .. } }
+                    if *a == authority && *t == target && key == "stable" && input.as_slice() == b"payload"));
+            }
+            assert_eq!(!sink.stdout.is_empty(), ok);
+            if ok {
+                let v: Value = serde_json::from_slice(&sink.stdout).unwrap();
+                assert_eq!(v["job"]["id"], "id");
+                assert!(v["job"].get("input").is_none());
+            }
+        }
     }
 
     #[tokio::test]
