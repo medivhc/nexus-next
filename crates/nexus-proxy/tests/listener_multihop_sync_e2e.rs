@@ -569,5 +569,267 @@ async fn signed_policy_sync_hot_reloads_live_listener_and_rejects_tamper_rollbac
         http_connect_status_and_echo(engine.listen_addr(), "127.0.0.1", target.port(), b"v2").await;
     assert!(s_still_v2.contains("403"));
 
+    // A correctly signed but malformed next revision must not replace the
+    // active rejection with DIRECT, nor consume that revision on failure.
+    for malformed_rule in [
+        SyncedRule {
+            kind: "IP-CIDR".to_string(),
+            pattern: "invalid-cidr".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: true,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "()".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "example.invalid,DIRECT".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN,example.invalid,DIRECT))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN,))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN,example.invalid),)".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((OR,((DOMAIN,example.invalid))))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DST-PORT".to_string(),
+            pattern: "443-1".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "AND".to_string(),
+            pattern: "((DOMAIN,example.invalid),(DST-PORT,443-1))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "RULE-SET".to_string(),
+            pattern: "ads".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "GEOIP".to_string(),
+            pattern: "JP".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "GEOSITE".to_string(),
+            pattern: "ads".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "SRC-IP-CIDR".to_string(),
+            pattern: "127.0.0.1/32".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "PROCESS-NAME".to_string(),
+            pattern: "browser".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "APP-PACKAGE".to_string(),
+            pattern: "example.app".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NETWORK".to_string(),
+            pattern: "udp".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((GEOIP,JP))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((RULE-SET,ads))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "AND".to_string(),
+            pattern: "((DOMAIN,example.invalid),(APP-PACKAGE,example.app))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN-REGEX".to_string(),
+            pattern: "[ab]\\.example\\.com$".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "NOT".to_string(),
+            pattern: "((DOMAIN-REGEX,[ab]\\.example\\.com$))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: ".".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN-SUFFIX".to_string(),
+            pattern: ".".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "example..invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN-SUFFIX".to_string(),
+            pattern: "example.invalid..".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: ".example.invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN-SUFFIX".to_string(),
+            pattern: "example. .invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "OR".to_string(),
+            pattern: "((DOMAIN-SUFFIX,.))".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "*.example.invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "-example.invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN-SUFFIX".to_string(),
+            pattern: "example-.invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "例子.invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.invalid".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.z".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+    ] {
+        let mut malformed = signed2.snapshot.clone();
+        malformed.revision = 3;
+        malformed.proxy_rules = vec![malformed_rule];
+        let signed_bad = SignedPolicyEnvelope::sign(malformed, &signer).unwrap();
+        assert_eq!(engine.apply_signed_policy(&signed_bad).await.unwrap_err(),
+                   SyncError::InvalidPolicy);
+        assert_eq!(engine.synced_policy_revision().await, 2);
+        let (status, _) = http_connect_status_and_echo(
+            engine.listen_addr(), "127.0.0.1", target.port(), b"still-v2",
+        ).await;
+        assert!(status.contains("403"));
+    }
+    let mut corrected = signed2.snapshot.clone();
+    corrected.revision = 3;
+    // Positive control: an unambiguous logical rule really rejects the
+    // same local target after the corrected revision is accepted.
+    corrected.proxy_rules = vec![
+        SyncedRule {
+            kind: "AND".to_string(),
+            pattern: format!("((IP-CIDR,127.0.0.1/32),(DST-PORT,{}),(NETWORK,tcp))", target.port()),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "DOMAIN".to_string(),
+            pattern: "LOCALHOST.".to_string(),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+        SyncedRule {
+            kind: "AND".to_string(),
+            pattern: format!("((DOMAIN-SUFFIX,LOGICAL.LOCALHOST.),(DST-PORT,{}))", target.port()),
+            action: "REJECT".to_string(),
+            no_resolve: false,
+        },
+    ];
+    let signed3 = SignedPolicyEnvelope::sign(corrected, &signer).unwrap();
+    engine.apply_signed_policy(&signed3).await.unwrap();
+    assert_eq!(engine.synced_policy_revision().await, 3);
+    let (status, _) = http_connect_status_and_echo(
+        engine.listen_addr(), "127.0.0.1", target.port(), b"now-v3",
+    ).await;
+    assert!(status.contains("403"));
+
+    // Both indexed exact and logical suffix matchers must enforce the
+    // signed trailing-dot FQDN, including on an ordinary (non-dot) request.
+    for host in ["localhost", "localhost.",
+                 "a.logical.localhost", "a.logical.localhost."] {
+        let (status, _) = http_connect_status_and_echo(
+            engine.listen_addr(), host, target.port(), b"",
+        ).await;
+        assert!(status.contains("403"), "signed FQDN rule did not reject: {status}");
+    }
+
     Ok(())
 }
