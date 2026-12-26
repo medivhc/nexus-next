@@ -790,6 +790,11 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
         }
     }
 
+    // 公网骨干节点每 ~500ms/1s 向已建连邻居交换彼此观测到的公网反射 UDP 端点，触发双向加密直连打洞（R403）。
+    if st.cfg.public_backbone && round.is_multiple_of(5) {
+        broadcast_peer_endpoints(st).await;
+    }
+
     // 若配置了 status_file，每 1 秒刷新 JSON 状态文件
     if round.is_multiple_of(5) {
         if let Some(ref path) = st.cfg.status_file {
@@ -860,6 +865,52 @@ async fn flood_signed_lsa_to_peers(
             if let Ok(pkt) = sess.seal_packet(FrameType::Control, 0, None, &ctrl_bytes) {
                 drop(g);
                 let _ = send_bytes_to_peer(st, pid, path, direct, &pkt).await;
+            }
+        }
+    }
+}
+
+/// 由 `public_backbone` 节点向已建连的每对节点交换对方观测到的 UDP 源地址（R403 反射端点交换）。
+async fn broadcast_peer_endpoints(st: &SharedState) {
+    let peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = st
+        .peers
+        .read()
+        .await
+        .iter()
+        .map(|(&id, p)| (id, Arc::clone(p)))
+        .collect();
+    let mut observed: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(peers.len());
+    for (id, p) in &peers {
+        let g = p.lock().await;
+        if g.session.is_some() {
+            if let Some(addr) = g.direct_addr {
+                observed.push((*id, addr));
+            }
+        }
+    }
+    if observed.len() < 2 {
+        return;
+    }
+    for (dst_id, dst_arc) in peers {
+        for &(other_id, other_addr) in &observed {
+            if other_id == dst_id {
+                continue;
+            }
+            let Ok(ctrl_bytes) = (ControlEnvelope::PeerEndpoint {
+                peer: other_id,
+                addr: other_addr,
+            })
+            .encode() else {
+                continue;
+            };
+            let mut g = dst_arc.lock().await;
+            let path = g.active_path;
+            let direct = g.direct_addr;
+            if let Some(sess) = g.session.as_mut() {
+                if let Ok(pkt) = sess.seal_packet(FrameType::Control, 0, None, &ctrl_bytes) {
+                    drop(g);
+                    let _ = send_bytes_to_peer(st, dst_id, path, direct, &pkt).await;
+                }
             }
         }
     }
@@ -1054,38 +1105,70 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             }
         }
         FrameType::Control => {
-            if let Ok(ControlEnvelope::SignedLsa {
-                lsa,
-                sig_lo,
-                sig_hi,
-            }) = ControlEnvelope::decode(&payload)
-            {
-                if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
-                    return;
+            match ControlEnvelope::decode(&payload) {
+                Ok(ControlEnvelope::SignedLsa {
+                    lsa,
+                    sig_lo,
+                    sig_hi,
+                }) => {
+                    if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
+                        return;
+                    }
+                    let last_seq = st.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                    if !check_lsa_seq_safe(last_seq, lsa.seq) {
+                        return;
+                    }
+                    let should_flood = st.lsdb.write().await.apply_lsa(lsa.clone());
+                    if should_flood {
+                        st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                    }
+                    let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
+                    let rlen = new_rt.routes.len();
+                    *st.routing.write().await = new_rt;
+                    if st.expected_routes > 0 && rlen >= st.expected_routes {
+                        let elapsed = now_ms().saturating_sub(st.started_at_ms).max(1);
+                        let _ = st.metrics.ospf_converged_ms.compare_exchange(
+                            0,
+                            elapsed,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    if should_flood && st.cfg.role == NodeRole::Router {
+                        flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, Some(peer_id)).await;
+                    }
                 }
-                let last_seq = st.last_lsa_seq.read().await.get(&lsa.origin).copied();
-                if !check_lsa_seq_safe(last_seq, lsa.seq) {
-                    return;
+                Ok(ControlEnvelope::PeerEndpoint {
+                    peer: target_peer,
+                    addr,
+                }) => {
+                    if target_peer == st.keypair.node_id() || addr.port() == 0 {
+                        return;
+                    }
+                    let Some(target_arc) = st.peers.read().await.get(&target_peer).cloned() else {
+                        return;
+                    };
+                    let mut g = target_arc.lock().await;
+                    let needs_probe = g.direct_addr.is_none()
+                        || g.last_direct_rx_ms == 0
+                        || now.saturating_sub(g.last_direct_rx_ms) > 500;
+                    if needs_probe {
+                        // 仅更新直连候选探测，不提前覆盖当前稳定 Relay 路径；收到直连加密包后再切换 active_path。
+                        let loss_pm = (g.loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u16;
+                        if let Some(sess) = g.session.as_mut() {
+                            let mut ping = [0u8; 11];
+                            ping[0] = PING_KIND;
+                            ping[1..9].copy_from_slice(&now.to_be_bytes());
+                            ping[9..11].copy_from_slice(&loss_pm.to_be_bytes());
+                            if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &ping)
+                            {
+                                drop(g);
+                                let _ = st.udp_socket.send_to(&pkt, addr).await;
+                            }
+                        }
+                    }
                 }
-                let should_flood = st.lsdb.write().await.apply_lsa(lsa.clone());
-                if should_flood {
-                    st.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
-                }
-                let new_rt = Arc::new(st.lsdb.read().await.compute_routing_table());
-                let rlen = new_rt.routes.len();
-                *st.routing.write().await = new_rt;
-                if st.expected_routes > 0 && rlen >= st.expected_routes {
-                    let elapsed = now_ms().saturating_sub(st.started_at_ms).max(1);
-                    let _ = st.metrics.ospf_converged_ms.compare_exchange(
-                        0,
-                        elapsed,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-                if should_flood && st.cfg.role == NodeRole::Router {
-                    flood_signed_lsa_to_peers(st, &lsa, sig_lo, sig_hi, Some(peer_id)).await;
-                }
+                _ => {}
             }
         }
         FrameType::Keepalive if payload.len() >= 9 => {

@@ -96,6 +96,11 @@ pub enum ControlEnvelope {
     },
     /// 向新接入邻居请求其已知全量 LSA 摘要。
     SyncRequest,
+    /// 由 `public_backbone` 节点在加密控制面内向已建连对等端通告观测到的公网反射 UDP 端点（R403 NAT 打洞）。
+    PeerEndpoint {
+        peer: NodeId,
+        addr: std::net::SocketAddr,
+    },
 }
 
 impl ControlEnvelope {
@@ -309,6 +314,7 @@ impl OspfControlPlane {
                 }
                 Ok(false)
             }
+            ControlEnvelope::PeerEndpoint { .. } => Ok(false),
         }
     }
 
