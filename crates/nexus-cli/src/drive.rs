@@ -808,7 +808,7 @@ pub async fn download_private<C: Ctl>(ctl: &C, root: &Path, job: &str, path: &st
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use delivery::{PrivateSourceRequest, PrivateStreamSource};
+pub use delivery::{PrivateSourceIdentity, PrivateSourceRequest, PrivateStreamSource};
 
 /// Native integration seam for a trusted in-process scoped source. This is not
 /// an authenticated source mapping or a user-facing Android download API.

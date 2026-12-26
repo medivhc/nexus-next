@@ -211,16 +211,41 @@ try {
   const guest = await newPage(desktopOpts);
   await guest.page.goto(share.url);
   await guest.page.waitForSelector("#share-body .share-xterm .xterm-rows", { timeout: 30000 });
+  // The xterm DOM is created before watch_terminal attaches asynchronously.
+  // Prove the guest really attached (and received output), otherwise clients===1
+  // below can be satisfied by the phone before the guest's late attach.
+  await guest.page.waitForSelector("#share-body .share-term-state:has-text('已连接（只读）')", { timeout: 20000 });
+  await waitFor("访客已作为第二个客户端附着", () => sessionsOf().find((s) => s.name === "main")?.clients === 2, 20000);
+  // A connected label can follow an empty Restore. Prove the attached guest
+  // receives fresh terminal output from the phone, not merely a pre-created DOM.
+  await phone.page.locator("#xterm .xterm-helper-textarea").focus();
+  await phone.page.keyboard.type("echo portal-guest-ready-$((19+23))\n");
+  await waitFor("手机和访客都收到新终端输出", async () => {
+    const [phoneRows, guestRows] = await Promise.all([
+      phone.page.$eval("#xterm .xterm-rows", (e) => e.innerText),
+      guest.page.$eval("#share-body .share-xterm .xterm-rows", (e) => e.innerText),
+    ]);
+    return phoneRows.includes("portal-guest-ready-42") && guestRows.includes("portal-guest-ready-42");
+  }, 20000);
+  await waitFor("新输出后仍有两个客户端", () => sessionsOf().find((s) => s.name === "main")?.clients === 2, 20000);
   const g = await bootLog(guest.page);
   for (const id of ["core", "prepare", "relay", "open"]) {
     if (!g.some((r) => r.step === id && r.state === "done")) throw new Error(`访客进度缺少 ${id}：${JSON.stringify(g)}`);
   }
   if (g.some((r) => ["passkey", "login", "devices"].includes(r.step))) throw new Error("访客分享不应有通行密钥/登录设备步骤");
-  log("F179-5 访客分享：核心下载 → 准备本机 → 连接中继 → 打开分享");
+  log("F179-5 访客分享：核心下载 → 准备本机 → 连接中继 → 打开分享；实际附着，手机和访客收到同一新输出（2 个客户端）");
   // 访客离开页面（只读查看主动离开），之后终端上只剩手机这一个客户端。
   await guest.page.goto("about:blank");
   await guest.context.close();
   await waitFor("访客离开", () => sessionsOf().find((s) => s.name === "main")?.clients === 1, 20000);
+  // A count of one does not identify the remaining client. Exercise the phone
+  // itself before measuring logout; its computed marker cannot match input echo.
+  await phone.page.locator("#xterm .xterm-helper-textarea").focus();
+  await phone.page.keyboard.type("echo portal-logout-ready-$((37+5))\n");
+  await waitFor("访客离开后手机仍可收发终端", async () =>
+    (await phone.page.$eval("#xterm .xterm-rows", (e) => e.innerText)).includes("portal-logout-ready-42"), 20000);
+  await waitFor("退出前只剩手机客户端", () => sessionsOf().find((s) => s.name === "main")?.clients === 1, 20000);
+  log("访客已离开，手机仍可收发终端（1 个客户端）");
 
   // ---- F179-4：退出并清理 ----
   await phone.page.evaluate(async () => {

@@ -773,18 +773,24 @@ fn private_job_lock(owner: &Path) -> Result<nix::fcntl::Flock<fs::File>, Failure
         .map_err(|(_, errno)| local(io::Error::from_raw_os_error(errno as i32)))
 }
 
-fn private_job_request(owner: &Path, path: &str, at: &str) -> Result<(), Failure> {
+fn private_job_request(owner: &Path, path: &str, at: &str, source: Option<&PrivateSourceIdentity>) -> Result<(), Failure> {
     use std::io::Write;
     let marker = owner.join(".request");
     let tmp = owner.join(".request.tmp");
-    let request = serde_json::to_vec(&serde_json::json!({"path": path, "snapshot": at}))
-        .map_err(|e| invalid(e.to_string()))?;
+    // Preserve byte-for-byte legacy Workspace markers. Explicit source jobs
+    // have a distinct versioned identity and cannot be resumed via Cat.
+    let value = match source {
+        None => serde_json::json!({"path": path, "snapshot": at}),
+        Some(source) => serde_json::json!({"version": 2, "mode": "registered-source",
+            "path": path, "snapshot": at, "source_id": source.id, "source_revision": source.revision}),
+    };
+    let request = serde_json::to_vec(&value).map_err(|e| invalid(e.to_string()))?;
     if request.len() > 65536 { return Err(invalid("下载请求过大")); }
     match fs::symlink_metadata(&marker) {
         Ok(_) => {
             let mut old = Vec::new();
             private_regular(&marker)?.take(request.len() as u64 + 1).read_to_end(&mut old).map_err(local)?;
-            if old != request { return Err(invalid("下载任务已绑定其他路径或快照")); }
+            if old != request { return Err(invalid("下载任务已绑定其他路径、快照或来源")); }
             return Ok(());
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -850,6 +856,25 @@ fn private_tree_state(root: &Path, desired: &Snapshot, published: bool) -> Resul
     Ok(complete)
 }
 
+/// Durable identity of an explicitly selected registered source. The actual
+/// adapter separately proves that this ID/revision is owner-authorized.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrivateSourceIdentity {
+    id: String,
+    revision: u64,
+}
+impl PrivateSourceIdentity {
+    pub fn new(id: &str, revision: u64) -> io::Result<Self> {
+        if id.is_empty() || id.len() > 64 || revision != 1
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid registered source identity"));
+        }
+        Ok(Self { id: id.into(), revision })
+    }
+    pub fn id(&self) -> &str { &self.id }
+    pub fn revision(&self) -> u64 { self.revision }
+}
+
 /// A request derived from authenticated pinned Workspace metadata, never a caller URL.
 /// The in-process platform adapter must separately authorize the exact source and path.
 #[derive(Clone, Debug)]
@@ -867,6 +892,8 @@ pub struct PrivateSourceRequest<'a> {
 /// its own network generation, TLS identity and resource policy throughout the read.
 /// This is an integration seam, not exposed to JNI, CLI, or remote task input.
 pub trait PrivateStreamSource {
+    /// Must describe the locally authorized descriptor selected by this adapter.
+    fn identity(&self) -> &PrivateSourceIdentity;
     type Reader: tokio::io::AsyncRead + Unpin;
     /// Holds the same synchronization boundary as the adapter's revocation
     /// callbacks until dropped. No permissive default: all implementations
@@ -875,7 +902,7 @@ pub trait PrivateStreamSource {
     fn current(&self, request: &PrivateSourceRequest<'_>) -> bool;
     fn open(&self, request: &PrivateSourceRequest<'_>)
         -> impl std::future::Future<Output = io::Result<Self::Reader>>;
-    /// Acquire the revocation lock, validate every newly fetched request under
+    /// Acquire the revocation lock, validate every staged request under
     /// that lock and return the live guard. Err must deny before publication.
     /// The publisher performs its own rename, never calls platform file code.
     fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
@@ -884,6 +911,7 @@ pub trait PrivateStreamSource {
 
 struct NoSource;
 impl PrivateStreamSource for NoSource {
+    fn identity(&self) -> &PrivateSourceIdentity { unreachable!("no source adapter") }
     type Reader = tokio::io::Empty;
     type PublicationGuard<'a> = () where Self: 'a;
     fn publication_guard<'a>(&'a self, _: &[PrivateSourceRequest<'_>]) -> io::Result<Self::PublicationGuard<'a>> {
@@ -974,7 +1002,7 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     let owner = root.join(job);
     private_dir(&owner)?;
     let _lock = private_job_lock(&owner)?;
-    private_job_request(&owner, path, at)?;
+    private_job_request(&owner, path, at, source.map(PrivateStreamSource::identity))?;
     let stage = owner.join(".partial");
     let result = owner.join("content");
     let published = match fs::symlink_metadata(&result) {
@@ -1023,12 +1051,12 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
         f.sync_all().map_err(local)?;
     }
     private_tree_state(&stage, &desired, true)?;
-    // Only newly fetched material is subject to this invocation's network
-    // authorization. Previously verified local files can be reused offline.
-    // Hold the adapter's generation/revocation guard across native rename;
-    // checking current() again and then releasing the lock would race a callback.
-    if let Some(source) = source.filter(|_| complete.len() < desired.files.len()) {
-        let fresh: Vec<_> = desired.files.iter().filter(|(rel, _)| !complete.contains(*rel))
+    // Explicit source jobs need a fresh authority and generation guard for
+    // the entire staged content, including bytes left by a failed publication
+    // or old process. A previously published immutable result is handled above.
+    // Hold both guards across the native rename; never silently fall back to Cat.
+    if let Some(source) = source {
+        let fresh: Vec<_> = desired.files.iter()
             .map(|(rel, file)| (remote_path(&base, rel), file)).collect();
         let requests: Vec<_> = fresh.iter().map(|(path, file)| PrivateSourceRequest {
             job, path, commit: at, content: file.content, size: file.size,
