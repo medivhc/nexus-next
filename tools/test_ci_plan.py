@@ -6,9 +6,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ci_gate import check, TEST_SHARDS
-from ci_plan import Plan, classify, changed_files
+from ci_plan import Plan, classify, changed_files, select_plan
 
 
 class PolicyTests(unittest.TestCase):
@@ -138,6 +139,8 @@ class GateTests(unittest.TestCase):
         groups = ["l1-core"] if full else []
         outputs["groups"] = json.dumps(groups, separators=(",", ":"))
         outputs["matrix_groups"] = json.dumps(groups or ["__none__"], separators=(",", ":"))
+        outputs["selection_mode"] = "full_backstop"
+        outputs["selection_reason"] = "non_push_backstop"
         return {
             "plan": {"result": "success", "outputs": outputs},
             "sanity": {"result": "success"},
@@ -239,9 +242,21 @@ class GateTests(unittest.TestCase):
     def test_pull_request_skips_compile_only_job(self):
         needs = self.make_needs(full=True)
         needs["ci-build"]["result"] = "skipped"
+        needs["plan"]["outputs"].update(selection_mode="pr_impact", selection_reason="pr_merge_base_diff")
         self.assertEqual(check(needs, "pull_request"), [])
         needs["ci-build"]["result"] = "success"
         self.assertTrue(check(needs, "pull_request"))
+
+    def test_push_impact_gate_independently_requires_optin_smoke_and_event(self):
+        needs = self.make_needs(smoke=True)
+        needs["plan"]["outputs"].update(selection_mode="push_impact", selection_reason="push_endpoint_diff")
+        self.assertEqual(check(needs, "push", True), [])
+        self.assertTrue(check(needs, "push", False))
+        self.assertTrue(check(needs, "push", True, True))
+        self.assertTrue(check(needs, "schedule", True))
+        needs["plan"]["outputs"]["smoke"] = "false"
+        needs["smoke"]["result"] = "skipped"
+        self.assertTrue(check(needs, "push", True))
 
     def test_failure_or_cancel_fails(self):
         for result in ("failure", "cancelled"):
@@ -267,6 +282,89 @@ class GateTests(unittest.TestCase):
         needs = self.make_needs()
         del needs["web"]
         self.assertTrue(check(needs))
+
+
+class PushSelectionTests(unittest.TestCase):
+    def test_default_force_zero_and_nightly_full(self):
+        for event, kwargs, reason in (
+            ("push", {}, "main_impact_disabled"),
+            ("push", {"enabled": True, "forced": True}, "force_push"),
+            ("push", {"enabled": True, "before": "0"*40}, "missing_or_zero_push_sha"),
+            ("schedule", {"enabled": True}, "non_push_backstop"),
+            ("workflow_dispatch", {"enabled": True}, "non_push_backstop"),
+        ):
+            with self.subTest(event=event, reason=reason):
+                mode, why, _, plan, groups = select_plan(event, **kwargs)
+                self.assertEqual((mode, why), ("full_backstop", reason))
+                self.assertEqual(plan, Plan(True, True, True, True, True))
+                self.assertEqual(groups, list(TEST_SHARDS))
+
+    def test_push_diff_error_falls_back_full(self):
+        before, after = "a"*40, "b"*40
+        responses = [subprocess.CompletedProcess([], 0, after+"\n", ""),
+                     subprocess.CompletedProcess([], 0, b"", b""),
+                     subprocess.CompletedProcess([], 0, b"", b""),
+                     subprocess.CompletedProcess([], 0, b"", b""),
+                     subprocess.CompletedProcess([], 1, b"", b"diff error")]
+        with patch("ci_plan.subprocess.run", side_effect=responses):
+            mode, reason, _, plan, groups = select_plan("push", before=before, after=after, enabled=True)
+        self.assertEqual((mode, reason), ("full_backstop", "push_diff_failed"))
+        self.assertEqual(plan, Plan(True, True, True, True, True))
+        self.assertEqual(groups, list(TEST_SHARDS))
+
+    def test_push_multi_commit_merge_and_rename_endpoint_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.getcwd()
+            try:
+                os.chdir(tmp)
+                def git(*argv):
+                    return subprocess.check_output(["git", *argv], text=True).strip()
+                git("init", "-qb", "main")
+                git("config", "user.name", "CI fixture")
+                git("config", "user.email", "ci@example.invalid")
+                source = Path("crates/nexus-cli/src/critical.rs")
+                source.parent.mkdir(parents=True)
+                source.write_text("fn fixture() {}\n", encoding="utf-8")
+                git("add", ".")
+                git("commit", "-qm", "base")
+                base = git("rev-parse", "HEAD")
+                git("checkout", "-qb", "side")
+                target = Path("docs/critical.md")
+                target.parent.mkdir()
+                source.rename(target)
+                git("add", "-A")
+                git("commit", "-qm", "rename code to docs")
+                git("checkout", "-q", "main")
+                Path("README.md").write_text("one", encoding="utf-8")
+                git("add", ".")
+                git("commit", "-qm", "first main commit")
+                git("merge", "--no-ff", "-qm", "merge side", "side")
+                after = git("rev-parse", "HEAD")
+                mode, why, paths, plan, groups = select_plan("push", before=base, after=after, enabled=True)
+                self.assertEqual((mode, why), ("full_backstop", "push_full_impact"))
+                self.assertCountEqual(paths, ["crates/nexus-cli/src/critical.rs", "docs/critical.md", "README.md"])
+                self.assertEqual(plan, Plan(True, True, True, True, True))
+                self.assertEqual(groups, list(TEST_SHARDS))
+                # Checkout mismatch is not allowed to return a passing full gate.
+                with self.assertRaises(ValueError):
+                    select_plan("push", before=base, after=base, enabled=True)
+                self.assertEqual(select_plan("push", before="f"*40, after=after, enabled=True)[1], "missing_push_commit")
+                git("checkout", "-qb", "other", base)
+                Path("other.txt").write_text("other", encoding="utf-8")
+                git("add", ".")
+                git("commit", "-qm", "unrelated branch")
+                nonancestor = git("rev-parse", "HEAD")
+                git("checkout", "-q", "main")
+                self.assertEqual(select_plan("push", before=nonancestor, after=after, enabled=True)[1], "nonancestor_or_unavailable_push_base")
+                # An ordinary docs-only push still runs smoke.
+                before_doc = after
+                Path("README.md").write_text("two", encoding="utf-8")
+                git("commit", "-qam", "doc")
+                doc_head = git("rev-parse", "HEAD")
+                self.assertEqual(select_plan("push", before=before_doc, after=doc_head, enabled=True)[3],
+                                 Plan(smoke=True))
+            finally:
+                os.chdir(old)
 
 
 if __name__ == "__main__":

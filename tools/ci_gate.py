@@ -17,7 +17,7 @@ EXPECTED_JOBS = {
 }
 
 
-def check(needs: dict, event_name: str = "") -> list[str]:
+def check(needs: dict, event_name: str = "", main_impact_enabled: bool = False, push_forced: bool = False) -> list[str]:
     errors: list[str] = []
     if set(needs.keys()) != EXPECTED_JOBS:
         errors.append(
@@ -27,7 +27,20 @@ def check(needs: dict, event_name: str = "") -> list[str]:
     if needs.get("plan", {}).get("result") != "success":
         return errors + ["CI plan failed; cannot trust selective skips"]
     plan_outputs = needs["plan"].get("outputs", {})
-    full_backstop = bool(event_name) and event_name != "pull_request"
+    mode = plan_outputs.get("selection_mode")
+    reason = plan_outputs.get("selection_reason")
+    if event_name:
+        if event_name == "pull_request":
+            if mode != "pr_impact" or reason != "pr_merge_base_diff":
+                errors.append("PR must use pr_impact with merge-base diff")
+        elif mode == "push_impact":
+            if event_name != "push" or not main_impact_enabled or push_forced or reason != "push_endpoint_diff":
+                errors.append("push impact not authorized by event/opt-in")
+            if plan_outputs.get("smoke") != "true":
+                errors.append("selective main push must run smoke")
+        elif mode != "full_backstop":
+            errors.append("non-PR event requires full_backstop unless explicitly selective push")
+    full_backstop = bool(event_name) and event_name != "pull_request" and mode != "push_impact"
     if full_backstop:
         for key in ("smoke", "full", "compat", "web", "platforms"):
             if plan_outputs.get(key) != "true":
@@ -42,7 +55,7 @@ def check(needs: dict, event_name: str = "") -> list[str]:
         if value not in ("true", "false"):
             errors.append(f"{job}: invalid plan output {key}={value!r}")
             continue
-        if job == "ci-build" and event_name == "pull_request":
+        if job == "ci-build" and (event_name == "pull_request" or mode == "push_impact"):
             # PR full CI intentionally skips compile-only coverage; the shards
             # compile and execute the targets they own.
             expected = "skipped"
@@ -88,7 +101,9 @@ def check(needs: dict, event_name: str = "") -> list[str]:
 def main() -> None:
     needs = json.loads(os.environ["CI_NEEDS_JSON"])
     event = os.environ.get("CI_EVENT_NAME", "")
-    errors = check(needs, event) if event else ["missing CI_EVENT_NAME; cannot verify backstop"]
+    enabled = os.environ.get("CI_MAIN_IMPACT_ENABLED", "false") == "true"
+    forced = os.environ.get("CI_PUSH_FORCED", "false") == "true"
+    errors = check(needs, event, enabled, forced) if event else ["missing CI_EVENT_NAME; cannot verify backstop"]
     if errors:
         print("CI gate FAILED: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)

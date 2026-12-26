@@ -108,3 +108,12 @@ PR 的 Full CI 仍执行 Clippy、L1、L2、L3，但跳过独立的 cargo test -
 - `docs/measurements/budgets.json` 是产物体积与性能基线的版本化配置；`tools/budget_check.py --config-only` 和 `--self-test` 在 sanity 中运行，不需要编译产物。
 - 有构建产物时运行 `python3 tools/budget_check.py --json`：超预算 FAIL；产物未构建 NOT_RUN；`required: true` 缺失 FAIL；benchmark 有实测但无基线/无实测分别 NOT_CONFIGURED / NOT_RUN。
 - 新增基线用 `python3 tools/budget_check.py --record-artifact <id> <path>` 在当前环境记录，并在 PR 中写明产物路径与平台；性能基准通过 `--measurements-json` 传入同一环境采集的数据比较。
+
+
+## 夜间全量与 main 增量（默认关闭）
+
+- 每天中国时间 03:17（UTC cron `17 19 * * *`）触发 Core CI 和 Product V1；GitHub 调度在默认分支执行，可能延迟。schedule/manual 均为全量，Core 包含九个 test shard、compile-only、lint、smoke、兼容、浏览器及 Windows；Product 包含 Linux 网络、Android AOSP 全部十个可选场景（加三个固定场景）及双平台桌面。PR 仍按风险选路；Product V1 每个 PR 都有明确 Required Product V1 gate，未选择的 job 必须 skipped。
+- main push 的增量模式仅在仓库变量 `NEXUS_MAIN_IMPACT_ENABLED=true` 时启用；默认/缺失为 OFF。启用前必须确认 Required CI gate 与 Required Product V1 gate 被分支保护强制要求、分支最新且无绕过合并。当前代码不设置此变量或分支保护。启用后每个 push 至少 sanity 与真实 smoke；传递依赖影响仍扩大风险通道，未知路径或全风险范围保留全量（含 compile-only）。
+- push 采集事件 before/after 两个 commit 的净变更，校验 SHA、目标 checkout、before 祖先及禁用 rename detection；force push、全零/缺失 SHA、不可读取 commit、非祖先或 diff 失败一律全量回退。checkout 与事件 after 不同直接失败；不能拿错版本的测试冒充全量。独立 gate 核验 selection_mode 与 event/opt-in/force；schedule/manual及全量回退不可少通道或分片。
+- 并发组使用事件类型和非 PR run_id；GitHub 可能替换同组 pending run，即使 cancel-in-progress=false，所以不能让 push 覆盖另一个 push 或夜间全量。PR 同号旧运行仍可取消。
+- 夜间失败保留日志和产物，不自动发布，不把已通过的独立局部测试视作夜间全量成功。
