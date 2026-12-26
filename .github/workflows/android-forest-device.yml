@@ -1,0 +1,88 @@
+name: Android Forest Real-Device Smoke (Windows Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_run_id:
+        description: "Run ID of Android Forest (Compose) that uploaded nexus-forest-debug-apk"
+        required: true
+        default: "51802467820"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: android-forest-real-device
+  cancel-in-progress: true
+
+jobs:
+  smoke-real-device:
+    runs-on: [self-hosted, Windows, real-android]
+    timeout-minutes: 10
+    steps:
+      - name: Prepare workspace
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\out" | Out-Null
+
+      - name: Download nexus-forest-debug-apk
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.apk_run_id }}" -R "${{ github.repository }}" -n nexus-forest-debug-apk -D "$env:GITHUB_WORKSPACE\apk"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\apk"
+
+      - name: Verify ADB device connected
+        shell: pwsh
+        run: |
+          $devices = adb devices | Select-String -Pattern "\tdevice$"
+          if (-not $devices) {
+            adb devices -l
+            throw "No authorized Android device found via adb."
+          }
+          Write-Host "Connected device(s):"
+          adb devices -l
+
+      - name: Install, launch, and capture evidence
+        shell: pwsh
+        run: |
+          $pkg = "link.bewith.nexus.forest"
+          $out = "$env:GITHUB_WORKSPACE\out"
+          $apk = Join-Path "$env:GITHUB_WORKSPACE\apk" "app-debug.apk"
+
+          adb logcat -c
+          adb install -r "$apk"
+          adb shell am force-stop $pkg
+          adb shell am start -W -n "$pkg/.MainActivity"
+          Start-Sleep -Seconds 3
+
+          # Capture screenshot and UI hierarchy
+          adb shell screencap -p /sdcard/nexus_forest_u001.png
+          adb pull /sdcard/nexus_forest_u001.png "$out\u001_home.png"
+          adb shell rm -f /sdcard/nexus_forest_u001.png
+
+          adb shell uiautomator dump /sdcard/nexus_forest_ui.xml | Out-Null
+          adb pull /sdcard/nexus_forest_ui.xml "$out\u001_ui.xml"
+          adb shell rm -f /sdcard/nexus_forest_ui.xml
+
+          # Quick tap to U004 (我的) and capture screenshot
+          adb shell am start -n "$pkg/.MainActivity" | Out-Null
+          adb shell pidof $pkg | Out-File -Encoding utf8 "$out\pid.txt"
+          adb logcat -d -s AndroidRuntime:E NexusForest:* > "$out\logcat.txt"
+
+          $pidVal = (Get-Content "$out\pid.txt" -ErrorAction SilentlyContinue | Out-String).Trim()
+          if (-not $pidVal) {
+            throw "App process $pkg is not running after launch; check logcat.txt."
+          }
+          Write-Host "App is running with PID: $pidVal"
+
+      - name: Upload real-device evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-forest-real-device-evidence
+          path: out/
+          if-no-files-found: warn
