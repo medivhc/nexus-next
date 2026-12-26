@@ -18,6 +18,12 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.net.Socket;
+import java.io.ByteArrayInputStream;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.SSLHandshakeException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -91,6 +97,18 @@ public final class ScopeProbe extends Instrumentation {
                     + " unmetered=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                     + " notVpn=" + c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN));
         }
+    }
+
+    private SSLContext fixtureTls() throws Exception {
+        byte[] der = android.util.Base64.decode(args.getString("tlsCa"), android.util.Base64.NO_WRAP);
+        KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
+        trust.load(null, null);
+        trust.setCertificateEntry("fixture-ca", CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(der)));
+        TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        factory.init(trust);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, factory.getTrustManagers(), null);
+        return context;
     }
 
     @Override public void onStart() {
@@ -170,6 +188,11 @@ public final class ScopeProbe extends Instrumentation {
                                 corrupt, bytes.length, digest, 'P', null);
                         throw new AssertionError("unauthorized source accepted");
                     } catch (IOException expected) { /* before socket */ }
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port == 65535 ? port - 1 : port + 1, port,
+                                corrupt, bytes.length, digest, 'P', null);
+                        throw new AssertionError("unauthorized source port accepted");
+                    } catch (IOException expected) { /* before socket */ }
                     PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
                             good, bytes.length, digest, 'P', null);
                     require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "published bytes mismatch");
@@ -202,9 +225,49 @@ public final class ScopeProbe extends Instrumentation {
                     }
                     require(Arrays.equals(Files.readAllBytes(collision.toPath()), sentinel), "collision replaced");
                     Files.delete(collision.toPath());
+                    // Real HTTP negative cases; any redirect or alternate framing is rejected.
+                    for (char op : new char[]{'R', 'D', 'T', 'E', 'S'}) {
+                        File rejected = new File(dir, "http-" + op + ".bin");
+                        try {
+                            PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                                    rejected, bytes.length, digest, op, null);
+                            throw new AssertionError("invalid HTTP fixture was published: " + op);
+                        } catch (IOException expected) {
+                            String reason = op == 'E' ? "fixture excess" : op == 'S' ? "fixture truncated"
+                                    : "fixture HTTP envelope rejected";
+                            require(reason.equals(expected.getMessage()), "unexpected HTTP rejection " + op + ": " + expected);
+                        }
+                        require(!rejected.exists(), "invalid HTTP response published: " + op);
+                        require(dir.list() != null && dir.list().length == 1, "HTTP temporary files leaked");
+                    }
+                    // Independent TLS trust store contains only the disposable fixture CA.
+                    // The negative servers present either the wrong hostname or an untrusted leaf.
+                    SSLContext tls = fixtureTls();
+                    int tlsPort = Integer.parseInt(args.getString("tlsPort"));
+                    for (String option : new String[]{"wrongHostPort", "untrustedPort"}) {
+                        int badPort = Integer.parseInt(args.getString(option));
+                        File rejected = new File(dir, option + ".bin");
+                        try {
+                            PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, badPort, badPort,
+                                    rejected, bytes.length, digest, 'P', null, tls);
+                            throw new AssertionError("invalid TLS identity accepted: " + option);
+                        } catch (SSLHandshakeException expected) { /* authenticated handshake rejected */ }
+                        require(!rejected.exists(), "invalid TLS identity published");
+                    }
+                    File secureGood = new File(dir, "tls-good.bin");
+                    PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, tlsPort, tlsPort,
+                            secureGood, bytes.length, digest, 'P', null, tls);
+                    require(Arrays.equals(Files.readAllBytes(secureGood.toPath()), bytes), "TLS pinned bytes mismatch");
+                    Files.delete(secureGood.toPath());
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, tlsPort, tlsPort,
+                                corrupt, bytes.length, digest, 'C', null, tls);
+                        throw new AssertionError("TLS corrupt body published");
+                    } catch (IOException expected) { require("fixture hash mismatch".equals(expected.getMessage()), "unexpected TLS corrupt result: " + expected); }
+                    require(!corrupt.exists(), "TLS corrupt file visible");
                     final boolean[] partialReceived = {false};
                     try {
-                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, port, port,
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, tlsPort, tlsPort,
                                 partial, bytes.length, digest, 'L', new PinnedFixtureDelivery.Checkpoint() {
                             @Override public void afterFirstChunk() throws IOException {
                                 partialReceived[0] = true;
@@ -214,7 +277,7 @@ public final class ScopeProbe extends Instrumentation {
                                     while (in.read() != -1) {}
                                 }
                             }
-                        });
+                        }, tls);
                         throw new AssertionError("interrupted fixture published");
                     } catch (IOException expected) {
                         require(partialReceived[0], "loss fixture never received bytes: " + expected);
@@ -223,6 +286,8 @@ public final class ScopeProbe extends Instrumentation {
                     require(Arrays.equals(Files.readAllBytes(good.toPath()), bytes), "good file replaced");
                     require(dir.list() != null && dir.list().length == 1, "temporary files leaked");
                     result.putString("pinned_delivery", "PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish");
+                    result.putString("pinned_tls", "PASS: trusted CA and hostname, untrusted and wrong-host denial, verified bytes and loss");
+                    result.putString("pinned_http", "PASS: redirect, duplicate length, transfer encoding, excess and truncation denied");
                     Files.delete(good.toPath());
                     Files.delete(dir.toPath());
                     // Existing tracked Q connection must close on the same network loss.

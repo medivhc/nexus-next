@@ -799,6 +799,22 @@ pub async fn download_private<C: Ctl>(ctl: &C, root: &Path, job: &str, path: &st
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use delivery::{PrivateSourceRequest, PrivateStreamSource};
+
+/// Native integration seam for a trusted in-process scoped source. This is not
+/// an authenticated source mapping or a user-facing Android download API.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub async fn download_private_from_source<C: Ctl, S: PrivateStreamSource>(
+    ctl: &C, root: &Path, job: &str, path: &str, at: &str, source: &S,
+) -> serde_json::Value {
+    match delivery::private_download_with_source(ctl, root, job, path, at, Some(source)).await {
+        Ok(value) => value,
+        Err(Failure::Wire(e)) => json!({"ok": false, "error": e.message}),
+        Err(Failure::Other(_, _, message)) => json!({"ok": false, "error": message}),
+    }
+}
+
 #[cfg(test)]
 mod import_tests {
     use super::*;
