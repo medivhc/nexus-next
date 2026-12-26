@@ -122,6 +122,12 @@ impl DataPlaneWorker {
         shared_replay: SharedReplayTable,
     ) -> Self {
         let mut w = Self::new(local_short, fib_store);
+        // The FIB may advance between server initialization and worker startup.
+        // Align the shared replay table with this snapshot before the worker starts.
+        // A newer generation already seen by another worker is never rolled back.
+        if let Ok(mut state) = shared_replay.lock() {
+            state.advance(w.cached_gen, &w.cached_fib);
+        }
         w.shared_tx_counter = Some(shared_tx_counter);
         w.shared_replay = Some(shared_replay);
         w
@@ -337,6 +343,25 @@ mod shared_state_tests {
             assert_eq!(a.next_tx_counter(), None);
         }
         assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn worker_start_aligns_shared_replay_after_fib_publish() {
+        let fib = Arc::new(FibStore::new(FibSnapshot::default()));
+        let (gen, initial) = fib.load();
+        let shared = Arc::new(Mutex::new(SharedReplayState::new(gen, &initial)));
+        let counter = Arc::new(AtomicU64::new(1));
+        let sid = SessionId(7);
+        let entry = SessionKeyEntry::new(sid, NodeShortId([1; 3]), CipherSuite::Aes256Gcm, &[1; 32], &[2; 32]).unwrap();
+        // Reproduce a publication between the server snapshot and worker construction.
+        let next = fib.publish(FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new()));
+        let a = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib.clone(), counter.clone(), shared.clone());
+        assert_eq!(a.cached_gen, next);
+        assert_eq!(shared.lock().unwrap().accept(next, &sid, 9), Ok(()));
+        // Another worker joining the same revision must preserve that accepted counter.
+        let b = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib, counter, shared.clone());
+        assert_eq!(b.cached_gen, next);
+        assert_eq!(shared.lock().unwrap().accept(next, &sid, 9), Err(DropReason::Replay));
     }
 
     #[test]
