@@ -19,6 +19,7 @@ ring = "0.17"
 blake3 = "1"
 sha2.workspace = true
 getrandom.workspace = true
+webpki-roots = "1"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

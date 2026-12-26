@@ -62,10 +62,19 @@ impl DataPlaneUdpServer {
         let dropped = Arc::new(AtomicU64::new(0));
 
         let worker_count = workers.max(1);
+        let shared_tx_counter = Arc::new(AtomicU64::new(1));
+        let (_, init_fib) = fib_store.load();
+        let mut init_replays = std::collections::HashMap::with_capacity(init_fib.session_count());
+        for &sid in init_fib.session_ids() {
+            init_replays.insert(sid, nexus_mesh_core::replay::ReplayWindow::new());
+        }
+        let shared_replay = Arc::new(std::sync::Mutex::new(init_replays));
         let mut handles = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let sock = base_sock.try_clone()?;
             let fib = Arc::clone(&fib_store);
+            let tx_ctr = Arc::clone(&shared_tx_counter);
+            let replay_tbl = Arc::clone(&shared_replay);
             let stop_flag = Arc::clone(&stop);
             let fwd = Arc::clone(&forwarded);
             let loc = Arc::clone(&local_delivered);
@@ -74,7 +83,8 @@ impl DataPlaneUdpServer {
                 .name(format!("nexus-dp-udp-{idx}"))
                 .spawn(move || {
                     let mut pool = SlabPool::new(slab_slots.max(4), 2048);
-                    let mut worker = DataPlaneWorker::new(local_short, fib);
+                    let mut worker =
+                        DataPlaneWorker::with_shared_state(local_short, fib, tx_ctr, replay_tbl);
                     let Some(slot) = pool.acquire() else {
                         return;
                     };

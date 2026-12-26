@@ -335,6 +335,9 @@ impl MeshDaemon {
             let st = Arc::clone(&shared);
             let mut rx = shutdown_rx.clone();
             tokio::spawn(async move {
+                const MIN_BACKOFF_MS: u64 = 200;
+                const MAX_BACKOFF_MS: u64 = 30_000;
+                let mut backoff_ms = MIN_BACKOFF_MS;
                 loop {
                     if *rx.borrow() {
                         break;
@@ -342,9 +345,11 @@ impl MeshDaemon {
                     let Ok(mut stream) =
                         crate::wss::connect_wss(wss_addr, "nexus.relay", "/mesh-v2").await
                     else {
+                        let wait = Duration::from_millis(backoff_ms);
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
                         tokio::select! {
                             _ = rx.changed() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                            _ = tokio::time::sleep(wait) => continue,
                         }
                     };
                     let reg = encode_signed_register_now(&st.cfg.node_seed);
@@ -352,11 +357,14 @@ impl MeshDaemon {
                         .await
                         .is_err()
                     {
+                        let wait = Duration::from_millis(backoff_ms);
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
                         tokio::select! {
                             _ = rx.changed() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                            _ = tokio::time::sleep(wait) => continue,
                         }
                     }
+                    backoff_ms = MIN_BACKOFF_MS;
                     loop {
                         tokio::select! {
                             _ = rx.changed() => return,

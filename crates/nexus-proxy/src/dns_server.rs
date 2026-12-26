@@ -16,7 +16,9 @@ use nexus_proxy_core::dns::{
     DualStackFakeIpPool, SplitDnsConfig,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
+
+const MAX_INFLIGHT_DNS_QUERIES: usize = 256;
 
 /// 可注入的网内 `.internal` MagicDNS 解析回调。
 pub type MagicDnsResolver =
@@ -44,6 +46,7 @@ impl SplitDnsServer {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let listen_addr = socket.local_addr()?;
         let cfg = Arc::new(cfg);
+        let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES));
 
         let sock_loop = Arc::clone(&socket);
         let pool_loop = Arc::clone(&pool);
@@ -53,12 +56,17 @@ impl SplitDnsServer {
                 let Ok((n, peer)) = sock_loop.recv_from(&mut buf).await else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
+                    // 并发上限已满：主动丢弃超量 UDP 查询，防止无界任务放大 OOM。
+                    continue;
+                };
                 let query = buf[..n].to_vec();
                 let sock = Arc::clone(&sock_loop);
                 let cfg = Arc::clone(&cfg);
                 let pool = Arc::clone(&pool_loop);
                 let magic = magic_dns.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Some(resp) = handle_dns_query(&query, &cfg, &pool, magic.as_ref()).await
                     {
                         let _ = sock.send_to(&resp, peer).await;
@@ -86,9 +94,16 @@ async fn handle_dns_query(
     magic_dns: Option<&MagicDnsResolver>,
 ) -> Option<Vec<u8>> {
     let q = parse_dns_question(query)?;
-    let action = {
+    let lower = q.qname.trim_end_matches('.').to_ascii_lowercase();
+    let action = if lower == "internal" || lower.ends_with(".internal") {
+        DnsQueryAction::ResolveMagicDns
+    } else if matches!(q.qtype, DnsRecordType::A | DnsRecordType::Aaaa)
+        && !cfg.should_bypass_fake_ip(&lower)
+    {
         let mut p = pool.write().await;
         plan_dns_query(&q, cfg, &mut p)
+    } else {
+        DnsQueryAction::ForwardUpstream(cfg.select_upstreams(&lower).to_vec())
     };
 
     match action {
@@ -118,7 +133,8 @@ async fn handle_dns_query(
             for up in &upstreams {
                 if let DnsUpstream::Udp(addr_str) = up {
                     if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-                        if let Ok(resp) = forward_udp_dns(query, addr, Duration::from_secs(2)).await
+                        if let Ok(resp) =
+                            forward_udp_dns(query, q.tx_id, addr, Duration::from_secs(2)).await
                         {
                             return Some(resp);
                         }
@@ -128,7 +144,8 @@ async fn handle_dns_query(
             for up in &cfg.fallback {
                 if let DnsUpstream::Udp(addr_str) = up {
                     if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-                        if let Ok(resp) = forward_udp_dns(query, addr, Duration::from_secs(2)).await
+                        if let Ok(resp) =
+                            forward_udp_dns(query, q.tx_id, addr, Duration::from_secs(2)).await
                         {
                             return Some(resp);
                         }
@@ -142,6 +159,7 @@ async fn handle_dns_query(
 
 async fn forward_udp_dns(
     query: &[u8],
+    expected_tx_id: u16,
     upstream: SocketAddr,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
@@ -159,11 +177,28 @@ async fn forward_udp_dns(
     let sock = UdpSocket::bind(bind).await?;
     sock.send_to(query, upstream).await?;
     let mut resp = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut resp))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timeout"))??;
-    resp.truncate(n);
-    Ok(resp)
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "dns upstream timeout",
+            ));
+        }
+        let (n, peer) = tokio::time::timeout(remain, sock.recv_from(&mut resp))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timeout"))??;
+        // 严格校验响应源地址与 tx_id，防止伪造 UDP 响应投毒。
+        if peer != upstream || n < 12 {
+            continue;
+        }
+        if u16::from_be_bytes([resp[0], resp[1]]) != expected_tx_id {
+            continue;
+        }
+        resp.truncate(n);
+        return Ok(resp);
+    }
 }
 
 /// 计算 Question 段结束偏移（紧跟 Header 12B 之后）。
