@@ -44,6 +44,74 @@ def sh(*cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
 
+
+def r57_exec_id(events, direction, started_ms, cut_ms, ended_ms):
+    """Identify a single endpoint-local exec from this fixture, not the RPC cache."""
+    if not all(type(v) is int for v in (started_ms, cut_ms, ended_ms)) or not started_ms <= cut_ms <= ended_ms:
+        return None, []
+    candidates = set()
+    snapshots = []
+    before_cut = False
+    malformed = False
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("kind") != "r57.exec_connection" or ev.get("direction") != direction:
+            continue
+        stamp, conn = ev.get("t"), ev.get("conn")
+        if type(stamp) is not int:
+            malformed = True
+            continue
+        if not started_ms <= stamp <= ended_ms:
+            continue
+        if type(conn) is not int or conn < 0:
+            malformed = True
+            continue
+        candidates.add(conn)
+        before_cut |= stamp <= cut_ms
+        snapshots.append({k: ev[k] for k in ("t", "conn", "direction", "paths") if k in ev})
+        snapshots = snapshots[-8:]
+    if malformed or len(candidates) != 1 or not before_cut:
+        return None, snapshots
+    return next(iter(candidates)), snapshots
+
+
+def r57_pto_trace(lines, conn, cut_us, ended_us):
+    """Match the exact endpoint-local driver span and measured UTC interval first."""
+    from collections import deque
+    from datetime import datetime, timezone
+    import re
+
+    first, last = [], deque(maxlen=16)
+    unparsed = 0
+    if conn is None or cut_us is None or ended_us is None or ended_us < cut_us:
+        return {"status": "NOT_CAPTURED", "first": [], "last": [], "unparsed_matching": 0}
+    for line in lines:
+        if "R57_PTO " not in line:
+            continue
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()
+        # Only stable IDs in the driver span prefix, not payload/message fields.
+        prefix = clean.split("R57_PTO ", 1)[0]
+        ids = re.findall(r"\bdrive\{[^{}\n]*?\bstable_id=(\d+)(?=[\s,}])", prefix)
+        if len(ids) != 1 or int(ids[0]) != conn:
+            continue
+        try:
+            stamp = datetime.fromisoformat(clean.split()[0].replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                raise ValueError("missing UTC offset")
+            delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            stamp_us = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+        except (ValueError, IndexError, OverflowError):
+            unparsed += 1
+            continue
+        if not cut_us <= stamp_us <= ended_us:
+            continue
+        if len(first) < 48:
+            first.append(clean[:1200])
+        else:
+            last.append(clean[:1200])
+    return {"status": "CAPTURED" if first else "NOT_CAPTURED",
+            "first": first, "last": list(last), "unparsed_matching": unparsed}
+
+
 class NoNetem(Exception):
     pass
 
@@ -180,7 +248,8 @@ class Net:
             time.sleep(0.2)
         return self.direct_links()
 
-    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery", cut_wall_ms=None):
+    def report_recovery_paths(self, restored_paths, label="R86", snapshot="recovery",
+                              exec_started_ms=None, cut_us=None, ended_us=None):
         """Failure-only bounded diagnostics from this disposable netns fixture."""
         print(f"{label} {snapshot} path snapshot: " + json.dumps([
             {k: p[k] for k in ("kind", "local", "remote", "rx_bytes", "tx_bytes", "rtt_ms", "selected", "validated")
@@ -208,45 +277,29 @@ class Net:
                     continue
             print(f"{label} {node} final path events: " + json.dumps(events, ensure_ascii=False))
             if self.args.r57_diagnostic:
-                from collections import deque
-                from datetime import datetime
-                import re
-                first_pto, last_pto = [], deque(maxlen=16)
-                fallback = deque(maxlen=16)
-                with open(os.path.join(self.tmp, node, "daemon.log"), encoding="utf-8", errors="replace") as stream:
-                    for line in stream:
-                        if "R57_PTO " not in line:
-                            continue
-                        clean = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()[:1200]
+                def exec_events():
+                    for filename in ("diag.1.jsonl", "diag.jsonl"):
                         try:
-                            stamp_ms = int(datetime.fromisoformat(clean.split()[0].replace("Z", "+00:00")).timestamp() * 1000)
-                        except (ValueError, IndexError):
-                            fallback.append(clean)
+                            with open(os.path.join(self.tmp, node, filename), encoding="utf-8") as source:
+                                for line in source:
+                                    try:
+                                        yield json.loads(line)
+                                    except ValueError:
+                                        continue
+                        except OSError:
                             continue
-                        if cut_wall_ms is not None and stamp_ms < cut_wall_ms:
-                            continue
-                        if len(first_pto) < 48:
-                            first_pto.append(clean)
-                        else:
-                            last_pto.append(clean)
-                print(f"{label} {node} bounded PTO trace: " + json.dumps({
-                    "first": first_pto, "last": list(last_pto), "unparsed_tail": list(fallback)}))
-                # Only the exec's numeric process-local connection and path IDs/metadata.
-                exec_events = []
-                for filename in ("diag.1.jsonl", "diag.jsonl"):
-                    try:
-                        with open(os.path.join(self.tmp, node, filename), encoding="utf-8") as source:
-                            for line in source:
-                                try:
-                                    ev = json.loads(line)
-                                except ValueError:
-                                    continue
-                                if ev.get("kind") == "r57.exec_connection":
-                                    exec_events.append({k: ev[k] for k in ("t", "conn", "direction", "paths") if k in ev})
-                                    exec_events = exec_events[-8:]
-                    except OSError:
-                        continue
-                print(f"{label} {node} exec connection: " + json.dumps(exec_events))
+
+                conn, snapshots = r57_exec_id(exec_events(), "out" if node == "laptop" else "in",
+                                              exec_started_ms, cut_us // 1000, ended_us // 1000)
+                print(f"{label} {node} exec connection: " + json.dumps({
+                    "status": "CAPTURED" if conn is not None else "NOT_CAPTURED",
+                    "conn": conn, "snapshots": snapshots}))
+                try:
+                    with open(os.path.join(self.tmp, node, "daemon.log"), encoding="utf-8", errors="replace") as stream:
+                        trace = r57_pto_trace(stream, conn, cut_us, ended_us)
+                except OSError:
+                    trace = r57_pto_trace([], conn, cut_us, ended_us)
+                print(f"{label} {node} bounded PTO trace: " + json.dumps(trace))
 
     def bytes(self, link):
         _, va, _ = self.links[link]
@@ -383,6 +436,7 @@ def main():
         code = n.cli("laptop", "join")["code"]
         n.cli("home", "device", "approve", code, "--name", "laptop")
 
+        exec_started_ms = time.time_ns() // 1_000_000
         ex = subprocess.Popen([n.bin, "exec", "home", "--", "sh", "-c", TICK], env=n.env("laptop"),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         n.procs.append(ex)
@@ -415,12 +469,14 @@ def main():
                     busy = args.r57_first_cut
                 if round_ == 1 and busy == cut_before:
                     busy = "link2" if cut_before == "link1" else "link1"
-                cut_wall_ms = int(time.time() * 1000)
+                cut_us = time.time_ns() // 1000
+                cut_wall_ms = cut_us // 1000
                 t_cut = time.monotonic()
                 n.cut(busy, True)
                 cut_setup_s = time.monotonic() - t_cut
                 time.sleep(args.hold)
                 measured_end = time.monotonic()
+                ended_us = time.time_ns() // 1000
                 gaps = exec_tick.gaps(t_cut, measured_end)
                 pause = gaps[-1]
                 alive = ex.poll() is None
@@ -433,12 +489,14 @@ def main():
                     label = f"R57 round {round_ + 1}"
                     print(f"{label} failover timing: " + json.dumps({
                         "cut": busy, "cut_wall_ms": cut_wall_ms,
+                        "measured_start_utc_us": cut_us, "measured_end_utc_us": ended_us,
                         "cut_setup_s": round(cut_setup_s, 6),
                         "measured_s": round(measured_end - t_cut, 6),
                         "max_pause_s": round(pause, 6), "alive": alive,
                         "pre_cut_link_bytes_1s": before_use,
                     }))
-                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links", cut_wall_ms=cut_wall_ms)
+                    n.report_recovery_paths(paths, label=label, snapshot="prior wait_links",
+                                            exec_started_ms=exec_started_ms, cut_us=cut_us, ended_us=ended_us)
                 if not alive:
                     failures.append(f"断开 {busy} 后命令结束了：{ex.stderr.read()}")
                     break
