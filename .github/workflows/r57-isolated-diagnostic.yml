@@ -22,11 +22,13 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 3
       - name: Confirm isolated experiment base
         run: |
           set -euo pipefail
           git log -1 --format='%H %P'
-          test "$(git rev-parse HEAD^)" = "edf375a438738513b3ccea3c61e10d159e8f972b"
+          git merge-base --is-ancestor "edf375a438738513b3ccea3c61e10d159e8f972b" HEAD
+          test "$(git diff --name-only "edf375a438738513b3ccea3c61e10d159e8f972b" HEAD)" = ".github/workflows/r57-isolated-diagnostic.yml"
           sudo -n true
           command -v ip
           command -v iptables
