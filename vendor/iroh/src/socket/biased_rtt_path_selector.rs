@@ -736,7 +736,9 @@ mod tests {
     #[test]
     fn r293_switch_reason_and_rtt_are_recorded_for_diag() {
         let via = transit_udp(1);
-        let relay = relay(1);
+        // The switch diagnostic registry is process-global and keyed by remote address.
+        // Do not share relay(1) with concurrent selector tests that publish other RTTs.
+        let relay = relay(293);
         let selector = BiasedRttPathSelector::default();
         let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, 300), psd(&relay, 15)]);
         let _ = selector.select(&ctx);

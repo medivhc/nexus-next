@@ -121,6 +121,7 @@ struct PeerRuntime {
     active_path: Option<ActivePath>,
     last_direct_rx_ms: u64,
     last_any_rx_ms: u64,
+    last_link_up: bool,
     rtt_ms: f32,
     loss_rate: f32,
     remote_loss_rate: f32,
@@ -147,6 +148,7 @@ impl PeerRuntime {
             active_path,
             last_direct_rx_ms: 0,
             last_any_rx_ms: 0,
+            last_link_up: true,
             rtt_ms: 20.0,
             loss_rate: 0.0,
             remote_loss_rate: 0.0,
@@ -228,7 +230,8 @@ impl MeshDaemon {
                 || cfg.relay_udp.is_some_and(|addr| !addr.ip().is_loopback())
                 || cfg.relay_wss.is_some_and(|addr| !addr.ip().is_loopback())
                 || cfg.peers.iter().any(|peer| {
-                    peer.direct_addr.is_some_and(|addr| !addr.ip().is_loopback())
+                    peer.direct_addr
+                        .is_some_and(|addr| !addr.ip().is_loopback())
                 })
                 || matches!(&tun, L3TunInterface::RealTun { .. }))
         {
@@ -424,11 +427,17 @@ impl MeshDaemon {
         }
 
         // 3. 握手重试 / 中继保活 / RTT 探活 / OSPF LSA 周期同步循环
+        // Router 节点使用 50ms 细粒度 tick 实现 < 300ms 快速切链故障检测；Leaf 保持 200ms 以节省移动端电量。
         {
             let st = Arc::clone(&shared);
             let mut rx = shutdown_rx.clone();
+            let tick_ms = if st.cfg.role == NodeRole::Leaf {
+                200
+            } else {
+                50
+            };
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
                 let mut round: u64 = 0;
                 loop {
                     tokio::select! {
@@ -626,6 +635,7 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
 
     let mut neighbors = Vec::new();
     let mut any_established = false;
+    let mut topology_changed = false;
 
     for (peer_id, peer_arc) in peer_list {
         let mut guard = peer_arc.lock().await;
@@ -702,15 +712,26 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             guard.active_path = Some(ActivePath::Relay);
         }
 
+        let dead_ms = if st.cfg.role == NodeRole::Leaf {
+            900
+        } else {
+            220
+        };
+        let link_up =
+            guard.last_any_rx_ms == 0 || now.saturating_sub(guard.last_any_rx_ms) <= dead_ms;
+        if link_up != guard.last_link_up {
+            guard.last_link_up = link_up;
+            topology_changed = true;
+        }
         neighbors.push(NeighborLink {
             peer: peer_id,
             rtt_ms: guard.rtt_ms,
             loss_rate: guard.effective_tx_loss(),
             metered: false,
-            up: true,
+            up: link_up,
         });
 
-        // 每 400ms 发一次加密 Keepalive Ping（附带本端观测到的对端下行丢包千分比，驱动双向按跳 FEC）
+        // 加密 Keepalive Ping（Router 每 100ms、Leaf 每 400ms；附带下行丢包千分比驱动双向按跳 FEC）
         if round.is_multiple_of(2) {
             let mut ping = [0u8; 11];
             ping[0] = PING_KIND;
@@ -728,8 +749,9 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
         }
     }
 
-    // 每 600ms 发布并同步一次 OSPF LSA
-    if any_established && round % 3 == 1 {
+    // 每 ~600ms 周期同步一次 OSPF LSA；一旦检测到邻居链路 Up/Down 跳变立即发布并泛洪以消除黑洞
+    let lsa_period = if st.cfg.role == NodeRole::Leaf { 3 } else { 12 };
+    if any_established && (topology_changed || round % lsa_period == 1) {
         let seq = st.lsa_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let proxy_subnets: Vec<SubnetAnnouncement> = st
             .cfg
