@@ -850,12 +850,77 @@ fn private_tree_state(root: &Path, desired: &Snapshot, published: bool) -> Resul
     Ok(complete)
 }
 
+/// A request derived from authenticated pinned Workspace metadata, never a caller URL.
+/// The in-process platform adapter must separately authorize the exact source and path.
+#[derive(Clone, Debug)]
+pub struct PrivateSourceRequest<'a> {
+    pub job: &'a str,
+    pub path: &'a str,
+    pub commit: &'a str,
+    pub content: Hash,
+    pub size: u64,
+}
+
+/// A trusted local adapter's explicit network/source admission contract.
+/// No external descriptor is accepted here. No default network or Cat fallback.
+/// Drop must cancel transport and close the scoped socket. The adapter must enforce
+/// its own network generation, TLS identity and resource policy throughout the read.
+/// This is an integration seam, not exposed to JNI, CLI, or remote task input.
+pub trait PrivateStreamSource {
+    type Reader: tokio::io::AsyncRead + Unpin;
+    fn current(&self, request: &PrivateSourceRequest<'_>) -> bool;
+    fn open(&self, request: &PrivateSourceRequest<'_>)
+        -> impl std::future::Future<Output = io::Result<Self::Reader>>;
+}
+
+struct NoSource;
+impl PrivateStreamSource for NoSource {
+    type Reader = tokio::io::Empty;
+    fn current(&self, _: &PrivateSourceRequest<'_>) -> bool { false }
+    async fn open(&self, _: &PrivateSourceRequest<'_>) -> io::Result<Self::Reader> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
+    }
+}
+
+async fn scoped_private_file<S: PrivateStreamSource>(
+    source: &S, req: &PrivateSourceRequest<'_>, file: &File,
+) -> Result<Vec<u8>, AttemptFailure> {
+    use tokio::io::AsyncReadExt;
+    let attempt = async {
+        if !source.current(req) { return Err(AttemptFailure::Rejected); }
+        let mut reader = source.open(req).await.map_err(|_| AttemptFailure::Rejected)?;
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            if !source.current(req) { return Err(AttemptFailure::Rejected); }
+            // At most one extra byte to detect an overlong source.
+            let limit = (file.size + 1 - bytes.len() as u64).min(buffer.len() as u64) as usize;
+            let n = reader.read(&mut buffer[..limit]).await.map_err(|_| AttemptFailure::Rejected)?;
+            if !source.current(req) { return Err(AttemptFailure::Rejected); }
+            if n == 0 { break; }
+            if bytes.len() as u64 + n as u64 > file.size { return Err(AttemptFailure::Integrity); }
+            bytes.extend_from_slice(&buffer[..n]);
+        }
+        Ok(bytes)
+    };
+    // Independent native chunk-manifest identity verification; no trusting a provider's digest.
+    checked_attempt(file, source_deadline(file.size), attempt).await
+}
+
 /** Download a fixed snapshot into an exclusive app-owned job directory.
  * Only the existing Workspace control channel is used (never direct HTTP).
  * The caller must supply its own canonical app-private root, not a remote path.
  */
 pub(super) async fn private_download<C: Ctl>(
     ctl: &C, root: &Path, job: &str, path: &str, at: &str,
+) -> Result<serde_json::Value, Failure> {
+    private_download_with_source::<C, NoSource>(ctl, root, job, path, at, None).await
+}
+
+// The explicit adapter applies only to missing content; metadata always comes
+// from the pinned Workspace. Existing verified local bytes require no network.
+pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>(
+    ctl: &C, root: &Path, job: &str, path: &str, at: &str, source: Option<&S>,
 ) -> Result<serde_json::Value, Failure> {
     use std::io::Write;
     if job.is_empty() || job.len() > 64 || !job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -926,16 +991,38 @@ pub(super) async fn private_download<C: Ctl>(
     }
     for (rel, file) in &desired.files {
         if complete.contains(rel) { continue; }
-        let locator = format!("{}@{at}", remote_path(&base, rel));
-        let bytes = retry_private_file(file, source_deadline(file.size),
-            &[Duration::from_millis(250), Duration::from_secs(1)], || workspace(ctl, &locator, file.size))
-            .await.map_err(|failure| invalid(format!("文件下载失败：{} ({})", rel, failure.label())))?;
+        let absolute = remote_path(&base, rel);
+        let request = PrivateSourceRequest { job, path: &absolute, commit: at, content: file.content, size: file.size };
+        let bytes = match source {
+            Some(source) => scoped_private_file(source, &request, file).await,
+            None => {
+                let locator = format!("{absolute}@{at}");
+                retry_private_file(file, source_deadline(file.size),
+                    &[Duration::from_millis(250), Duration::from_secs(1)], || workspace(ctl, &locator, file.size)).await
+            }
+        }.map_err(|failure| invalid(format!("文件下载失败：{} ({})", rel, failure.label())))?;
+        if source.is_some_and(|s| !s.current(&request)) {
+            return Err(invalid("文件下载授权已失效"));
+        }
         let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(stage.join(rel)).map_err(local)?;
         f.write_all(&bytes).map_err(local)?;
         f.sync_all().map_err(local)?;
     }
     private_tree_state(&stage, &desired, true)?;
+    // Only the already verified local tree is installed. Reject an observed
+    // revocation before publication of newly fetched content. A future JNI
+    // adapter must coordinate this check with its callback/publication lock.
+    if let Some(source) = source {
+        for (rel, file) in &desired.files {
+            if complete.contains(rel) { continue; }
+            let absolute = remote_path(&base, rel);
+            if !source.current(&PrivateSourceRequest { job, path: &absolute, commit: at,
+                content: file.content, size: file.size }) {
+                return Err(invalid("文件下载授权已失效"));
+            }
+        }
+    }
     fs::rename(&stage, &result).map_err(local)?;
     fs::File::open(&owner).and_then(|f| f.sync_all()).map_err(local)?;
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,

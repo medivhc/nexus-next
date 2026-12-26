@@ -372,3 +372,86 @@ fn private_download_recovers_verified_files_after_interruption() {
         assert_eq!(reconnected.first.load(Ordering::SeqCst), 1);
     });
 }
+
+#[test]
+fn scoped_source_uses_native_manifest_and_private_publication() {
+    use nexus_cli::{Ctl, drive::{PrivateSourceRequest, PrivateStreamSource, download_private_from_source}};
+    use nexus_runtime::CtlClient;
+    use nexus_wire::{CtlRequest, DriveRequest};
+    use std::{cell::Cell, io};
+    struct MetadataOnly<'a>(&'a nexus_cli::UnixCtl);
+    impl Ctl for MetadataOnly<'_> {
+        async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
+            assert!(matches!(&req, CtlRequest::Drive(DriveRequest::Ls { .. })),
+                "explicit source must not fall back to Workspace Cat");
+            self.0.open(req).await
+        }
+    }
+    struct Source<'a> { job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize> }
+    impl PrivateStreamSource for Source<'_> {
+        type Reader = io::Cursor<Vec<u8>>;
+        fn current(&self, req: &PrivateSourceRequest<'_>) -> bool {
+            assert_eq!(req.job, self.job);
+            assert_eq!(req.commit, self.pin);
+            assert!(matches!(req.path, "work:/a" | "work:/z"));
+            assert_eq!(req.size, 4);
+            let n = self.checks.get();
+            self.checks.set(n + 1);
+            self.mode != "denied" && !(self.mode == "lost" && n >= 2)
+                && !(self.mode == "tail-denied" && req.path == "work:/z")
+        }
+        async fn open(&self, req: &PrivateSourceRequest<'_>) -> io::Result<Self::Reader> {
+            self.opens.set(self.opens.get() + 1);
+            let bytes = match (self.mode, req.path) {
+                ("corrupt", _) => b"bad!".as_slice(),
+                ("partial", _) => b"o".as_slice(),
+                ("excess", _) => b"extra".as_slice(),
+                (_, "work:/a") => b"old!".as_slice(),
+                (_, "work:/z") => b"tail".as_slice(),
+                _ => unreachable!(),
+            };
+            Ok(io::Cursor::new(bytes.to_vec()))
+        }
+    }
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = nexus_cli::UnixCtl::new(&w.data_dir("laptop"), None);
+        let no_cat = MetadataOnly(&ctl);
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/a"], b"old!").await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/z"], b"tail").await.code, 0);
+        let commit = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "pinned"]).await;
+        let pin = commit["commit"].as_str().unwrap();
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/a"], b"new!").await.code, 0);
+        w.cli_ok("laptop", &["drive", "commit", "work", "-m", "new"]).await;
+        for (job, mode, expected_opens) in [("denied","denied",0), ("lost","lost",1),
+            ("corrupt","corrupt",1), ("partial","partial",1), ("excess","excess",1)] {
+            let source = Source { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0) };
+            let receipt = download_private_from_source(&no_cat, dir.path(), job, "work:/", pin, &source).await;
+            assert_eq!(receipt["ok"], false, "{receipt}");
+            assert_eq!(source.opens.get(), expected_opens);
+            assert!(!dir.path().join("downloads").join(job).join("content").exists());
+            assert!(!dir.path().join("downloads").join(job).join(".partial/a").exists());
+        }
+        let source = Source { job: "resume", pin, mode: "tail-denied", opens: Cell::new(0), checks: Cell::new(0) };
+        let interrupted = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
+        assert_eq!(interrupted["ok"], false);
+        assert_eq!(source.opens.get(), 1);
+        let owner = dir.path().join("downloads/resume");
+        assert_eq!(fs::read(owner.join(".partial/a")).unwrap(), b"old!");
+        assert!(!owner.join("content").exists());
+        let source = Source { job: "resume", pin, mode: "good", opens: Cell::new(0), checks: Cell::new(0) };
+        let receipt = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        assert_eq!(receipt["snapshot"], pin);
+        assert_eq!(receipt["reused_payload_bytes"], 4);
+        assert_eq!(receipt["materialized_payload_bytes"], 4);
+        assert_eq!(source.opens.get(), 1);
+        assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old!");
+        assert_eq!(fs::read(owner.join("content/z")).unwrap(), b"tail");
+        let duplicate = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &source).await;
+        assert_eq!(duplicate["ok"], true);
+        assert_eq!(source.opens.get(), 1);
+        assert_eq!(duplicate["materialized_payload_bytes"], 0);
+    });
+}
