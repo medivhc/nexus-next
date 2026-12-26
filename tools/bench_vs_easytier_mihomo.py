@@ -250,14 +250,31 @@ def evaluate_measurements(
             })
             continue
 
+        missing_zero_fields = [f for f in gate.get("require_zero_fields", []) if f not in entry]
+        if missing_zero_fields:
+            counts["NOT_RUN"] += 1
+            results.append({
+                "id": gid,
+                "pillar": gate["pillar"],
+                "requirement": gate["requirement"],
+                "status": "NOT_RUN",
+                "verdict": "NOT_RUN",
+                "env": env,
+                "min_env": gate["min_env"],
+                "actual": round(actual, 4),
+                "threshold": f"{gate['op']} {gate['threshold']} {gate['unit']}",
+                "reason": f"missing required zero fields: {', '.join(missing_zero_fields)}",
+                **details,
+            })
+            continue
+
         ok = _compare(actual, gate["op"], float(gate["threshold"]))
         extra_failures: list[str] = []
         for field in gate.get("require_zero_fields", []):
-            if field in entry:
-                v = entry[field]
-                if not _finite(v, allow_zero=True) or float(v) != 0.0:
-                    ok = False
-                    extra_failures.append(f"{field}={v} (must be 0)")
+            v = entry[field]
+            if not _finite(v, allow_zero=True) or float(v) != 0.0:
+                ok = False
+                extra_failures.append(f"{field}={v} (must be 0)")
 
         status = "PASS" if ok else "FAIL"
         counts[status] += 1

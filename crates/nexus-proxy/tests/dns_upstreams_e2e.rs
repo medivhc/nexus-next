@@ -251,3 +251,70 @@ async fn dot_and_doh_dns_upstreams_over_tls() {
     assert_eq!(&r_doh[r_doh.len() - 4..], &[198, 51, 100, 2]);
     doh_srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn doh_chunked_transfer_encoding_response_decoded_cleanly() {
+    let (server_cfg, client_cfg) = make_loopback_tls_configs();
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_srv = tokio::spawn(async move {
+        let (tcp, _) = doh_listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = tls.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = std::str::from_utf8(&buf[..header_end]).unwrap();
+        let cl: usize = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .parse()
+            .unwrap();
+        while buf.len() < header_end + 4 + cl {
+            let n = tls.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let query = &buf[header_end + 4..header_end + 4 + cl];
+        let resp = build_a_response(query, [198, 51, 100, 99]);
+        let (part1, part2) = resp.split_at(15);
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+            part1.len()
+        );
+        tls.write_all(http.as_bytes()).await.unwrap();
+        tls.write_all(part1).await.unwrap();
+        tls.write_all(format!("\r\n{:x}\r\n", part2.len()).as_bytes())
+            .await
+            .unwrap();
+        tls.write_all(part2).await.unwrap();
+        tls.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+        tls.shutdown().await.unwrap();
+    });
+
+    let q_doh = encode_dns_query(0x6666, "chunked.example", 1);
+    let r_doh = forward_doh_dns_with_tls(
+        &q_doh,
+        0x6666,
+        &format!("https://{doh_addr}/dns-query#localhost"),
+        Duration::from_secs(2),
+        client_cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(u16::from_be_bytes([r_doh[0], r_doh[1]]), 0x6666);
+    assert_eq!(&r_doh[r_doh.len() - 4..], &[198, 51, 100, 99]);
+    doh_srv.await.unwrap();
+}

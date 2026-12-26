@@ -275,3 +275,84 @@ fn r107_hard_constraints_and_mobile_leaf_protection_fail_closed() {
         }
     );
 }
+
+#[test]
+fn fixed_exit_rejects_path_id_spoofing_different_exit_identity() {
+    let cfg = PlannerConfig::default();
+    let hc = PathHardConstraints {
+        reject: false,
+        required_region: None,
+        fixed_exit: Some("east".into()),
+    };
+    let spoofed_west = cand(
+        "east", // 路径 ID 伪装为 east，但真实出口指向 west
+        EgressKind::MeshExit {
+            node_id: "west".into(),
+        },
+        Some("US"),
+    );
+    let real_east = cand(
+        "east-fast",
+        EgressKind::MeshExit {
+            node_id: "east".into(),
+        },
+        Some("US"),
+    );
+
+    // 仅存在伪装路径时必须 fail-closed
+    assert_eq!(
+        select_optimal_path(
+            &hc,
+            std::slice::from_ref(&spoofed_west),
+            &BTreeMap::new(),
+            FlowKind::Interactive,
+            None,
+            1_000,
+            &cfg
+        ),
+        PlanDecision::FailClosed {
+            reason: FailClosedReason::NoLegalCandidate
+        }
+    );
+
+    // 同时存在更快但伪装的 west 与真实 east 时，仅真实 east 可入选
+    let mut stats = BTreeMap::new();
+    stats.insert(
+        "east".into(),
+        PathHealth {
+            ewma_ttfb_ms: 5.0,
+            last_sample_ms: 1_000,
+            ..Default::default()
+        },
+    );
+    stats.insert(
+        "east-fast".into(),
+        PathHealth {
+            ewma_ttfb_ms: 40.0,
+            last_sample_ms: 1_000,
+            ..Default::default()
+        },
+    );
+    match select_optimal_path(
+        &hc,
+        &[spoofed_west, real_east],
+        &stats,
+        FlowKind::Interactive,
+        None,
+        1_000,
+        &cfg,
+    ) {
+        PlanDecision::Selected {
+            candidate_id, kind, ..
+        } => {
+            assert_eq!(candidate_id, "east-fast");
+            assert_eq!(
+                kind,
+                EgressKind::MeshExit {
+                    node_id: "east".into()
+                }
+            );
+        }
+        other => panic!("expected east-fast, got {other:?}"),
+    }
+}

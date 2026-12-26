@@ -135,18 +135,18 @@ impl UnifiedPolicyEngine {
             .domain
             .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
 
-        // Layer 0b: `.internal` 永远优先走网内 Mesh，绝不可被机场订阅劫持
+        // Layer 0b: 全局 Reject（优先于 `.internal` 与 R107，被全局拒绝的内部域名也绝不拨桥）
         if let Some(ref d) = domain_norm {
-            if d == "internal" || d.ends_with(".internal") {
-                return UnifiedDecision::MeshInternal;
-            }
-            // Layer 0c: 全局 Reject
             if self
                 .global_reject_suffixes
                 .iter()
                 .any(|s| domain_matches_suffix(d, s))
             {
                 return UnifiedDecision::RejectByRule;
+            }
+            // Layer 0c: 未被全局拒绝的 `.internal` 永远优先走网内 Mesh，绝不可被机场订阅劫持
+            if d == "internal" || d.ends_with(".internal") {
+                return UnifiedDecision::MeshInternal;
             }
             // Layer 0d: 全局 R107 硬约束策略（绝不可被订阅绕过）
             for (suffix, pol_name) in &self.global_r107_domain_rules {

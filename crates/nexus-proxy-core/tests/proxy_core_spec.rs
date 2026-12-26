@@ -538,3 +538,64 @@ fn f408_unified_security_pipeline_r107_fail_closed_and_proxy_groups() {
     };
     assert_eq!(select_from_group(&fb, None, &health, 0), Some(vec!["hk-1"]));
 }
+
+#[test]
+fn global_reject_precedes_internal_domain() {
+    let engine = UnifiedPolicyEngine {
+        global_reject_suffixes: vec!["blocked.internal".into()],
+        global_r107_domain_rules: vec![],
+        r107_policies: BTreeMap::new(),
+        app_cross_rules: vec![],
+        app_whole_rules: BTreeMap::new(),
+        proxy_groups: BTreeMap::new(),
+        selected_overrides: BTreeMap::new(),
+        clash_engine: CompiledRuleEngine::compile(vec![]),
+        default_action: "DIRECT".into(),
+    };
+    let health = BTreeMap::new();
+    assert_eq!(
+        engine.decide(
+            &MatchContext {
+                domain: Some("blocked.internal"),
+                ..Default::default()
+            },
+            UidTrustState::NotRequired,
+            &[],
+            &health,
+            0,
+        ),
+        UnifiedDecision::RejectByRule
+    );
+    assert_eq!(
+        engine.decide(
+            &MatchContext {
+                domain: Some("nas.allowed.internal"),
+                ..Default::default()
+            },
+            UidTrustState::NotRequired,
+            &[],
+            &health,
+            0,
+        ),
+        UnifiedDecision::MeshInternal
+    );
+}
+
+#[test]
+fn fakeip_pool_updates_lru_order_on_hit_for_v4_and_v6() {
+    let mut pool = DualStackFakeIpPool::new(64);
+    let mut allocs = Vec::with_capacity(64);
+    for i in 0..64 {
+        allocs.push(pool.allocate(&format!("d{i}.example")));
+    }
+    // 重新访问 d0.example 使其成为最近使用，因此第 65 项应淘汰 d1.example 而保留 d0.example
+    assert_eq!(pool.allocate("d0.example"), allocs[0]);
+    let (v4_64, v6_64) = pool.allocate("d64.example");
+
+    assert_eq!(pool.lookup_v4(allocs[0].0), Some("d0.example"));
+    assert_eq!(pool.lookup_v6(allocs[0].1), Some("d0.example"));
+    assert_eq!(pool.lookup_v4(allocs[1].0), None);
+    assert_eq!(pool.lookup_v6(allocs[1].1), None);
+    assert_eq!(pool.lookup_v4(v4_64), Some("d64.example"));
+    assert_eq!(pool.lookup_v6(v6_64), Some("d64.example"));
+}
