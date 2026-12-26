@@ -585,7 +585,7 @@ fn owner_source_registry_real_cli() {
         assert!(context.resolve(&identity, "work:/missing", pin).await.is_err());
         assert!(context.owner_current().await.is_ok());
         let guarded = context.hold_current(&record, &request).unwrap();
-        assert_eq!(guarded.descriptors(), &[record.clone()]);
+        assert_eq!(guarded.descriptors(), std::slice::from_ref(&record));
         drop(guarded);
         let registry = data_dir.join("workspace-source-authority-v1");
         let record_path = registry.join("s1.json");
