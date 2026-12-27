@@ -651,7 +651,25 @@ async fn deliver_with_http<C: Ctl>(
     if let Some(path) = alternates.keys().next() {
         return Err(invalid(format!("来源清单路径不在目标快照里：{path}")));
     }
-    let plan = plan_directory(desired.files.iter().map(|(p, f)| (p.clone(), f.content)), &present, source_map);
+    // Baseline files were all verified above. Index content independently of
+    // its old path, so renames and copies do not require a remote fetch.
+    // Prefer the same path; otherwise choose a deterministic verified donor.
+    let mut donors = BTreeMap::new();
+    for (old_path, hash) in &present {
+        donors.entry((*hash, baseline.files[old_path].size)).or_insert(old_path);
+    }
+    let mut reuse_from = BTreeMap::new();
+    let mut present_for_plan = BTreeMap::new();
+    for (rel, file) in &desired.files {
+        let same = present.get(rel) == Some(&file.content)
+            && baseline.files.get(rel).is_some_and(|old| old.size == file.size);
+        let donor = if same { Some(rel) } else { donors.get(&(file.content, file.size)).copied() };
+        if let Some(donor) = donor {
+            reuse_from.insert(rel.clone(), donor.to_owned());
+            present_for_plan.insert(rel.clone(), file.content);
+        }
+    }
+    let plan = plan_directory(desired.files.iter().map(|(p, f)| (p.clone(), f.content)), &present_for_plan, source_map);
     let parent = dest.parent().expect("目标有上级目录");
     let stage = tempfile::Builder::new().prefix(".nexus-deliver-").tempdir_in(parent).map_err(local)?;
     let target = stage.path().join("tree");
@@ -667,7 +685,12 @@ async fn deliver_with_http<C: Ctl>(
         f.set_permissions(fs::Permissions::from_mode(permissions)).map_err(local)
     };
     for rel in &plan.already_present {
-        let bytes = read_local(&dest.join(rel), &baseline.files[rel])?;
+        let donor = &reuse_from[rel];
+        let bytes = read_local(&dest.join(donor), &baseline.files[donor])?;
+        if !matches(&bytes, &desired.files[rel]) {
+            return Err(invalid(format!("复用的文件与目标快照不一致：{rel}")));
+        }
+        // Apply the desired executable bit, not the donor's mode.
         write_file(rel, &bytes)?;
     }
     let mut transferred_bytes = 0;
