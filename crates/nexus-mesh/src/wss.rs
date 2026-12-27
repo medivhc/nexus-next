@@ -31,12 +31,48 @@ pub fn compute_ws_accept(client_key: &str) -> String {
     BASE64.encode(digest)
 }
 
+/// 校验 WSS TLS SNI / HTTP `Host` 域名，防止空值或 CRLF/空白符 HTTP 头注入。
+pub fn validate_wss_sni(host_sni: &str) -> io::Result<()> {
+    if host_sni.is_empty()
+        || host_sni.len() > 253
+        || host_sni
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b':')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WSS SNI host",
+        ));
+    }
+    ServerName::try_from(host_sni.to_string())
+        .map(|_| ())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI"))
+}
+
+/// 校验 WSS Upgrade 路径，要求以 `/` 开头且不含空白符或控制字符（防 HTTP 请求行注入）。
+pub fn validate_wss_path(path: &str) -> io::Result<()> {
+    if !path.starts_with('/')
+        || path.len() > 256
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WSS path",
+        ));
+    }
+    Ok(())
+}
+
 /// 发起 WSS (TLS 1.3 + ALPN `http/1.1` + RFC 6455 Upgrade) 连接。
 pub async fn connect_wss(
     remote: SocketAddr,
     host_sni: &str,
     path: &str,
 ) -> io::Result<TlsStream<TcpStream>> {
+    validate_wss_sni(host_sni)?;
+    validate_wss_path(path)?;
     let tcp = TcpStream::connect(remote).await?;
     let _ = tcp.set_nodelay(true);
     let cfg = make_client_config(vec![ALPN_HTTP11.to_vec()]);

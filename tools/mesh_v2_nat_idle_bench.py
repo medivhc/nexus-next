@@ -26,8 +26,10 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NAT_SCENARIOS = ("cone_cone", "restricted_cone", "symmetric_cone", "symmetric_symmetric")
-NS = {"R": "c1R", "A": "c1A", "B": "c1B", "C": "c1C"}
-NET = {"A": "10.92.1", "B": "10.92.2", "C": "10.92.3"}
+NS = {"W": "c1W", "NA": "c1NA", "NC": "c1NC", "A": "c1A", "B": "c1B", "C": "c1C"}
+WAN_NET = "198.51.100"
+WAN_IP = {"B": f"{WAN_NET}.2", "NA": f"{WAN_NET}.10", "NC": f"{WAN_NET}.20"}
+LAN_NET = {"A": "10.92.1", "C": "10.92.3"}
 
 
 def detect_direct_by_relay_bytes(payload_bytes: int, relay_delta_bytes: int) -> bool:
@@ -135,31 +137,41 @@ print(json.dumps({{"client_hello": count, "total_packets": total_pkts}}))
     return int(data.get("client_hello", 0)), int(data.get("total_packets", 0))
 
 
-def setup_nat_scenario(scenario: str) -> None:
-    """在路由器命名空间 R 上配置严格且对等的 NAT 规则组合（A/C 均仅能主动访问公网 B 或回复已建连流量）。"""
-    sh(*in_ns("R", "iptables", "-t", "nat", "-F"))
-    sh(*in_ns("R", "iptables", "-F", "FORWARD"))
-    if scenario == "cone_cone":
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['A']}.0/24", "-j", "MASQUERADE"))
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['C']}.0/24", "-j", "MASQUERADE"))
-    elif scenario == "restricted_cone":
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['A']}.0/24", "-j", "MASQUERADE"))
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['C']}.0/24", "-j", "MASQUERADE"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['C']}.0/24", "-d", f"{NET['A']}.0/24", "-j", "DROP"))
-    elif scenario == "symmetric_cone":
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['A']}.0/24", "-j", "MASQUERADE", "--random-fully"))
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['C']}.0/24", "-j", "MASQUERADE"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['C']}.0/24", "-d", f"{NET['A']}.0/24", "-j", "DROP"))
-    elif scenario == "symmetric_symmetric":
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['A']}.0/24", "-j", "MASQUERADE", "--random-fully"))
-        sh(*in_ns("R", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NET['C']}.0/24", "-j", "MASQUERADE", "--random-fully"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['A']}.0/24", "-d", f"{NET['C']}.0/24", "-j", "DROP"))
-        sh(*in_ns("R", "iptables", "-A", "FORWARD", "-s", f"{NET['C']}.0/24", "-d", f"{NET['A']}.0/24", "-j", "DROP"))
+def _configure_nat_box(nat_node: str, wan_if: str, lan_if: str, lan_host_ip: str, mode: str) -> None:
+    """在独立 NAT 网关命名空间上配置标准 RFC 3489 语义（full_cone / restricted_cone / symmetric）。"""
+    sh(*in_ns(nat_node, "iptables", "-t", "nat", "-F"))
+    sh(*in_ns(nat_node, "iptables", "-F", "FORWARD"))
+    sh(*in_ns(nat_node, "iptables", "-P", "FORWARD", "DROP"))
+    sh(*in_ns(nat_node, "iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
+    sh(*in_ns(nat_node, "iptables", "-A", "FORWARD", "-i", lan_if, "-o", wan_if, "-j", "ACCEPT"))
+
+    if mode == "full_cone":
+        sh(*in_ns(nat_node, "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", wan_if, "-j", "MASQUERADE"))
+        sh(*in_ns(nat_node, "iptables", "-t", "nat", "-A", "PREROUTING", "-i", wan_if, "-p", "udp", "-j", "DNAT", "--to-destination", lan_host_ip))
+        sh(*in_ns(nat_node, "iptables", "-A", "FORWARD", "-i", wan_if, "-o", lan_if, "-p", "udp", "-j", "ACCEPT"))
+    elif mode == "restricted_cone":
+        # 端口保持映射 + 严格状态过滤：仅允许双向打洞建立的 conntrack 回流
+        sh(*in_ns(nat_node, "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", wan_if, "-j", "MASQUERADE"))
+    elif mode == "symmetric":
+        # 对不同目标随机化外网源端口 + 严格状态过滤
+        sh(*in_ns(nat_node, "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", wan_if, "-j", "MASQUERADE", "--random-fully"))
     else:
+        raise ValueError(f"unknown NAT mode: {mode}")
+
+
+def setup_nat_scenario(scenario: str) -> None:
+    """在两个独立 NAT 网关（c1NA / c1NC）上配置对等的 RFC 3489 NAT 组合。"""
+    modes = {
+        "cone_cone": ("full_cone", "full_cone"),
+        "restricted_cone": ("restricted_cone", "restricted_cone"),
+        "symmetric_cone": ("symmetric", "full_cone"),
+        "symmetric_symmetric": ("symmetric", "symmetric"),
+    }
+    if scenario not in modes:
         raise ValueError(f"unknown NAT scenario: {scenario}")
+    mode_a, mode_c = modes[scenario]
+    _configure_nat_box("NA", "c1NAe", "c1NAl", f"{LAN_NET['A']}.2", mode_a)
+    _configure_nat_box("NC", "c1NCe", "c1NCl", f"{LAN_NET['C']}.2", mode_c)
 
 
 def main() -> int:
@@ -205,22 +217,44 @@ def main() -> int:
 
     def net_up() -> None:
         cleanup()
-        sh("ip", "netns", "add", NS["R"])
-        sh("ip", "-n", NS["R"], "link", "set", "lo", "up")
-        for k in ("net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0"):
-            sh(*in_ns("R", "sysctl", "-qw", k))
-        for node in ("A", "B", "C"):
-            ns, net = NS[node], NET[node]
+        # 1. 公网交换域 c1W（Linux bridge 连接公网中继 B 以及独立 NAT 网关 NA / NC）
+        sh("ip", "netns", "add", NS["W"])
+        sh("ip", "-n", NS["W"], "link", "set", "lo", "up")
+        sh("ip", "-n", NS["W"], "link", "add", "br0", "type", "bridge")
+        sh("ip", "-n", NS["W"], "link", "set", "br0", "up")
+
+        for wan_node in ("B", "NA", "NC"):
+            ns = NS[wan_node]
             sh("ip", "netns", "add", ns)
             sh("ip", "-n", ns, "link", "set", "lo", "up")
-            sh("ip", "link", "add", f"c1{node}r", "type", "veth", "peer", "name", f"c1{node}e")
-            sh("ip", "link", "set", f"c1{node}r", "netns", NS["R"])
-            sh("ip", "link", "set", f"c1{node}e", "netns", ns)
-            sh("ip", "-n", NS["R"], "addr", "add", f"{net}.1/24", "dev", f"c1{node}r")
-            sh("ip", "-n", NS["R"], "link", "set", f"c1{node}r", "up")
-            sh("ip", "-n", ns, "addr", "add", f"{net}.2/24", "dev", f"c1{node}e")
-            sh("ip", "-n", ns, "link", "set", f"c1{node}e", "up")
-            sh("ip", "-n", ns, "route", "add", "default", "via", f"{net}.1")
+            w_if = f"c1{wan_node}w"
+            e_if = f"c1{wan_node}e"
+            sh("ip", "link", "add", w_if, "type", "veth", "peer", "name", e_if)
+            sh("ip", "link", "set", w_if, "netns", NS["W"])
+            sh("ip", "link", "set", e_if, "netns", ns)
+            sh("ip", "-n", NS["W"], "link", "set", w_if, "master", "br0")
+            sh("ip", "-n", NS["W"], "link", "set", w_if, "up")
+            sh("ip", "-n", ns, "addr", "add", f"{WAN_IP[wan_node]}/24", "dev", e_if)
+            sh("ip", "-n", ns, "link", "set", e_if, "up")
+
+        # 2. 两个独立 NAT 后的私网主机 A (10.92.1.2) 和 C (10.92.3.2)
+        for host, nat_node in (("A", "NA"), ("C", "NC")):
+            for k in ("net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0"):
+                sh(*in_ns(nat_node, "sysctl", "-qw", k))
+            ns_h = NS[host]
+            sh("ip", "netns", "add", ns_h)
+            sh("ip", "-n", ns_h, "link", "set", "lo", "up")
+            lan_if = f"c1{nat_node}l"
+            h_if = f"c1{host}e"
+            net = LAN_NET[host]
+            sh("ip", "link", "add", lan_if, "type", "veth", "peer", "name", h_if)
+            sh("ip", "link", "set", lan_if, "netns", NS[nat_node])
+            sh("ip", "link", "set", h_if, "netns", ns_h)
+            sh("ip", "-n", NS[nat_node], "addr", "add", f"{net}.1/24", "dev", lan_if)
+            sh("ip", "-n", NS[nat_node], "link", "set", lan_if, "up")
+            sh("ip", "-n", ns_h, "addr", "add", f"{net}.2/24", "dev", h_if)
+            sh("ip", "-n", ns_h, "link", "set", h_if, "up")
+            sh("ip", "-n", ns_h, "route", "add", "default", "via", f"{net}.1")
 
     def spawn(node: str, *cmd: str, name: str = "p") -> subprocess.Popen[bytes]:
         log = (tmp / f"{node}-{name}-{len(procs)}.log").open("wb")
@@ -239,6 +273,7 @@ def main() -> int:
 
     def probe_idle_tls() -> dict[str, object]:
         net_up()
+        setup_nat_scenario("restricted_cone")
         try:
             nx = str(args.nexus_mesh_bin)
             spawn(
@@ -250,7 +285,7 @@ def main() -> int:
             spawn(
                 "A", nx, "--insecure-isolated-lab", "--network", "c1-idle", "--node", "alice",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob",
-                "--peer", f"bob={NET['B']}.2:34500", "--no-tun", "--role", "leaf", name="idle-A",
+                "--peer", f"bob={WAN_IP['B']}:34500", "--no-tun", "--role", "leaf", name="idle-A",
             )
             # Warmup handshake settles before entering idle observation window
             time.sleep(3.0)
@@ -270,7 +305,7 @@ def main() -> int:
                 "reason": "unreachable",
             }
         # Allow punch/path optimization briefly after first reachability
-        time.sleep(1.5)
+        time.sleep(3.0)
         srv_code = (
             "import socket, struct; s=socket.socket(); s.setsockopt(1,2,1); s.bind(('0.0.0.0',9300)); "
             "s.listen(1); s.settimeout(20); c,_=s.accept(); c.settimeout(20); "
@@ -337,13 +372,15 @@ def main() -> int:
             spawn(
                 "A", nx, "--insecure-isolated-lab", "--network", f"c1-{sc}", "--node", "alice",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob,charlie",
-                "--peer", f"bob={NET['B']}.2:34500", "--peer", "charlie=relay",
+                "--peer", f"bob={WAN_IP['B']}:34500", "--peer", "charlie=relay",
+                "--trusted-endpoint-introducer", "bob",
                 "--tun", "nm0", name=f"nxA-{sc}",
             )
             spawn(
                 "C", nx, "--insecure-isolated-lab", "--network", f"c1-{sc}", "--node", "charlie",
                 "--listen", "0.0.0.0:34500", "--members", "alice,bob,charlie",
-                "--peer", f"bob={NET['B']}.2:34500", "--peer", "alice=relay",
+                "--peer", f"bob={WAN_IP['B']}:34500", "--peer", "alice=relay",
+                "--trusted-endpoint-introducer", "bob",
                 "--tun", "nm0", "--status-file", str(st_c), name=f"nxC-{sc}",
             )
             vip_c = None
@@ -370,9 +407,9 @@ def main() -> int:
                   "-l", "udp://0.0.0.0:11010", "--ipv4", "10.127.127.2", name=f"etB-{sc}")
             time.sleep(0.5)
             spawn("A", et, "--network-name", f"c1-{sc}", "--network-secret", "bench123",
-                  "-p", f"udp://{NET['B']}.2:11010", "--ipv4", "10.127.127.1", name=f"etA-{sc}")
+                  "-p", f"udp://{WAN_IP['B']}:11010", "--ipv4", "10.127.127.1", name=f"etA-{sc}")
             spawn("C", et, "--network-name", f"c1-{sc}", "--network-secret", "bench123",
-                  "-p", f"udp://{NET['B']}.2:11010", "--ipv4", "10.127.127.3", name=f"etC-{sc}")
+                  "-p", f"udp://{WAN_IP['B']}:11010", "--ipv4", "10.127.127.3", name=f"etC-{sc}")
             et_det = probe_direct_transfer("10.127.127.3")
             et_results[sc] = bool(et_det["direct"])
             details[sc] = {"nexus": nx_det, "easytier": et_det}

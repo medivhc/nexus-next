@@ -109,7 +109,7 @@ def groups_for_paths(paths: Iterable[str], event: str, root=None) -> tuple[str, 
     root_path = root if root is not None else DEFAULT_ROOT
     _validate_shard_names()
     workspace = workspace_crates(root_path)
-    direct, _affected = affected_crates(path_list, root_path)
+    direct, affected = affected_crates(path_list, root_path)
     manual_doc = "docs/manual.md" in path_list
     if not direct:
         return ("l3-infra",) if manual_doc else ()
@@ -118,7 +118,9 @@ def groups_for_paths(paths: Iterable[str], event: str, root=None) -> tuple[str, 
     if direct == workspace:
         return TEST_SHARDS
     selected: set[str] = {"l3-infra"} if manual_doc else set()
-    for crate in direct:
+    # Include transitive reverse dependencies (including dev/build edges).
+    # A targeted crate reaching a core consumer must not bypass that consumer’s shards.
+    for crate in affected:
         if crate in FULL_IMPACT_CRATES:
             return TEST_SHARDS
         if crate not in TARGETED_CRATES:

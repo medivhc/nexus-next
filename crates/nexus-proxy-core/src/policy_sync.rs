@@ -103,6 +103,7 @@ pub enum SyncError {
     UnauthorizedSigner,
     InvalidSignature,
     StaleOrRollbackRevision,
+    InvalidPolicy,
 }
 
 /// 设备本地省电档位（绝不被远端全局策略覆盖）。

@@ -492,3 +492,74 @@ async fn f405_2_multihop_ospf_forwarding_and_ttl_loop_guard() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn f401_3_configurable_relay_wss_sni_and_path_with_injection_guard() {
+    // 1. 拒绝 CRLF/空白符/非法路径注入
+    assert!(nexus_mesh::wss::validate_wss_sni("bad.host\r\nX-Injected: 1").is_err());
+    assert!(nexus_mesh::wss::validate_wss_sni("").is_err());
+    assert!(nexus_mesh::wss::validate_wss_sni("host/path").is_err());
+    assert!(nexus_mesh::wss::validate_wss_path("no-leading-slash").is_err());
+    assert!(nexus_mesh::wss::validate_wss_path("/bad path").is_err());
+    assert!(nexus_mesh::wss::validate_wss_path("/bad\r\n").is_err());
+    assert!(
+        RelayServer::start_with_sni("127.0.0.1:0".parse().unwrap(), &[])
+            .await
+            .is_err()
+    );
+
+    // 2. 启动自定义 SNI 的 443 复用中继，使用自定义 SNI 与自定义 Upgrade 路径建连并盲转密文
+    let custom_sni = "cdn.edge-relay.example";
+    let custom_path = "/ws/edge-v2";
+    let relay = RelayServer::start_with_sni("127.0.0.1:0".parse().unwrap(), &[custom_sni])
+        .await
+        .unwrap();
+
+    let (node_a, node_b, mut sess_a, mut sess_b) = make_session_pair(0x51, 0x52);
+    let seed_a = [0x51u8; 32];
+    let seed_b = [0x52u8; 32];
+
+    let mut cli_a = connect_wss(relay.tcp_addr(), custom_sni, custom_path)
+        .await
+        .unwrap();
+    write_ws_binary(&mut cli_a, &encode_signed_register_now(&seed_a), true)
+        .await
+        .unwrap();
+    let ack_a = read_ws_binary(&mut cli_a).await.unwrap();
+    assert_eq!(
+        decode_relay_packet(&ack_a),
+        Some(RelayPacket::RegisteredAck)
+    );
+
+    let mut cli_b = connect_wss(relay.tcp_addr(), custom_sni, custom_path)
+        .await
+        .unwrap();
+    write_ws_binary(&mut cli_b, &encode_signed_register_now(&seed_b), true)
+        .await
+        .unwrap();
+    let ack_b = read_ws_binary(&mut cli_b).await.unwrap();
+    assert_eq!(
+        decode_relay_packet(&ack_b),
+        Some(RelayPacket::RegisteredAck)
+    );
+
+    let sealed = sess_a
+        .seal_packet(FrameType::DataL3, 0, None, b"custom-sni-wss-ok")
+        .unwrap();
+    write_ws_binary(&mut cli_a, &encode_forward(node_b, &sealed), true)
+        .await
+        .unwrap();
+    let got_b = read_ws_binary(&mut cli_b).await.unwrap();
+    let (_, pt_b) = sess_b.open_packet(&got_b).unwrap();
+    assert_eq!(pt_b, b"custom-sni-wss-ok");
+
+    let back = sess_b
+        .seal_packet(FrameType::DataL3, 0, None, b"custom-sni-reply")
+        .unwrap();
+    write_ws_binary(&mut cli_b, &encode_forward(node_a, &back), true)
+        .await
+        .unwrap();
+    let got_a = read_ws_binary(&mut cli_a).await.unwrap();
+    let (_, pt_a) = sess_a.open_packet(&got_a).unwrap();
+    assert_eq!(pt_a, b"custom-sni-reply");
+}

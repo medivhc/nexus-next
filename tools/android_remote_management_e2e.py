@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 from android_enrollment_e2e import APP, DATA, Device, command, host_fixture, wait_for
 from android_proxy_e2e import BYPASS, LOG_TAG, PROBE_ACTIVITY, PROXY, Emulator, build_probes
 from android_proxy_fixtures import EchoTcp, EchoUdp, Socks5, TcpServer, UdpServer
+from android_capture_diagnostic import collect, probe_with_failure_evidence
 
 
 LOCKDOWN_CONTROLLER = """
@@ -311,7 +312,11 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     rebuilt_vpn = probe.vpn_id()
     assert rebuilt_vpn and rebuilt_vpn != locked_vpn, "confirmed publication did not replace the VPN"
     verify_blocked(probe, events, echo, host, "captured-and-rejected")
-    probe.probe(PROXY, "after-capture-rebuild", echo, "socks-tcp", "socks-udp", host=host)
+    probe_with_failure_evidence(
+        lambda: probe.probe(PROXY, "after-capture-rebuild", echo, "socks-tcp", "socks-udp", host=host),
+        lambda: collect(admin, device, probe, events, echo, PROXY, BYPASS, operation_id, revision + 1, locked_vpn),
+        os.environ.get("NEXUS_CAPTURE_DIAGNOSTIC_FILE"),
+    )
     flows = admin("manage", "state", "phone", "--view", "flows")["state"]["flows"]["flows"]
     rejected = {
         flow["protocol"] for flow in flows

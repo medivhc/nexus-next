@@ -33,13 +33,11 @@ import tomllib
 
 from change_plan import (
     EXECUTED_DOCS,
-    NON_NATIVE_APP_DIRS,
     WEB_DIRS,
     WIRE_CRATES,
     Plan,
     classify,
     is_document,
-    is_non_product_workflow,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -181,8 +179,6 @@ def affected_crates(paths: list[str], root: Path) -> tuple[set[str], set[str]]:
     for path in paths:
         if is_document(path) or path in EXECUTED_DOCS:
             continue
-        if path.startswith(NON_NATIVE_APP_DIRS) or is_non_product_workflow(path):
-            continue
         parts = PurePosixPath(path).parts
         if parts[0] == "crates" and len(parts) >= 3 and parts[1] in workspace:
             direct.add(parts[1])
@@ -205,6 +201,27 @@ def affected_crates(paths: list[str], root: Path) -> tuple[set[str], set[str]]:
     if global_change:
         affected = set(workspace)
     return direct, affected
+
+
+def widen_plan(plan: Plan, direct: set[str], affected: set[str]) -> Plan:
+    """Promote lane flags for transitive consumers, including dev/build edges.
+
+    Treat each newly affected crate like a changed source path. Unknown crates
+    fall back to every lane through the shared path classifier.
+    """
+    dependent = classify([f"crates/{crate}/Cargo.toml" for crate in sorted(affected - direct)],
+                         "pull_request")
+    return Plan(smoke=plan.smoke or dependent.smoke, full=plan.full or dependent.full,
+                compat=plan.compat or dependent.compat, web=plan.web or dependent.web,
+                platforms=plan.platforms or dependent.platforms)
+
+
+def classify_with_dependencies(paths: list[str], event: str, root: Path = ROOT) -> Plan:
+    plan = classify(paths, event)
+    if event != "pull_request":
+        return plan
+    direct, affected = affected_crates(paths, root)
+    return widen_plan(plan, direct, affected)
 
 
 def dependency_closure(targets: set[str], root: Path) -> set[str]:
@@ -338,19 +355,30 @@ def _android_steps(paths: list[str], affected: set[str], root: Path) -> list[Ste
 
 
 def _vendor_steps(paths: list[str], root: Path) -> list[Step]:
-    """vendor/iroh 被 workspace exclude；改到它或其 vendored 依赖时跑路径选择单测门禁。"""
+    """vendor 被 workspace exclude；改到 iroh 或其 vendored 依赖时跑路径选择与交互冗余回归单测门禁。"""
     watched = ("vendor/iroh/", "vendor/iroh-relay/", "vendor/noq/", "vendor/noq-proto/", "vendor/noq-udp/")
     if not any(p.startswith(watched) for p in paths):
         return []
-    if not (root / "vendor/iroh/Cargo.toml").exists():
-        return []
-    return [Step(
-        "vendor:iroh-path-selector-tests",
-        ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
-         "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
-         "--lib", "socket::biased_rtt_path_selector::"),
-        "test",
-    )]
+    steps: list[Step] = []
+    if (root / "vendor/iroh/Cargo.toml").exists():
+        steps.append(Step(
+            "vendor:iroh-path-selector-tests",
+            ("env", "CARGO_TARGET_DIR=target/vendor-iroh",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/iroh/Cargo.toml",
+             "--lib", "socket::biased_rtt_path_selector::"),
+            "test",
+        ))
+    if (root / "vendor/noq-proto/Cargo.toml").exists():
+        # 交互冗余回归：优先级 8 副本在接收端只交付一次、优先级 7 不多发。
+        # 与 crates/nexus-wire 的 TrafficClass::priority / tests/class.rs 阈值断言耦合。
+        steps.append(Step(
+            "vendor:noq-proto-interactive-redundancy-tests",
+            ("env", "CARGO_TARGET_DIR=target/vendor-noq-proto",
+             "cargo", "test", "--locked", "--quiet", "--manifest-path", "vendor/noq-proto/Cargo.toml",
+             "--lib", "nexus_interactive_duplicate_delivered_once_and_datagram_priority_not_duplicated"),
+            "test",
+        ))
+    return steps
 
 
 def _protocol_steps(plan: Plan, affected: set[str], root: Path) -> list[Step]:
@@ -367,8 +395,8 @@ def _protocol_steps(plan: Plan, affected: set[str], root: Path) -> list[Step]:
 
 
 def build_plan(paths: list[str], root: Path = ROOT) -> VerifyPlan:
-    plan = classify(paths, "pull_request")
     direct, affected = affected_crates(paths, root)
+    plan = widen_plan(classify(paths, "pull_request"), direct, affected)
     steps: list[Step] = [
         Step("l0:structure-trace-license", ("python3", "tools/check.py"), "l0"),
         Step("l0:check-self-test", ("python3", "tools/check.py", "--self-test"), "l0"),
@@ -463,7 +491,7 @@ def git_changed_paths(base: str, root: Path = ROOT) -> list[str]:
     if rev.returncode != 0:
         raise ValueError(f"无法解析基线 {base!r}，请确认本地存在该引用（例如先 git fetch origin）")
     base_sha = os.fsdecode(rev.stdout.strip())
-    diff = _git(["diff", "--name-only", "-z", base_sha, "--"], root)
+    diff = _git(["diff", "--no-renames", "--name-only", "-z", base_sha, "--"], root)
     if diff.returncode != 0:
         raise ValueError(f"git diff 失败：{os.fsdecode(diff.stderr).strip()[:300]}")
     untracked = _git(["ls-files", "--others", "--exclude-standard", "-z"], root)

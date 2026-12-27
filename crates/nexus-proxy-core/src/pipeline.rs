@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::{
-    select_from_group, CachedHealth, CompiledRuleEngine, MatchContext, ProxyGroupSpec,
+    select_from_group_with_rr, CachedHealth, CompiledRuleEngine, MatchContext, ProxyGroupSpec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +126,19 @@ impl UnifiedPolicyEngine {
         proxy_health: &BTreeMap<String, CachedHealth>,
         flow_hash: u64,
     ) -> UnifiedDecision {
+        self.decide_with_rr(ctx, uid_state, exits, proxy_health, flow_hash, flow_hash)
+    }
+
+    /// 区分一致性哈希 `flow_hash` 与轮询游标 `rr_seq` 的统一决策入口。
+    pub fn decide_with_rr(
+        &self,
+        ctx: &MatchContext<'_>,
+        uid_state: UidTrustState,
+        exits: &[ExitCandidate],
+        proxy_health: &BTreeMap<String, CachedHealth>,
+        flow_hash: u64,
+        rr_seq: u64,
+    ) -> UnifiedDecision {
         // Layer 0a: 未知/冲突 UID 严格 fail-closed
         if uid_state == UidTrustState::UnknownOrConflicting {
             return UnifiedDecision::RejectFailClosed(FailClosedReason::UnknownOrConflictingUid);
@@ -162,7 +175,13 @@ impl UnifiedPolicyEngine {
                 if r.app_package.eq_ignore_ascii_case(pkg)
                     && domain_matches_suffix(d, &r.domain_suffix)
                 {
-                    return self.resolve_app_target(&r.target, exits, proxy_health, flow_hash);
+                    return self.resolve_app_target(
+                        &r.target,
+                        exits,
+                        proxy_health,
+                        flow_hash,
+                        rr_seq,
+                    );
                 }
             }
         }
@@ -170,7 +189,7 @@ impl UnifiedPolicyEngine {
         // Layer 2: App 整应用策略
         if let Some(pkg) = ctx.app_package {
             if let Some(target) = self.app_whole_rules.get(pkg) {
-                return self.resolve_app_target(target, exits, proxy_health, flow_hash);
+                return self.resolve_app_target(target, exits, proxy_health, flow_hash, rr_seq);
             }
         }
 
@@ -180,7 +199,7 @@ impl UnifiedPolicyEngine {
             .match_request(ctx)
             .map(|(_, a)| a)
             .unwrap_or(self.default_action.as_str());
-        self.resolve_action_name(action, exits, proxy_health, flow_hash)
+        self.resolve_action_name(action, exits, proxy_health, flow_hash, rr_seq)
     }
 
     fn resolve_r107(&self, policy_name: &str, exits: &[ExitCandidate]) -> UnifiedDecision {
@@ -199,6 +218,7 @@ impl UnifiedPolicyEngine {
         exits: &[ExitCandidate],
         proxy_health: &BTreeMap<String, CachedHealth>,
         flow_hash: u64,
+        rr_seq: u64,
     ) -> UnifiedDecision {
         match target {
             AppRuleTarget::Direct => UnifiedDecision::Direct,
@@ -206,7 +226,7 @@ impl UnifiedPolicyEngine {
             AppRuleTarget::MeshExit(dev) => UnifiedDecision::MeshExit(dev.clone()),
             AppRuleTarget::R107Policy(pol) => self.resolve_r107(pol, exits),
             AppRuleTarget::ProxyOutbound(name) => {
-                self.resolve_action_name(name, exits, proxy_health, flow_hash)
+                self.resolve_action_name(name, exits, proxy_health, flow_hash, rr_seq)
             }
         }
     }
@@ -217,6 +237,7 @@ impl UnifiedPolicyEngine {
         exits: &[ExitCandidate],
         proxy_health: &BTreeMap<String, CachedHealth>,
         flow_hash: u64,
+        rr_seq: u64,
     ) -> UnifiedDecision {
         if action.eq_ignore_ascii_case("DIRECT") {
             return UnifiedDecision::Direct;
@@ -229,7 +250,9 @@ impl UnifiedPolicyEngine {
         }
         if let Some(group) = self.proxy_groups.get(action) {
             let ov = self.selected_overrides.get(action).map(String::as_str);
-            if let Some(chain) = select_from_group(group, ov, proxy_health, flow_hash) {
+            if let Some(chain) =
+                select_from_group_with_rr(group, ov, proxy_health, flow_hash, rr_seq)
+            {
                 return UnifiedDecision::ProxyOutbound(
                     chain.into_iter().map(str::to_string).collect(),
                 );

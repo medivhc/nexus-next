@@ -2,53 +2,45 @@ name: Product V1 acceptance
 
 on:
   pull_request:
-    paths:
-      - .github/workflows/product-v1.yml
-      - tools/product_v1_acceptance.py
-      - tools/test_product_v1_acceptance.py
-      - tools/product_v1_desktop_check.py
-      - tools/adaptive_netem.py
-      - tools/android_proxy_e2e.py
-      - tools/android_proxy_fixtures.py
-      - tools/android_management_e2e.py
-      - tools/android_workspace_download_e2e.py
-      - crates/nexus-cli/src/drive_delivery.rs
-      - crates/nexus-android/src/lib.rs
-      - tools/android_remote_management_e2e.py
-      - tools/android_enrollment_e2e.py
-      - tools/android_security_overview_e2e.py
-      - tools/android_share_link_e2e.py
-      - tools/android_app_routing_e2e.py
-      - web/share.mjs
-      - crates/nexus-android/src/security_overview.rs
-      - crates/nexus-runtime/src/inbox.rs
-      - crates/nexus-runtime/src/sensor.rs
-      - crates/nexus-android/src/sensors.rs
-      - crates/nexus-runtime/src/push_wake.rs
-      - crates/nexus-android/src/push_wake.rs
-      - crates/nexus-android/src/signed_approval.rs
-      - tools/linux_remote_management_e2e.py
-      - android/**
-      - crates/nexus-cli/tests/service_health.rs
-      - crates/nexus-cli/tests/flow_diagnostics.rs
-      - crates/nexus-cli/tests/remote_node_management.rs
-      - apps/nexus-management/**
   workflow_dispatch:
     inputs:
       enrollment_notice:
         type: boolean
-        description: Run delegated enrollment on the disposable emulator
+        description: Retained for compatibility; full manual runs now test both enrollment cases
         default: false
+  schedule:
+    - cron: '17 19 * * *' # 03:17 UTC+8 next day
 
 permissions:
   contents: read
 
 concurrency:
-  group: product-v1-${{ github.workflow }}-${{ github.ref }}
+  group: product-v1-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+      cases: ${{ steps.select.outputs.cases }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select Product V1 acceptance cases
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/product_ci_plan.py --event "$GITHUB_EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA"
+      - name: Product plan and gate regression tests
+        run: |
+          python3 -m unittest discover -s tools -p test_product_ci_plan.py
+          python3 -m unittest discover -s tools -p test_android_capture_diagnostic.py
   netns:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     name: Product V1 Linux network fixtures
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -87,9 +79,13 @@ jobs:
             target/tun-dns-netns.log
 
   aosp:
+    needs: plan
+    outputs:
+      executed: ${{ steps.android_cases.outputs.executed }}
+    if: needs.plan.outputs.run == 'true'
     name: Product V1 Android AOSP network fixtures
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,9 +133,9 @@ jobs:
           export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           tools/build-android.sh x86_64
       - name: Run Android network and selected enrollment checks
+        id: android_cases
         env:
-          RUN_ENROLLMENT_NOTICE: ${{ inputs.enrollment_notice || false }}
-          IS_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          SELECTED_CASES: ${{ needs.plan.outputs.cases }}
         run: |
           accel=()
           if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
@@ -168,10 +164,22 @@ jobs:
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
           # Preserve every result, including failures in output piped through tee.
-          set -o pipefail
+          set -e -o pipefail
+          # Fresh runner-temporary diagnostic, never restored from the target cache.
+          rm -f -- "$RUNNER_TEMP/product-v1-vpn-confirmation-diagnostic.json"
+          # Parse once; a malformed selector aborts rather than looking like an unselected case.
+          case_lines="$(python3 -c 'import json,os,sys; sys.path.insert(0,"tools"); from product_ci_plan import validated_cases; print("\n".join(validated_cases(os.environ["SELECTED_CASES"])))')"
+          declare -A selected_cases=()
+          while IFS= read -r name; do
+            if [[ -n "$name" ]]; then selected_cases["$name"]=1; fi
+          done <<< "$case_lines"
+          selected() { [[ "${selected_cases[$1]+x}" == x ]]; }
+          case_results=()
+          record_case() { case_results+=("$1=$2"); printf 'CASE %s exit=%s\n' "$1" "$2"; }
           profiles=0
           python3 -u tools/android_proxy_e2e.py --profiles-only --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --m1-evidence-dir target/android-m1 2>&1 | tee target/product-v1-profiles.log || profiles=$?
+          record_case profiles "$profiles"
           enrollment=0
           cargo build --locked --release -p nexus-cli --bin nexus
           cargo build --locked --release -p nexus-fabric-iroh --example local_relay
@@ -180,82 +188,73 @@ jobs:
           python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
             --relay-host "$relay_host" --bin target/release/nexus \
             --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-profile-enrollment.log || enrollment=$?
+          record_case profile_enrollment "$enrollment"
           # Each enrollment scenario starts with a clean app and its own fixture.
           notice=0
-          if [[ "$RUN_ENROLLMENT_NOTICE" == true ]] || {
-            [[ "$IS_PULL_REQUEST" == true ]] &&
-            git diff --name-only HEAD^1 HEAD > target/product-v1-changed.txt &&
-            grep -Exq 'tools/android_enrollment_e2e\.py|android/src/link/bewith/nexus/EnrollmentNotice\.java|apps/nexus-management/src/DelegatedEnrollment\.tsx' target/product-v1-changed.txt
-          }; then
-            scenario=--delegated-approval
-            if [[ "$RUN_ENROLLMENT_NOTICE" == true ]]; then scenario=--delegated-notice; fi
-            python3 -u tools/android_enrollment_e2e.py "$scenario" --serial emulator-5554 \
+          if selected delegated_approval; then
+            python3 -u tools/android_enrollment_e2e.py --delegated-approval --serial emulator-5554 \
               --relay-host "$relay_host" --bin target/release/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-enrollment-notice.log || notice=$?
+            record_case delegated_approval "$notice"
           fi
           # Notification-state changes also exercise the real opt-in, count and revocation path.
           notice_state=0
-          if [[ "$RUN_ENROLLMENT_NOTICE" != true ]] &&
-             [[ -f target/product-v1-changed.txt ]] &&
-             grep -Fxq 'android/src/link/bewith/nexus/EnrollmentNotice.java' target/product-v1-changed.txt; then
+          if selected delegated_notice; then
             python3 -u tools/android_enrollment_e2e.py --delegated-notice --serial emulator-5554 \
               --relay-host "$relay_host" --bin target/release/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-notice-state.log || notice_state=$?
+            record_case delegated_notice "$notice_state"
           fi
           capture=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD -- tools/android_remote_management_e2e.py |
-               grep -Fxq 'tools/android_remote_management_e2e.py'; then
-            python3 -u tools/android_remote_management_e2e.py --confirm-capture --serial emulator-5554 \
+          if selected capture; then
+            NEXUS_CAPTURE_DIAGNOSTIC_FILE="$RUNNER_TEMP/product-v1-vpn-confirmation-diagnostic.json" \
+              python3 -u tools/android_remote_management_e2e.py --confirm-capture --serial emulator-5554 \
               --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-vpn-confirmation.log || capture=$?
+            record_case capture "$capture"
           fi
           # R140: run the inbox journey when the inbox or its Android entry changes.
           inbox=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-inbox-changed.txt &&
-             grep -Exq 'tools/android_management_e2e\.py|apps/nexus-management/src/InboxPanel\.tsx|android/src/link/bewith/nexus/(ApprovalNotifier|ManagementActivity)\.java|crates/nexus-runtime/src/inbox\.rs' target/product-v1-inbox-changed.txt; then
+          if selected inbox; then
             { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
             python3 -u tools/android_management_e2e.py --check-inbox --inbox-only --serial emulator-5554 \
               --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-inbox.log || inbox=$?
+            record_case inbox "$inbox"
           fi
           # R141: phone sensors (default-off refusal and one approved location fix) when the sensor surface changes.
           sensors=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-sensors-changed.txt &&
-             grep -Exq 'tools/android_management_e2e\.py|apps/nexus-management/src/(SensorsPanel|InboxPanel)\.tsx|android/src/link/bewith/nexus/(ApprovalNotifier|ManagementActivity|SensorCaptureActivity|PhoneSensorService|PhoneSensors)\.java|android/AndroidManifest\.xml|crates/nexus-runtime/src/sensor\.rs|crates/nexus-android/src/sensors\.rs' target/product-v1-sensors-changed.txt; then
+          if selected sensors; then
             { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
             python3 -u tools/android_management_e2e.py --check-sensors --sensors-only --serial emulator-5554 \
               --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-sensors.log || sensors=$?
+            record_case sensors "$sensors"
           fi
           # R136: push wake (UnifiedPush) with a fake distributor and a host-side fake push relay when the push surface changes.
           push_wake=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-push-changed.txt &&
-             grep -Exq 'tools/android_management_e2e\.py|tools/android-management-probe/FakeDistributor\.java|android/src/link/bewith/nexus/(PushWake|PushWakeActivity|UnifiedPushReceiver|ApprovalNotifier)\.java|android/AndroidManifest\.xml|crates/nexus-runtime/src/push_wake\.rs|crates/nexus-android/src/push_wake\.rs' target/product-v1-push-changed.txt; then
+          if selected push_wake; then
             { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
             python3 -u tools/android_management_e2e.py --check-push --push-only --serial emulator-5554 \
               --relay-host "$relay_host" --sdk "$ANDROID_HOME" --apk target/android/nexus-debug.apk \
               --bin target/release/nexus --android-bin target/android/x86_64/nexus \
               --relay-bin target/release/examples/local_relay 2>&1 |
               tee target/product-v1-push-wake.log || push_wake=$?
+            record_case push_wake "$push_wake"
           fi
           network=0
           python3 tools/product_v1_acceptance.py --case aosp --serial emulator-5554 \
             --sdk "$ANDROID_HOME" --report target/product-v1-aosp.json || network=$?
+          record_case network "$network"
           # Test the private M7 screen only when the M7 surface changes.
           security_overview=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-security-changed.txt &&
-             grep -Exq 'tools/android_security_overview_e2e\.py|android/src/link/bewith/nexus/SecurityOverviewActivity\.java|android/src/link/bewith/nexus/SignedApprovalActivity\.java|android/src/link/bewith/nexus/ApprovalNotifier\.java|crates/nexus-android/src/signed_approval\.rs' target/product-v1-security-changed.txt; then
+          if selected security_overview; then
             {
               cargo test --locked -p nexus-android --lib vault_summary &&
               # The earlier cases on this dedicated emulator leave Nexus installed; the M7 case insists on a clean app.
@@ -264,12 +263,11 @@ jobs:
                 --relay-host "$relay_host" --bin target/release/nexus \
                 --relay-bin target/release/examples/local_relay
             } 2>&1 | tee target/product-v1-security-overview.log || security_overview=$?
+            record_case security_overview "$security_overview"
           fi
           # R166: open a real share link in the Nexus guest WebView; needs the built guest page (wasm).
           share_link=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-share-changed.txt &&
-             grep -Exq 'tools/android_share_link_e2e\.py|android/src/link/bewith/nexus/GuestShare(Activity|Link)\.java|web/(share\.mjs|app\.js|sw\.js)' target/product-v1-share-changed.txt; then
+          if selected share_link; then
             {
               rustup target add wasm32-unknown-unknown &&
               wbg=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/version = |"/,""); print; exit}' Cargo.lock) &&
@@ -280,23 +278,21 @@ jobs:
               python3 -u tools/android_share_link_e2e.py --serial emulator-5554 --bin target/release/nexus \
                 --dist web/dist --apk target/android/nexus-debug.apk
             } 2>&1 | tee target/product-v1-share-link.log || share_link=$?
+            record_case share_link "$share_link"
           fi
           # R167/R168: per-app routing list shows apps and one-tap modes persist.
           app_routing=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-app-routing-changed.txt &&
-             grep -Exq 'tools/android_app_routing_e2e\.py|android/src/link/bewith/nexus/(AppRouting|MainActivity)\.java|android/AndroidManifest\.xml' target/product-v1-app-routing-changed.txt; then
+          if selected app_routing; then
             {
               { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_app_routing_e2e.py --serial emulator-5554 --sdk "$ANDROID_HOME" \
                 --apk target/android/nexus-debug.apk
             } 2>&1 | tee target/product-v1-app-routing.log || app_routing=$?
+            record_case app_routing "$app_routing"
           fi
           # Pinned Workspace download: real Android UI and independent app-private on-disk hash verification.
           workspace_download=0
-          if [[ "$IS_PULL_REQUEST" == true ]] &&
-             git diff --name-only HEAD^1 HEAD > target/product-v1-workspace-download-changed.txt &&
-             grep -Exq 'tools/android_workspace_download_e2e\.py|android/src/link/bewith/nexus/(WorkspaceDownloadActivity|NexusCore)\.java|crates/nexus-cli/src/drive_delivery\.rs|crates/nexus-android/src/lib\.rs' target/product-v1-workspace-download-changed.txt; then
+          if selected workspace_download; then
             {
               { adb -s emulator-5554 uninstall link.bewith.nexus || true; } &&
               python3 -u tools/android_workspace_download_e2e.py --serial emulator-5554 \
@@ -304,7 +300,10 @@ jobs:
                 --bin target/release/nexus --android-bin target/android/x86_64/nexus \
                 --relay-bin target/release/examples/local_relay
             } 2>&1 | tee target/product-v1-workspace-download.log || workspace_download=$?
+            record_case workspace_download "$workspace_download"
           fi
+          # Publish ONLY actually executed scenario statuses, even on an individual failure.
+          python3 -c 'import json,os,sys; rows=[(x.split("=",1)[0],int(x.split("=",1)[1])) for x in sys.argv[1:]]; print("ANDROID_RECEIPT",json.dumps(rows)); f=open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8"); f.write("executed="+json.dumps(rows,separators=(",",":"))+"\n"); f.close()' "${case_results[@]}"
           test "$workspace_download" -eq 0 && test "$app_routing" -eq 0 && test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0 && test "$push_wake" -eq 0
       - name: Save Android evidence
         if: always()
@@ -324,10 +323,13 @@ jobs:
             target/product-v1-security-overview.log
             target/product-v1-share-link.log
             target/product-v1-vpn-confirmation.log
+            ${{ runner.temp }}/product-v1-vpn-confirmation-diagnostic.json
             target/product-v1-sensors.log
             target/product-v1-push-wake.log
 
   desktop:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     name: Product V1 desktop window (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -379,3 +381,20 @@ jobs:
           else
             "${check[@]}"
           fi
+
+  gate:
+    name: Required Product V1 gate
+    needs: [plan, netns, aosp, desktop]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify all selected Product V1 jobs succeeded
+        env:
+          PRODUCT_NEEDS_JSON: ${{ toJSON(needs) }}
+          PRODUCT_EXPECTED_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/product_ci_plan.py --event "$GITHUB_EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA" --gate
