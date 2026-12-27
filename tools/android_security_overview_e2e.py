@@ -8,6 +8,7 @@ import argparse
 from contextlib import ExitStack
 from ipaddress import IPv4Address
 import os
+import json
 from pathlib import Path
 import re
 import secrets
@@ -15,6 +16,46 @@ import subprocess
 import tempfile
 
 from android_enrollment_e2e import APP, ROOT, Device, host_fixture, stop_process, wait_for
+
+
+def security_evidence_flags(labels):
+    """Fixed booleans only; never copy text, reason, Vault identifiers or values."""
+    return {
+        "nonempty_ui": bool(labels),
+        "overview_status_marker": "m7_agent_status" in labels,
+        "overview_vault_marker": "m7_vault_summary" in labels,
+        "expected_pending": any("m7 fixture approval" in v for v in labels),
+        "vault_one_prefix": any("本机可见条目：1" in v for v in labels),
+        "vault_exact_one": any(re.match(r"^本机可见条目：1(?:\s|$)", v) for v in labels),
+        "vault_zero": any(re.match(r"^本机可见条目：0(?:\s|$)", v) for v in labels),
+        "approval_loading": "正在读取待审批" in labels,
+        "approval_empty": any(v.startswith("本次未查到待审批的 Agent 请求") for v in labels),
+        "approval_partial": any("有设备未响应" in v for v in labels),
+        "approval_unavailable": "暂时无法读取 Agent 待审批" in labels,
+        "vault_loading": "正在读取本机摘要" in labels,
+        "vault_unavailable": "暂时无法读取 Vault 摘要" in labels,
+        "network_not_ready": "请先连接当前网络" in labels,
+        "resolution_action": any(v in ("放行一次", "放行 10 分钟", "拒绝") for v in labels),
+        "fixture_secret_marker": any("m7-fixture-" in v for v in labels),
+    }
+
+
+def local_vault_flags(device):
+    """Failure-only sample from the local CLI; never log raw output or exceptions."""
+    result = {"cli_ok": False, "visible_fixture": False, "admin_only_fixture": False}
+    try:
+        response = device.nexus_raw("vault", "ls", timeout=5)
+        if response.returncode != 0:
+            return result
+        entries = json.loads(response.stdout).get("entries")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            return result
+        result["cli_ok"] = True
+        result["visible_fixture"] = any(e.get("name") == "m7-fixture-visible-label" for e in entries)
+        result["admin_only_fixture"] = any(e.get("name") == "m7-fixture-admin-only-label" for e in entries)
+    except (AttributeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired):
+        pass
+    return result
 
 
 def run(args, work):
@@ -75,14 +116,33 @@ def run(args, work):
         device.wait_tap("打开底栏安全", lambda v: v == "tab_3", timeout=30)
         device.wait_tap("打开只读安全概览", lambda v: v == "m7_agent_vault_open", timeout=30)
 
+        last_flags = {}
+        ever_flags = {}
+
         def evidence():
             labels = device.ui_values()
+            last_flags.update(security_evidence_flags(labels))
+            for key, value in last_flags.items():
+                ever_flags[key] = ever_flags.get(key, False) or value
             assert all("m7-fixture-" not in label for label in labels), "Vault 标识或值泄露"
             return any("m7 fixture approval" in label for label in labels) and any(
                 "本机可见条目：1" in label for label in labels
             ) and not any(label in ("放行一次", "放行 10 分钟", "拒绝") for label in labels)
 
-        wait_for("同屏显示真实待办及本机可见 Vault 摘要，不新增裁决入口", evidence, timeout=40)
+        try:
+            wait_for("同屏显示真实待办及本机可见 Vault 摘要，不新增裁决入口", evidence, timeout=40)
+        except RuntimeError:
+            # Capture after the original deadline; no retry, refresh, or substitute pass.
+            try:
+                print("M7_FAILURE_DIAGNOSTIC " + json.dumps({
+                    "schema": 1, "diagnostic_only": True,
+                    "last_ui": last_flags, "ever_ui": ever_flags,
+                    "request_still_waiting": request.poll() is None,
+                    "post_timeout_local_vault": local_vault_flags(device),
+                }, sort_keys=True), flush=True)
+            except Exception:  # The original failure is authoritative.
+                print("M7_FAILURE_DIAGNOSTIC unavailable", flush=True)
+            raise
         assert request.poll() is None, "只读页面不得改变 Agent 请求"
         admin("approval", "deny", pending["id"], "--node", "admin", "--note", "test fixture cleanup")
         assert request.wait(timeout=30) == 105, "清理由既有管理路径执行"
