@@ -166,27 +166,27 @@ public final class ScopeProbe extends Instrumentation {
             require(TestVpn.failure == null && TestVpn.instance != null, "VPN establish " + TestVpn.failure);
             String hostname = args.getString("host");
             int port = Integer.parseInt(args.getString("port"));
-            try (WorkspaceNetworkScope scope = new WorkspaceNetworkScope(TestVpn.instance)) {
-                rejected(scope, 0);
-                rejected(scope, Long.MAX_VALUE);
-                WorkspaceNetworkScope.Grant grant = null;
-                long selectedHandle = 0;
+            long selectedHandle = 0;
+            try (WorkspaceNetworkScope deadlineScope = new WorkspaceNetworkScope(TestVpn.instance)) {
+                rejected(deadlineScope, 0);
+                rejected(deadlineScope, Long.MAX_VALUE);
+                WorkspaceNetworkScope.Grant deadlineGrant = null;
                 long end = SystemClock.elapsedRealtime() + 60000;
-                while (grant == null && SystemClock.elapsedRealtime() < end) {
+                while (deadlineGrant == null && SystemClock.elapsedRealtime() < end) {
                     for (Network network : cm.getAllNetworks()) {
                         NetworkCapabilities caps = cm.getNetworkCapabilities(network);
                         if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
-                        try { grant = scope.authorize("fixture", network.getNetworkHandle(), false, false); selectedHandle = network.getNetworkHandle(); }
+                        try { deadlineGrant = deadlineScope.authorize("dns-deadline", network.getNetworkHandle(), false, false); selectedHandle = network.getNetworkHandle(); }
                         catch (IOException ignored) { /* still awaiting full callback state */ }
-                        if (grant != null) break;
+                        if (deadlineGrant != null) break;
                     }
-                    if (grant == null) SystemClock.sleep(500);
+                    if (deadlineGrant == null) SystemClock.sleep(500);
                 }
-                require(grant != null, "NOT_RUN: no eligible unmetered validated Wi-Fi network after callbacks");
+                require(deadlineGrant != null, "NOT_RUN: no eligible unmetered validated Wi-Fi network after callbacks");
                 // Same selected Network, intentionally unanswered fixture name.
                 // A bounded resolver must return long before Android resolver retries.
                 long dnsStarted = SystemClock.elapsedRealtime();
-                rejectedConnect(scope, grant, "scope-blackhole.test", port);
+                rejectedConnect(deadlineScope, deadlineGrant, "scope-blackhole.test", port);
                 require(SystemClock.elapsedRealtime() - dnsStarted < 5000, "scoped DNS exceeded bound");
                 result.putString("dns_deadline", "PASS: unanswered scoped query rejected within bounded call");
                 try (WorkspaceNetworkScope cancelScope = new WorkspaceNetworkScope(TestVpn.instance)) {
@@ -228,6 +228,46 @@ public final class ScopeProbe extends Instrumentation {
                         worker.join(5000);
                     }
                 }
+                boolean deadlineStale = false;
+                try { deadlineScope.checkTask(deadlineGrant, "dns-deadline"); }
+                catch (IOException expected) { deadlineStale = true; }
+                if (deadlineStale) {
+                    rejectedConnect(deadlineScope, deadlineGrant, hostname, port);
+                    try {
+                        deadlineScope.withPublicationGuard(deadlineGrant, "dns-deadline",
+                                new WorkspaceNetworkScope.Publication() {
+                            @Override public void commit() {
+                                throw new AssertionError("stale preliminary grant published");
+                            }
+                        });
+                        throw new AssertionError("stale preliminary grant accepted");
+                    } catch (IOException expected) { /* required stale denial */ }
+                }
+                result.putString("dns_grant_after_preflight", deadlineStale ? "STALE_DENIED" : "CURRENT");
+                deadlineScope.close();
+                rejectedConnect(deadlineScope, deadlineGrant, hostname, port);
+            }
+            // The preliminary DNS tasks are now finished and their scopes closed.
+            // Admit exactly the same Wi-Fi handle into a NEW task scope after the
+            // latest complete callbacks; no retries or reauthorization after any
+            // publishing/transfer operation has begun.
+            try (WorkspaceNetworkScope scope = new WorkspaceNetworkScope(TestVpn.instance)) {
+                WorkspaceNetworkScope.Grant grant = null;
+                long admissionEnd = SystemClock.elapsedRealtime() + 10000;
+                while (grant == null && SystemClock.elapsedRealtime() < admissionEnd) {
+                    try {
+                        WorkspaceNetworkScope.Grant candidate =
+                                scope.authorize("fixture", selectedHandle, false, false);
+                        // Discard only pre-admission candidates that become stale.
+                        SystemClock.sleep(250);
+                        scope.checkTask(candidate, "fixture");
+                        grant = candidate;
+                    } catch (IOException ignored) {
+                        SystemClock.sleep(100);
+                    }
+                }
+                require(grant != null, "no fresh validated grant for the same fixture Wi-Fi handle");
+                result.putString("fresh_transfer_grant", "PASS: new task scope on same selected Wi-Fi handle");
                 final int[] commits = {0};
                 WorkspaceNetworkScope.Publication publication = new WorkspaceNetworkScope.Publication() {
                     @Override public void commit() { commits[0]++; }

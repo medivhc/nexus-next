@@ -1,14 +1,14 @@
 name: Android registered HTTPS bridge compile diagnostic
 on:
   push:
-    branches: [diagnostic/android-registered-https-bridge]
+    branches: [diagnostic/android-registered-https-bridge-fresh-grant]
     paths:
       - .github/workflows/android-publication-guard-diagnostic.yml
 permissions:
   contents: read
 jobs:
   scope:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge-fresh-grant'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -18,7 +18,7 @@ jobs:
       - name: Verify exact production scope blob
         run: |
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = 37e625892e2e82871705bf49ec49803dd429b2ae
-          test "$(git rev-parse HEAD:tools/android-scope-probe/ScopeProbe.java)" = 8f38e2794f6921f0a962ef1f2452afa5ab818d88
+          test "$(git rev-parse HEAD:tools/android-scope-probe/ScopeProbe.java)" = 0748dae83aa23995d21874420cddbcea57842bde
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java)" = f396e25f3af428575b705835d041ac360b598f34
           test "$(git rev-parse HEAD:tools/android_scope_fixture.py)" = 31df561dbf5ecd2fa079590b5aa82bacefe3eaf2
       - name: Prepare SDK (disposable API 34 AVD)
@@ -121,6 +121,11 @@ jobs:
           "$adb" -s emulator-5554 shell appops set link.bewith.nexus.scopeprobe ACTIVATE_VPN allow
           "$adb" -s emulator-5554 shell am instrument -w -e host scope-fixture.test -e route "$host" -e port "$port" -e tlsPort "$tls_port" -e wrongHostPort "$bad_host_port" -e untrustedPort "$untrusted_port" -e alternateLeafPort "$alternate_leaf_port" -e tlsCa "$tls_ca" -e tlsLeafSha256 "$leaf_pin" link.bewith.nexus.scopeprobe/link.bewith.nexus.ScopeProbe | tee target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: scope_probe=PASS' target/scope/instrument.log
+          grep -Fxq 'INSTRUMENTATION_RESULT: fresh_transfer_grant=PASS: new task scope on same selected Wi-Fi handle' target/scope/instrument.log
+          grep -Eq '^INSTRUMENTATION_RESULT: dns_grant_after_preflight=(CURRENT|STALE_DENIED)$' target/scope/instrument.log
+          grep -Fxq 'INSTRUMENTATION_RESULT: registered_http_envelope=PASS: production parser rejects wrong status, length and ambiguous framing' target/scope/instrument.log
+          grep -Fxq 'INSTRUMENTATION_RESULT: dns_deadline=PASS: unanswered scoped query rejected within bounded call' target/scope/instrument.log
+          grep -Fxq 'INSTRUMENTATION_RESULT: dns_cancel=PASS: closing task scope aborts outstanding scoped DNS' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: publication_guard=PASS: current commits once, wrong-task stale and closed deny before callback' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: pinned_delivery=PASS: 32768 exact bytes, corrupt and interrupted denied, no overwrite or partial publish' target/scope/instrument.log
           grep -Fxq 'INSTRUMENTATION_RESULT: pinned_http=PASS: redirect, duplicate length, transfer encoding, excess and truncation denied' target/scope/instrument.log
@@ -149,6 +154,7 @@ jobs:
             fi
           done
           grep -Fxq DNS_FIXTURE_A target/scope/fixture.log
+          grep -Fxq DNS_FIXTURE_DROP target/scope/fixture.log
           test "$(grep -c '^TCP_FIXTURE_Q$' target/scope/fixture.log)" -eq 1
       - name: Save non-secret fixture evidence
         if: always()
@@ -158,7 +164,7 @@ jobs:
           path: target/scope/*.log
 
   native:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge-fresh-grant'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
