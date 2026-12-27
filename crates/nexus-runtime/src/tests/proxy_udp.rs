@@ -485,11 +485,9 @@ async fn tun_flow_distinguishes_dns_failure_from_unattributed_application() {
     assert!(records.iter().all(|f| f.path_kind.is_none()));
 }
 
-/// R102 出口去重集成：同一条 ExitDatagram 流内背靠背的双份同载荷，假出口
-/// socket 只收到一份；不同载荷照常发；回程方向有意不去重（后续项），
-/// 外部服务器回的双份同载荷原样送回。
+/// R102 preserves independent equal frames and reverse-direction duplicates.
 #[tokio::test]
-async fn exit_datagram_dedup_sends_duplicate_payload_once() {
+async fn exit_datagram_preserves_distinct_equal_frames() {
     // covers: R102
     let exit = Node::new(TestTransport::default(), TestSystem(Rc::default()), "exit").unwrap();
     let public_addr = SocketAddr::from(([192, 0, 2, 10], 443));
@@ -523,12 +521,14 @@ async fn exit_datagram_dedup_sends_duplicate_payload_once() {
             read_response(&mut client).await.unwrap(),
             Response::Ok
         ));
-        // 双份同载荷背靠背（pcap 观测形态）+ 一份不同载荷。
+        // Two independently framed equal sends followed by a different payload.
         write_frame(&mut client, &[7; 200]).await;
         write_frame(&mut client, &[7; 200]).await;
         write_frame(&mut client, b"different").await;
-        // 假出口 socket 只收到一份双份载荷，不同载荷照常到达。
+        // All three frames must arrive independently, in order.
         let mut packet = vec![0; 1500];
+        let n = public.recv(&mut packet).await.unwrap();
+        assert_eq!(&packet[..n], &[7; 200]);
         let n = public.recv(&mut packet).await.unwrap();
         assert_eq!(&packet[..n], &[7; 200]);
         let n = public.recv(&mut packet).await.unwrap();
@@ -539,8 +539,7 @@ async fn exit_datagram_dedup_sends_duplicate_payload_once() {
         assert_eq!(read_frame(&mut client).await, b"reply");
         assert_eq!(read_frame(&mut client).await, b"reply");
         client.shutdown().await.unwrap();
-        // 流结束后出口 socket 被释放：再收只会得到关闭错误，证明没有第三份
-        // 载荷被发往外部服务器。
+        // No extra frame may arrive after the three independent sends.
         assert!(public.recv(&mut packet).await.is_err());
     };
     tokio::time::timeout(Duration::from_secs(5), async {
