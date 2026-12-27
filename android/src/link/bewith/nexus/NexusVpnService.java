@@ -277,6 +277,14 @@ public class NexusVpnService extends VpnService {
             .put("lockdown", lockdown == null ? JSONObject.NULL : lockdown));
     }
 
+    static NexusVpnService registeredDownloadService(NetworkProfiles.Selection selected) {
+        NexusVpnService service = runningCaptureService;
+        NetworkProfiles.Selection current = runningProfile;
+        return sRunning && service != null && current != null && selected != null
+            && current.profile.id.equals(selected.profile.id)
+            && current.dataDir.equals(selected.dataDir) ? service : null;
+    }
+
     static File runningProfileDirectory(String profileId) {
         NetworkProfiles.Selection current = runningProfile;
         return current != null && current.profile.id.equals(profileId)

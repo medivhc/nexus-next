@@ -26,7 +26,11 @@ final class RegisteredWorkspaceOwner {
     }
 
     synchronized Prepared prepare(WorkspaceDownloadJob.Request request) {
-        if (!lifecycle.matches(epoch, service, request))
+        return prepare(request, service);
+    }
+
+    synchronized Prepared prepare(WorkspaceDownloadJob.Request request, Object expectedService) {
+        if (service != expectedService || !lifecycle.matches(epoch, service, request))
             throw new IllegalStateException("registered source owner denied");
         return new Prepared(epoch, request);
     }
