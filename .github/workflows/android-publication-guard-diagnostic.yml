@@ -1,14 +1,14 @@
-name: Android native publication diagnostic
+name: Android scoped DNS and owner prepublication diagnostic
 on:
   push:
-    branches: [test/android-publication-guard-actual]
+    branches: [diagnostic/android-scoped-dns-owner-prereq]
     paths:
       - .github/workflows/android-publication-guard-diagnostic.yml
 permissions:
   contents: read
 jobs:
   scope:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/test/android-publication-guard-actual'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-scoped-dns-owner-prereq'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -16,7 +16,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify exact production scope blob
-        run: test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = a29cf614b667a49bb6e71955b7d906ebddbc081d
+        run: |
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = 37e625892e2e82871705bf49ec49803dd429b2ae
+          test "$(git rev-parse HEAD:tools/android-scope-probe/ScopeProbe.java)" = 038c606996a1b43b72985ae5d788c8a5af0011e8
+          test "$(git rev-parse HEAD:tools/android_scope_fixture.py)" = 31df561dbf5ecd2fa079590b5aa82bacefe3eaf2
       - name: Prepare SDK (disposable API 34 AVD)
         run: |
           sdk_manager=$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
@@ -153,7 +156,7 @@ jobs:
           path: target/scope/*.log
 
   native:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/test/android-publication-guard-actual'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-scoped-dns-owner-prereq'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -164,8 +167,9 @@ jobs:
           persist-credentials: false
       - name: Verify exact native candidate and test blobs
         run: |
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/drive_delivery.rs)" = 2570ebbf80e9e4f41c97ca87bfd8d5f17ea4db32
-          test "$(git rev-parse HEAD:crates/nexus-cli/tests/drive_delivery.rs)" = a2368f1a5cf74da54f3daed468d82d55422f3176
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/drive_delivery.rs)" = 2aa48a4a2e1313ea9eb804caa3d6a2e27935c4f7
+          test "$(git rev-parse HEAD:crates/nexus-cli/tests/drive_delivery.rs)" = 5cca54397bb97fa0a20854a8c5cb6a1e2d377ce2
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/source_authority.rs)" = 1f75afbc057966a1e24d2f4c6bc0bfcb509931b7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android

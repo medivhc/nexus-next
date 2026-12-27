@@ -151,18 +151,64 @@ public final class ScopeProbe extends Instrumentation {
                 rejected(scope, 0);
                 rejected(scope, Long.MAX_VALUE);
                 WorkspaceNetworkScope.Grant grant = null;
+                long selectedHandle = 0;
                 long end = SystemClock.elapsedRealtime() + 60000;
                 while (grant == null && SystemClock.elapsedRealtime() < end) {
                     for (Network network : cm.getAllNetworks()) {
                         NetworkCapabilities caps = cm.getNetworkCapabilities(network);
                         if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
-                        try { grant = scope.authorize("fixture", network.getNetworkHandle(), false, false); }
+                        try { grant = scope.authorize("fixture", network.getNetworkHandle(), false, false); selectedHandle = network.getNetworkHandle(); }
                         catch (IOException ignored) { /* still awaiting full callback state */ }
                         if (grant != null) break;
                     }
                     if (grant == null) SystemClock.sleep(500);
                 }
                 require(grant != null, "NOT_RUN: no eligible unmetered validated Wi-Fi network after callbacks");
+                // Same selected Network, intentionally unanswered fixture name.
+                // A bounded resolver must return long before Android resolver retries.
+                long dnsStarted = SystemClock.elapsedRealtime();
+                rejectedConnect(scope, grant, "scope-blackhole.test", port);
+                require(SystemClock.elapsedRealtime() - dnsStarted < 5000, "scoped DNS exceeded bound");
+                result.putString("dns_deadline", "PASS: unanswered scoped query rejected within bounded call");
+                try (WorkspaceNetworkScope cancelScope = new WorkspaceNetworkScope(TestVpn.instance)) {
+                    WorkspaceNetworkScope.Grant cancelGrant = null;
+                    long readyEnd = SystemClock.elapsedRealtime() + 10000;
+                    while (cancelGrant == null && SystemClock.elapsedRealtime() < readyEnd) {
+                        try { cancelGrant = cancelScope.authorize("cancel-test", selectedHandle, false, false); }
+                        catch (IOException ignored) { SystemClock.sleep(100); }
+                    }
+                    require(cancelGrant != null, "cancel scope grant unavailable");
+                    final WorkspaceNetworkScope.Grant active = cancelGrant;
+                    final java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                            new java.util.concurrent.atomic.AtomicReference<>();
+                    final CountDownLatch finished = new CountDownLatch(1);
+                    Thread worker = new Thread(new Runnable() {
+                        @Override public void run() {
+                            try (WorkspaceNetworkScope.Connection ignored =
+                                    cancelScope.connect(active, "scope-cancel.test", port, 15000)) {
+                                failure.set(new AssertionError("cancelled DNS connected"));
+                            } catch (IOException expected) {
+                                failure.set(expected);
+                            } catch (Throwable unexpected) {
+                                failure.set(unexpected);
+                            } finally { finished.countDown(); }
+                        }
+                    });
+                    worker.start();
+                    try {
+                        long pendingEnd = SystemClock.elapsedRealtime() + 5000;
+                        while (!cancelScope.hasPendingDns(active) && finished.getCount() != 0
+                                && SystemClock.elapsedRealtime() < pendingEnd) SystemClock.sleep(25);
+                        require(cancelScope.hasPendingDns(active), "no pending DNS to cancel");
+                        cancelScope.close();
+                        require(finished.await(5000, TimeUnit.MILLISECONDS), "scope close did not unblock DNS");
+                        require(failure.get() instanceof IOException, "unexpected cancelled DNS result");
+                        result.putString("dns_cancel", "PASS: closing task scope aborts outstanding scoped DNS");
+                    } finally {
+                        cancelScope.close();
+                        worker.join(5000);
+                    }
+                }
                 final int[] commits = {0};
                 WorkspaceNetworkScope.Publication publication = new WorkspaceNetworkScope.Publication() {
                     @Override public void commit() { commits[0]++; }

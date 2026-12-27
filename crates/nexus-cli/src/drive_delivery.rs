@@ -906,6 +906,12 @@ pub trait PrivateStreamSource {
     fn current(&self, request: &PrivateSourceRequest<'_>) -> bool;
     fn open(&self, request: &PrivateSourceRequest<'_>)
         -> impl std::future::Future<Output = io::Result<Self::Reader>>;
+    /// Recheck live enrolled owner and exact authority asynchronously, including
+    /// fully staged recovery. No registry/task/network lock may cross this await.
+    /// This is not a publication permit: final synchronous guard still rechecks
+    /// the descriptor and all generation/budget constraints.
+    fn verify_before_publication(&self, requests: &[PrivateSourceRequest<'_>])
+        -> impl std::future::Future<Output = io::Result<()>>;
     /// Acquire the revocation lock, validate every staged request under
     /// that lock and return the live guard. Err must deny before publication.
     /// The publisher performs its own rename, never calls platform file code.
@@ -919,6 +925,9 @@ impl PrivateStreamSource for NoSource {
     fn publication_deadline(&self) -> Instant { unreachable!("no source adapter") }
     type Reader = tokio::io::Empty;
     type PublicationGuard<'a> = () where Self: 'a;
+    async fn verify_before_publication(&self, _: &[PrivateSourceRequest<'_>]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
+    }
     fn publication_guard<'a>(&'a self, _: &[PrivateSourceRequest<'_>]) -> io::Result<Self::PublicationGuard<'a>> {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
     }
@@ -1135,6 +1144,13 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     }).collect();
     let prepared = VerifiedPrivatePublication::prepare(lock, &owner, &stage, &result, &desired,
         identity, deadline, requests)?;
+    // A fully staged source still needs fresh owner/authority verification.
+    // Do it after tree verification and before acquiring native publication guards.
+    if let (Some(source), Some(deadline)) = (source, deadline) {
+        tokio::time::timeout_at(deadline.into(), source.verify_before_publication(&prepared.requests))
+            .await.map_err(|_| invalid("文件下载授权已失效"))?
+            .map_err(|_| invalid("文件下载授权已失效"))?;
+    }
     prepared.publish(source, Instant::now)?;
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
         "files": desired.files.len(), "bytes": total, "path": result,
@@ -1161,6 +1177,7 @@ mod tests {
             fn publication_deadline(&self) -> Instant { self.deadline }
             type Reader = tokio::io::Empty;
             type PublicationGuard<'a> = () where Self: 'a;
+            async fn verify_before_publication(&self, _: &[PrivateSourceRequest<'_>]) -> io::Result<()> { Ok(()) }
             fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
                 -> io::Result<Self::PublicationGuard<'a>> {
                 assert_eq!(requests.len(), 1);

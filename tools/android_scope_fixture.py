@@ -35,6 +35,9 @@ class DNS(socketserver.BaseRequestHandler):
         qtype, qclass = struct.unpack("!HH", data[end:end+4])
         name = b".".join(labels)
         question = data[12:end+4]
+        if name in (b"scope-blackhole.test", b"scope-cancel.test") and qclass == 1:
+            print("DNS_FIXTURE_DROP" if name == b"scope-blackhole.test" else "DNS_FIXTURE_CANCEL", flush=True)
+            return  # intentionally no reply; the scoped deadline must cancel
         match = name == b"scope-fixture.test" and qclass == 1
         answer = b""
         if match and qtype == 1:

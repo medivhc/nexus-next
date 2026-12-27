@@ -389,12 +389,12 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         }
     }
     struct Source<'a> {
-        job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize>,
+        job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize>, owner_checks: Cell<usize>,
         revoked: Mutex<bool>, identity: PrivateSourceIdentity, deadline: std::time::Instant,
     }
     impl<'a> Source<'a> {
         fn new(job: &'a str, pin: &'a str, mode: &'a str) -> Self {
-            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), revoked: Mutex::new(false), identity: PrivateSourceIdentity::new("fixture-source", 1).unwrap(), deadline: std::time::Instant::now() + std::time::Duration::from_secs(300) }
+            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), owner_checks: Cell::new(0), revoked: Mutex::new(false), identity: PrivateSourceIdentity::new("fixture-source", 1).unwrap(), deadline: std::time::Instant::now() + std::time::Duration::from_secs(300) }
         }
         fn check_request(&self, req: &PrivateSourceRequest<'_>) {
             assert_eq!(req.job, self.job);
@@ -409,6 +409,12 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         fn publication_deadline(&self) -> std::time::Instant { self.deadline }
         type Reader = io::Cursor<Vec<u8>>;
         type PublicationGuard<'a> = MutexGuard<'a, bool> where Self: 'a;
+        async fn verify_before_publication(&self, requests: &[PrivateSourceRequest<'_>]) -> io::Result<()> {
+            self.owner_checks.set(self.owner_checks.get() + 1);
+            for req in requests { self.check_request(req); }
+            if self.mode == "owner-denied" { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "owner changed")); }
+            Ok(())
+        }
         fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
             -> io::Result<Self::PublicationGuard<'a>> {
             // Deterministically simulate callback revocation immediately before
@@ -488,6 +494,13 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         let denied = download_private_from_source(&no_cat, dir.path(), "publish-denied", "work:/", pin, &retry).await;
         assert_eq!(denied["ok"], false);
         assert_eq!(retry.opens.get(), 0);
+        assert!(!denied_owner.join("content").exists());
+        // A fully staged restart must verify live owner again, not only the registry lock.
+        let retry = Source::new("publish-denied", pin, "owner-denied");
+        let denied = download_private_from_source(&no_cat, dir.path(), "publish-denied", "work:/", pin, &retry).await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(retry.opens.get(), 0);
+        assert_eq!(retry.owner_checks.get(), 1);
         assert!(!denied_owner.join("content").exists());
         // Cat resume and a different registered source cannot adopt this stage.
         let local = nexus_cli::drive::download_private(&no_cat, dir.path(), "publish-denied", "work:/", pin).await;
@@ -596,6 +609,9 @@ fn owner_source_registry_real_cli() {
         assert!(context.resolve(&identity, "work:/asset", pin2).await.is_err());
         assert!(context.resolve(&identity, "work:/missing", pin).await.is_err());
         assert!(context.owner_current().await.is_ok());
+        assert!(context.verify_before_publication(&record, std::slice::from_ref(&request)).await.is_ok());
+        assert!(context.verify_before_publication(&record, &[]).await.is_err());
+        assert!(context.verify_before_publication(&record, &[request.clone(), request.clone()]).await.is_err());
         let guarded = context.hold_current(&record, &request).unwrap();
         assert_eq!(guarded.descriptors(), std::slice::from_ref(&record));
         drop(guarded);
@@ -613,6 +629,7 @@ fn owner_source_registry_real_cli() {
         let other_context = PinnedSourceAuthority::open(fs::File::open(&other_dir).unwrap()).await.unwrap();
         assert!(other_context.resolve(&identity, "work:/asset", pin).await.is_err());
         assert!(other_context.hold_current(&record, &request).is_err());
+        assert!(other_context.verify_before_publication(&record, std::slice::from_ref(&request)).await.is_err());
 
         // A path-based local CLI invocation rejects profile and registry symlinks.
         let link_parent = tempfile::tempdir().unwrap();
@@ -662,6 +679,7 @@ fn owner_source_registry_real_cli() {
         assert!(hold_current(&data_dir, record.owner, &record, &request).is_err());
         assert!(context.resolve(&identity, "work:/asset", pin).await.is_err());
         assert!(context.hold_current(&record, &request).is_err());
+        assert!(context.verify_before_publication(&record, std::slice::from_ref(&request)).await.is_err());
         w.restart("laptop", &["--local-only"]).await;
         let inspect = w.cli("laptop", &["drive", "source", "inspect", "s1"]).await;
         assert_eq!(inspect.code, 0);

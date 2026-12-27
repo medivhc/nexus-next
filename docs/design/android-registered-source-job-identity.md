@@ -65,3 +65,31 @@ The real source registry rejects zero requests and binds one descriptor to one e
 ### Native preparation and synchronous commit prerequisite
 
 The native core now mints a private, single-use VerifiedPrivatePublication only after all staged files and tree membership have verified. It owns the nonblocking exclusive job flock; a dropped token leaves the verified stage resumable. The exact registered descriptor ID/revision and absolute monotonic job deadline are captured once at admission. Publication validates those bindings, acquires the adapter's live authority/revocation guard, checks the deadline again, and uses atomic no-replace rename. The directory fsync occurs after releasing the adapter guard but before releasing the job lock. No async or transport work occurs inside the publisher. The trusted adapter must enforce cancellation and budget through the guard and transport reads; this is not the Android JNI adapter itself. A resumed published tree remains independently verified without reconnecting to an unavailable source. Tests cover success, denied guard, expiration before and after guard, mismatched source, occupied destination, corrupt stage and lock lifetime with a deterministic monotonic clock. No real source mapping, socket, DNS, TLS or Android callback wiring is enabled here. The ordinary Workspace Cat path still supports empty directories and does not invoke an adapter.
+
+
+### Scoped DNS and live-owner verification prerequisite
+
+The task scope now resolves using Android API 29's `DnsResolver.query` on the
+selected Network, with a CancellationSignal per registered pending query. The
+same generation invalidation and close signal both pending queries and sockets;
+the DNS and connect share one monotonic deadline. Query callbacks never acquire
+the scope monitor. Results are rejected after invalidation even if callbacks
+arrive late. This is scope-local cancellation, not proof of physical bearer
+shutdown. A diagnostic fixture tests an unanswered DNS name (requires an actual
+fixture DNS observation) and closes a separate scope with a pending registered
+query. The latter proves caller unblocks, not that an outbound DNS packet was
+sent before cancellation.
+
+The native private publisher now calls a required async
+`verify_before_publication` after verifying the complete private stage and before
+acquiring publication guards. The single-file PinnedSourceAuthority performs a
+live owner lookup and exact descriptor/revision/manifest/size recheck; the
+registry lock is dropped before returning. The adapter must acquire the same
+registry lock again, then task cancellation/budget and platform generation
+monitor, and recheck deadline at synchronous rename. Tests deny a fully staged
+resume when live authority preflight fails; no source opens. This preflight
+does not replace the final guard or bind a Java service generation to owner
+identity. No actual registered HTTPS dispatch or source-stream JNI adapter is
+enabled. The remaining bridge must bind the pinned app profile, trusted
+descriptor, scope/grant, worker cancellation, WebPKI hostname + registered leaf
+pin before HTTP, and the JNI monitor RAII to the native publish guard.
