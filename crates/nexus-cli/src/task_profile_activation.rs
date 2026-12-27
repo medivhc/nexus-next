@@ -147,11 +147,11 @@ impl Lease {
         })
     }
 
-    /// Only for the future local authenticated transport adapter. The callback
+    /// Only for the local authenticated transport adapter. The callback
     /// must initiate the actual send synchronously, not queue or return a request
     /// for later use. No network await, lifecycle reentry, or user callback here.
-    /// A successful handoff is NOT a remote receipt. Owner V2 is still missing;
-    /// do not connect this method to Owner V1 or expose it to UI/API callers.
+    /// A successful handoff is NOT a remote receipt. Never connect this
+    /// method to Owner V1 or expose the callback to UI/API callers.
     pub(crate) async fn with_reserved_request(&self, reserved: ReservedSubmit,
         initiate: impl FnOnce(PublicKey, NodeId, OwnerRequest) -> io::Result<()>) -> io::Result<InFlightSubmit> {
         reserved.verify_epoch(&self.epoch)?;
@@ -163,7 +163,39 @@ impl Lease {
         })
     }
 
-    /// Only the future root-pinned native Owner V2 adapter can supply these
+    /// Dedicated native transport. The connection itself carries no request.
+    /// Write a bounded frame synchronously inside the activation gate; if the
+    /// socket cannot absorb it, close it, keep Unconfirmed, and require explicit
+    /// same-key reconciliation. Never spawn a delayed request writer.
+    pub(crate) async fn dispatch_reserved(&self, reserved: ReservedSubmit) -> io::Result<String> {
+        reserved.verify_epoch(&self.epoch)?;
+        let context = {
+            let m=manager().lock().map_err(|_|denied())?;
+            if !m.gate.valid(&self.epoch) { return Err(denied()); }
+            m.bound.as_ref().ok_or_else(denied)?.context.clone()
+        };
+        context.current().await?;
+        let mut stream=tokio::time::timeout(std::time::Duration::from_secs(10),context.connect_bound()).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Task Authority control connect uncertain"))??;
+        tokio::time::timeout(std::time::Duration::from_secs(10),stream.writable()).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Task Authority control write uncertain"))??;
+        let initial=context.initial();
+        let in_flight=self.with_reserved_request(reserved, |root,authority,request| {
+            if root!=initial.root() { return Err(denied()); }
+            let hello=nexus_wire::CtlHello { agent:None, request:initial.bound_request(authority,request) };
+            let bytes=nexus_wire::encode(&hello).map_err(|_|denied())?;
+            write_bound_frame(&stream,&bytes)
+        }).await?;
+        let response=tokio::time::timeout(std::time::Duration::from_secs(60),
+            nexus_fabric::read_msg::<_,nexus_wire::CtlResponse>(&mut stream)).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Task Authority receipt uncertain"))??;
+        if let nexus_wire::CtlResponse::TaskAuthorityOwnerV2 { root,authority,reply }=response {
+            return self.accept_submit(in_flight,root,authority,Some(reply)).await;
+        }
+        Err(denied())
+    }
+
+    /// Only the root-pinned native Owner V2 adapter can supply these
     /// authenticated values. Receipt persistence is inside the same activation
     /// gate; no successful return if the task stayed Unconfirmed. A changed
     /// daemon or retired activation conservatively leaves Unconfirmed.
@@ -180,7 +212,7 @@ impl Lease {
         })
     }
     /// Internal synchronous critical section for future prepare/receipt adapter.
-    /// No await or network I/O inside closure. Transport must independently
+    /// No await or blocking network I/O inside closure. Transport must independently
     /// pin/recheck the daemon and bind actual send initiation under this gate;
     /// an opaque Lease alone is NOT authorization for later network dispatch.
     fn with_current<T>(&self, f:impl FnOnce(&fs::File,Session,&PinnedOwnerContext)->io::Result<T>)->io::Result<T> {
@@ -190,9 +222,34 @@ impl Lease {
         f(&b._profile,b.session,&b.context)
     }
 }
+// The nonblocking write makes all actual write attempts while the gate is held.
+// A partial frame on WouldBlock is abandoned; the daemon needs a complete
+// framed hello to admit it. Even a completed frame is only Unconfirmed.
+fn write_bound_frame(stream:&tokio::net::UnixStream,mut bytes:&[u8])->io::Result<()> {
+    while !bytes.is_empty() {
+        let n=stream.try_write(bytes)?;
+        if n==0 {return Err(io::Error::new(io::ErrorKind::WriteZero,"Task Authority frame incomplete"));}
+        bytes=&bytes[n..];
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn bound_frame_is_exact_native_hello() {
+        use tokio::io::AsyncReadExt;
+        let (tx,mut rx)=tokio::net::UnixStream::pair().unwrap();
+        tx.writable().await.unwrap();
+        let hello=nexus_wire::CtlHello { agent:None,request:nexus_wire::CtlRequest::TaskAuthorityOwnerBoundV2 {
+            root:PublicKey([1;32]),owner:NodeId([2;32]),boot:[3;16],roster_generation:4,authority:NodeId([5;32]),
+            request:OwnerRequest::Cancel { id:"fixture".into() } } };
+        let expected=nexus_wire::encode(&hello).unwrap();
+        write_bound_frame(&tx,&expected).unwrap();
+        let mut actual=vec![0;expected.len()];
+        rx.read_exact(&mut actual).await.unwrap();
+        assert_eq!(actual,expected);
+    }
     #[test]
     fn activation_aba_and_revoke_never_accept_retired_epoch() {
         let mut g=Gate{next:0,active:None};

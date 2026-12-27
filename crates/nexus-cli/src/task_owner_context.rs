@@ -26,6 +26,10 @@ impl OwnerContext {
     }
     pub fn root(&self) -> PublicKey { self.root }
     pub fn owner(&self) -> NodeId { self.owner }
+    pub(crate) fn bound_request(&self, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest) -> CtlRequest {
+        CtlRequest::TaskAuthorityOwnerBoundV2 { root:self.root, owner:self.owner, boot:self.boot,
+            roster_generation:self.roster_generation, authority, request }
+    }
 }
 
 /// The private profile descriptor must originate in the trusted local manager.
@@ -50,6 +54,11 @@ impl PinnedOwnerContext {
         OwnerContext::parse(s.rx.recv().await.ok_or_else(denied)?)
     }
     pub fn initial(&self) -> OwnerContext { self.initial }
+    // Only a trusted local activation adapter may connect this private socket.
+    pub(crate) async fn connect_bound(&self) -> io::Result<tokio::net::UnixStream> {
+        let path=PathBuf::from(format!("/proc/self/fd/{}/ctl.sock",self._profile.as_raw_fd()));
+        tokio::net::UnixStream::connect(path).await
+    }
     /// Reopen the exact pinned socket, rejecting root, owner, boot or roster
     /// revision change. Not sufficient alone to detect app switch-away/back.
     pub async fn current(&self) -> io::Result<()> {
