@@ -88,23 +88,67 @@ def list_names(exe, cwd, filters, ignored=False):
     require(len(names) == len(set(names)), "duplicate list item")
     return set(names)
 
-def validate_tests(compiled, runs, argv, inventory=list_names):
+def selected_inventory(argv, metadata=None):
     targets = expected_targets(argv)
     require(targets and len(targets) == len(set(targets)), "missing or duplicate selected targets")
+    prefix = argv[:argv.index("--")] if "--" in argv else argv
+    opts = prefix[2:]
+    packages = []
+    i = 0
+    while i < len(opts):
+        opt = opts[i]
+        if opt in ("-p", "--package", "--test"):
+            require(i + 1 < len(opts), "missing selection value")
+            if opt != "--test":
+                packages.append(opts[i+1])
+            i += 2
+        elif opt in ("--quiet", "--locked", "--no-run"):
+            i += 1
+        else:
+            raise RuntimeError("unsupported package selection")
+    if metadata is None:
+        metadata = json.loads(check(["cargo","metadata","--locked","--no-deps","--format-version=1"]))
+    members = set(metadata["workspace_members"])
+    rows = [p for p in metadata["packages"] if p["id"] in members]
+    if packages:
+        require(len(packages)==len(set(packages)), "duplicate explicit package")
+        rows = [p for p in rows if p["name"] in packages]
+        require(sorted(p["name"] for p in rows)==sorted(packages), "unknown or ambiguous explicit package")
+    else:
+        defaults = set(metadata["workspace_default_members"])
+        rows = [p for p in rows if p["id"] in defaults]
+        require({p["id"] for p in rows}==defaults, "incomplete default membership")
     selected = {}
+    for p in rows:
+        for t in p["targets"]:
+            if t["kind"]==["test"] and t["name"] in targets:
+                require(not t.get("required-features"), "feature-dependent test selection unsupported")
+                key = (p["id"],t["name"])
+                require(key not in selected, "duplicate metadata target")
+                selected[key] = (p["manifest_path"],t["src_path"])
+    require({k[1] for k in selected}==set(targets), "missing target in selected packages")
+    return selected
+
+def validate_tests(compiled, runs, argv, inventory=list_names, metadata=None):
+    expected_targets_by_package = selected_inventory(argv, metadata)
+    selected = {}
+    exe_paths = set()
     for e in compiled:
         t = e.get("target", {})
         if e.get("executable") and t.get("kind") == ["test"] and e.get("profile",{}).get("test"):
-            name = t.get("name")
-            require(name not in selected, "duplicate Cargo executable")
-            selected[name] = e
-    require(set(selected) == set(targets), "Cargo target inventory mismatch")
-    require(len(runs) == len(targets), "missing test executable execution")
+            key = (e.get("package_id"),t.get("name"))
+            require(key not in selected and e["executable"] not in exe_paths, "duplicate Cargo executable identity")
+            require(key in expected_targets_by_package and
+                    (e.get("manifest_path"),t.get("src_path"))==expected_targets_by_package[key], "foreign Cargo target identity")
+            selected[key] = e
+            exe_paths.add(e["executable"])
+    require(set(selected) == set(expected_targets_by_package), "Cargo target inventory mismatch")
+    require(len(runs) == len(selected), "missing test executable execution")
     by_exe = {r["exe"]: r for r in runs}
     require(len(by_exe) == len(runs), "repeated executable")
     filters = argv[argv.index("--")+1:] if "--" in argv else []
     out = {}
-    for name, e in selected.items():
+    for (package,name), e in selected.items():
         p = Path(e["executable"])
         require(p.is_absolute() and p.resolve() == p and p.is_file() and p.is_relative_to(ROOT/"target"), "unsafe executable")
         cwd = Path(e["manifest_path"]).resolve().parent
@@ -116,7 +160,7 @@ def validate_tests(compiled, runs, argv, inventory=list_names):
         require(ignored <= names, "inconsistent inventory")
         expected = {n: "ignored" if n in ignored else "ok" for n in names}
         require(r["tests"] == expected and r["summary"] == [len(names-ignored),len(ignored)], "fresh test receipt mismatch")
-        out[name] = expected
+        out[json.dumps([package,name],separators=(",",":"))] = expected
     require(not by_exe, "unexpected executed target")
     return out
 

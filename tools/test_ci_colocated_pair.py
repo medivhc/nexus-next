@@ -8,23 +8,44 @@ import ci_colocated_pair as p
 
 class Evidence(unittest.TestCase):
     def fixture(self):
-        exe=str(p.ROOT/"target/debug/deps/drive_sync-a")
+        exe=str(p.ROOT/"target/debug/deps/anchor-a")
         event={"reason":"compiler-artifact","fresh":False,"executable":exe,
-               "target":{"kind":["test"],"name":"drive_sync"},"profile":{"test":True},
+               "package_id":"cli","target":{"kind":["test"],"name":"anchor","src_path":str(p.ROOT/"crates/nexus-cli/tests/anchor.rs")},"profile":{"test":True},
                "manifest_path":str(p.ROOT/"crates/nexus-cli/Cargo.toml")}
-        compiled,runs,_=p.parse_events([json.dumps(event),f"     Running tests/drive_sync.rs ({exe})",
+        compiled,runs,_=p.parse_events([json.dumps(event),f"     Running tests/anchor.rs ({exe})",
                "test sample::sim ... ok","test ignored::sim ... ignored, fixture",
                "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured;"])
-        return compiled,runs,["cargo","test","--quiet","--test","drive_sync","--","sim"]
-    def validate(self,c,r,a):
+        return compiled,runs,["cargo","test","--quiet","--test","anchor","--","sim"]
+    def validate(self,c,r,a,meta=None):
         def listed(exe,cwd,filters,ignored=False):
             self.assertEqual(filters,["sim"])
             return {"ignored::sim"} if ignored else {"sample::sim","ignored::sim"}
         with patch.object(Path,"is_file",return_value=True):
-            return p.validate_tests(c,r,a,listed)
+            return p.validate_tests(c,r,a,listed,meta or self.metadata())
+    def metadata(self, duplicate=False):
+        rows=[]
+        for pid,package,name in (("cli","nexus-cli","anchor"),("core","nexus-core-proto","anchor"))[:2 if duplicate else 1]:
+            base=p.ROOT/"crates"/package
+            rows.append(dict(id=pid,name=package,manifest_path=str(base/"Cargo.toml"),
+                             targets=[dict(kind=["test"],name=name,src_path=str(base/"tests"/(name+".rs")))]))
+        return dict(packages=rows,workspace_members=[r["id"] for r in rows],
+                    workspace_default_members=[r["id"] for r in rows])
+    def test_duplicate_across_packages(self):
+        c,r,a=self.fixture();meta=self.metadata(True)
+        d=copy.deepcopy(c[0]); rr=copy.deepcopy(r[0])
+        d.update(package_id="core",manifest_path=meta["packages"][1]["manifest_path"],
+                 executable=str(p.ROOT/"target/debug/deps/anchor-b"))
+        d["target"]["src_path"]=meta["packages"][1]["targets"][0]["src_path"]
+        rr["exe"]=d["executable"]
+        got=self.validate(c+[d],r+[rr],a,meta)
+        self.assertEqual(set(got),{'["cli","anchor"]','["core","anchor"]'})
+        with self.assertRaises(RuntimeError): self.validate(c,r,a,meta)
+        with self.assertRaises(RuntimeError): self.validate(c+[d],r,a,meta)
+        with self.assertRaises(RuntimeError): self.validate(c+[d],r+[rr],a+[],self.metadata())
+        self.assertEqual(len(self.validate(c,r,a[:2]+["-p","nexus-cli"]+a[2:],meta)),1)
     def test_positive(self):
         c,r,a=self.fixture()
-        self.assertEqual(self.validate(c,r,a),{"drive_sync":{"sample::sim":"ok","ignored::sim":"ignored"}})
+        self.assertEqual(self.validate(c,r,a),{'["cli","anchor"]':{"sample::sim":"ok","ignored::sim":"ignored"}})
     def test_missing_test(self):
         c,r,a=self.fixture();del r[0]["tests"]["sample::sim"]
         with self.assertRaises(RuntimeError): self.validate(c,r,a)
