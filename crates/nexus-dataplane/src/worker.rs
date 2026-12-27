@@ -30,6 +30,8 @@ pub enum DropReason {
     BadHeader,
     UnknownSession,
     AuthFailed,
+    /// 发送计数器耗尽（`u64::MAX` 永久哨兵），与认证失败区分开。
+    TxExhausted,
     Replay,
     TtlExpired,
     NoRoute,
@@ -285,7 +287,7 @@ impl DataPlaneWorker {
 
         // FIB 查下一跳并原地重封发出
         let Some(next_counter) = self.next_tx_counter() else {
-            return ForwardResult::Dropped(DropReason::AuthFailed);
+            return ForwardResult::Dropped(DropReason::TxExhausted);
         };
         let Some(tx_entry) = self.cached_fib.next_hop_session(&hop.dst) else {
             return ForwardResult::Dropped(DropReason::NoRoute);

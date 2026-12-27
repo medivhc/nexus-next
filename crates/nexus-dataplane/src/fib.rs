@@ -116,9 +116,12 @@ impl FibStore {
     /// 控制面发布新快照（低频操作，递增代际号以通知所有 worker 无锁刷新本地缓存）。
     pub fn publish(&self, next: FibSnapshot) -> u64 {
         let arc = Arc::new(next);
-        if let Ok(mut guard) = self.current.write() {
-            *guard = arc;
-        }
+        // 锁中毒时恢复而非静默丢弃：否则 worker 会以新代际永久持有旧快照且不再刷新。
+        let mut guard = match self.current.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = arc;
         self.generation.fetch_add(1, Ordering::Release) + 1
     }
 
@@ -134,7 +137,12 @@ impl FibStore {
         if cur == local_gen {
             return None;
         }
-        let snap = self.current.read().ok().map(|g| Arc::clone(&g))?;
+        // 良性竞态：generation 与快照读取之间可能发生新一次 publish，
+        // 导致快照比返回的代际号更新；下一次刷新自愈，无需加锁消除。
+        let snap = match self.current.read() {
+            Ok(g) => Arc::clone(&g),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        };
         Some((cur, snap))
     }
 
