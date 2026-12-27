@@ -17,22 +17,20 @@ class ImpactSelectionTests(unittest.TestCase):
     def test_all_workspace_crates_are_classified(self):
         ci_impact._validate_mapping(workspace_crates(ci_impact.DEFAULT_ROOT))
 
-    def test_standalone_proxy_crate_only_needs_l1_core(self):
-        self.assertEqual(
-            ci_impact.groups_for_paths(["crates/nexus-proxy-core/src/path_planner.rs"], "pull_request"),
-            ("l1-core",),
-        )
-        self.assertEqual(
-            ci_impact.groups_for_paths(["crates/nexus-proxy/tests/dns_upstreams_e2e.rs"], "pull_request"),
-            ("l1-core",),
-        )
-
     def test_standalone_other_crates_only_need_l1_core(self):
-        for crate in ("nexus-proxy-core", "nexus-dataplane", "nexus-mesh", "nexus-mesh-core", "nexus-mobile-core"):
+        for crate in ("nexus-dataplane", "nexus-mobile-core"):
             with self.subTest(crate=crate):
                 self.assertEqual(
                     ci_impact.groups_for_paths([f"crates/{crate}/src/lib.rs"], "pull_request"),
                     ("l1-core",),
+                )
+
+    def test_crates_linked_into_cli_select_every_shard(self):
+        for crate in ("nexus-proxy-core", "nexus-proxy", "nexus-mesh", "nexus-mesh-core"):
+            with self.subTest(crate=crate):
+                self.assertEqual(
+                    ci_impact.groups_for_paths([f"crates/{crate}/src/lib.rs"], "pull_request"),
+                    ALL,
                 )
 
     def test_core_binary_crates_select_every_shard(self):
