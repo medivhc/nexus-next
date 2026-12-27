@@ -1658,6 +1658,28 @@ fn drive_source_json(fd: i32, [action, id, path, commit, https, cert]: [String; 
     // JNI integers are not proof of a live descriptor. Kernel duplication
     // validates the integer before constructing an owned Rust descriptor.
     let Ok(pinned) = duplicate_source_profile(fd) else { return denied(); };
+    // Read-only exact preparation: unlike Inspect, this revalidates live
+    // enrolled owner and the immutable file manifest/size through the pinned FD.
+    // No URL/certificate or approval input can be supplied to this action.
+    if action == "prepare" {
+        if approve || !https.is_empty() || !cert.is_empty() { return denied(); }
+        let Ok(identity) = nexus_cli::drive::PrivateSourceIdentity::new(&id, 1) else { return denied(); };
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return denied(); };
+        let resolved = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let authority = nexus_cli::source_authority::PinnedSourceAuthority::open(std::fs::File::from(pinned)).await?;
+                authority.resolve(&identity, &path, &commit).await
+            }).await
+        });
+        let Ok(Ok(record)) = resolved else { return denied(); };
+        // Only confirmation metadata. Transport must independently resolve the
+        // pinned descriptor again and match the exact size budget before IO.
+        return serde_json::json!({"ok": true, "source": {
+            "id": record.id, "revision": record.revision, "path": record.path,
+            "commit": record.commit, "manifest": record.manifest, "size": record.size,
+            "tls_dns_name": record.tls_dns_name, "cert_sha256": record.cert_sha256
+        }}).to_string();
+    }
     let cmd = match action.as_str() {
         "register" if approve => SourceCmd::Register { id, path, at: commit, https, cert_sha256: cert, approve },
         "inspect" => SourceCmd::Inspect { id },
@@ -1696,6 +1718,14 @@ fn duplicate_source_profile(fd: i32) -> std::io::Result<OwnedFd> {
 mod source_fd_tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn prepare_source_rejects_invalid_profile_fd() {
+        let args = ["prepare", "fixture", "demo:/file", &"a".repeat(64), "", ""].map(str::to_owned);
+        let value: serde_json::Value = serde_json::from_str(&drive_source_json(-1, args, false)).unwrap();
+        assert_eq!(value["ok"], false);
+        assert!(value.get("source").is_none());
+    }
 
     #[test]
     fn source_profile_open_rejects_non_directory_and_final_symlink() {

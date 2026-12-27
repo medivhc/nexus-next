@@ -151,13 +151,15 @@ public final class ScopeProbe extends Instrumentation {
                 rejected(scope, 0);
                 rejected(scope, Long.MAX_VALUE);
                 WorkspaceNetworkScope.Grant grant = null;
+                WorkspaceNetworkScope.Candidate observation = null;
                 long end = SystemClock.elapsedRealtime() + 60000;
                 while (grant == null && SystemClock.elapsedRealtime() < end) {
-                    for (Network network : cm.getAllNetworks()) {
-                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-                        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
-                        try { grant = scope.authorize("fixture", network.getNetworkHandle(), false, false); }
-                        catch (IOException ignored) { /* still awaiting full callback state */ }
+                    for (WorkspaceNetworkScope.Candidate candidate : scope.candidates()) {
+                        if (!candidate.wifi || candidate.cellular || candidate.metered) continue;
+                        try {
+                            grant = scope.authorizeCandidate("fixture", candidate, false, false);
+                            observation = candidate;
+                        } catch (IOException ignored) { /* callback invalidated observation */ }
                         if (grant != null) break;
                     }
                     if (grant == null) SystemClock.sleep(500);
@@ -295,9 +297,15 @@ public final class ScopeProbe extends Instrumentation {
                     while (!socket.isClosed() && SystemClock.elapsedRealtime() < lossEnd) SystemClock.sleep(250);
                     require(socket.isClosed(), "network loss/reclassification failed to close tracked socket");
                     rejectedConnect(scope, grant, hostname, port);
+                    try {
+                        scope.authorizeCandidate("fixture", observation, false, false);
+                        throw new AssertionError("stale observation unexpectedly authorized");
+                    } catch (IOException expected) { /* no new grant from stale observation */ }
+                    result.putString("candidate_confirmation", "PASS");
                     result.putString("loss", "PASS: callback invalidated connection and denied old grant");
                 }
                 scope.close();
+                require(scope.candidates().isEmpty(), "closed scope exposed candidates");
                 rejectedConnect(scope, grant, hostname, port);
                 result.putString("scope_probe", "PASS");
                 code = Activity.RESULT_OK;

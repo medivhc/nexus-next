@@ -195,6 +195,56 @@ final class WorkspaceNetworkScope implements Closeable {
         return (!cellular || allowCellular) && (!metered || allowMetered);
     }
 
+    /** A local, immutable observation. It conveys no permission and cannot be
+     * reinterpreted as a new Network after callback invalidation. */
+    static final class Candidate {
+        private final WorkspaceNetworkScope owner;
+        private final Network network;
+        private final long generation;
+        final long handle;
+        final boolean cellular;
+        final boolean wifi;
+        final boolean ethernet;
+        final boolean metered;
+
+        private Candidate(WorkspaceNetworkScope owner, Entry entry) {
+            this.owner = owner;
+            this.network = entry.network;
+            this.generation = entry.generation;
+            this.handle = network.getNetworkHandle();
+            this.cellular = entry.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            this.wifi = entry.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            this.ethernet = entry.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+            this.metered = !entry.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        }
+    }
+
+    /** Show only fully observed eligible paths. Metered/cellular paths are
+     * displayed with their classifications; enumeration does not grant them. */
+    synchronized List<Candidate> candidates() {
+        List<Candidate> result = new java.util.ArrayList<>();
+        if (closed || generation == Long.MAX_VALUE) return java.util.Collections.emptyList();
+        for (Entry entry : entries.values()) {
+            if (eligible(entry, true, true)) result.add(new Candidate(this, entry));
+        }
+        result.sort((a, b) -> Long.compare(a.handle, b.handle));
+        return java.util.Collections.unmodifiableList(result);
+    }
+
+    /** Confirmation must bind the exact observation selected by the user.
+     * Never silently refresh a stale observation or fall back to another path. */
+    synchronized Grant authorizeCandidate(String taskId, Candidate candidate,
+                                 boolean allowMetered, boolean allowCellular) throws IOException {
+        if (closed || candidate == null || candidate.owner != this)
+            throw new IOException("path observation invalid");
+        Entry entry = entries.get(candidate.network);
+        if (entry == null || entry.generation != candidate.generation
+                || entry.network.getNetworkHandle() != candidate.handle
+                || !eligible(entry, allowMetered, allowCellular))
+            throw new IOException("path observation changed");
+        return authorize(taskId, candidate.handle, allowMetered, allowCellular);
+    }
+
     /** A local owner must explicitly authorize both task and selected handle. */
     synchronized Grant authorize(String taskId, long handle,
                                  boolean allowMetered, boolean allowCellular) throws IOException {
