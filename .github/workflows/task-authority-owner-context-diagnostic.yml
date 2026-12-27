@@ -1,0 +1,111 @@
+name: Isolated Task Authority current-base owner context diagnostic
+on:
+  push:
+    branches: [diagnostic/task-authority-owner-context-actual]
+    paths:
+      - '.github/workflows/task-authority-owner-context-diagnostic.yml'
+permissions:
+  contents: read
+jobs:
+  owner_context:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/task-authority-owner-context-actual' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact combined source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git cat-file -p HEAD | grep '^parent ')" = "parent f1a4250802d2c125ba8a3a52e283a6c1a0530688"
+          test "$(git rev-parse HEAD^)" = "f1a4250802d2c125ba8a3a52e283a6c1a0530688"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/task-authority-owner-context-diagnostic.yml"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/lib.rs)" = "4bd80703b3636c4355182812fec26c0962b5948f"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = "fa8e6e116b4a640d1ee12a4e81ba55db0b0daf5e"
+          test "$(git rev-parse HEAD:crates/nexus-core-proto/src/lib.rs)" = "36d88ca2b4789370153b2881666c9567972225d5"
+          test "$(git rev-parse HEAD:crates/nexus-core-proto/src/task_authority_client.rs)" = "2d7e8603a532e73f6fe97c5de2d972395358c848"
+          test "$(git rev-parse HEAD:crates/nexus-runtime/src/lib.rs)" = "5d6000f960297a9809e15ee6b7ec5bca29be46b8"
+          test "$(git rev-parse HEAD:crates/nexus-runtime/src/tests/task_authority_store.rs)" = "dba568c3663afb9a48b0e15499103dad70d9ffc8"
+          test "$(git rev-parse HEAD:crates/nexus-wire/src/lib.rs)" = "8163af3c308c634af982d95163df9a8ec3abb7d1"
+          test "$(git rev-parse HEAD:crates/nexus-wire/tests/compat.rs)" = "21f74c562b2405001b34b550489806a39ee88e8f"
+          test "$(git rev-parse HEAD:crates/nexus-wire/tests/fixtures/19.37.txt)" = "4f9b2aab2d32b2961637df7e08456aa378de5485"
+          test "$(git rev-parse HEAD:docs/design/task-authority-client-integration-boundary.md)" = "00d4320c0c99c1dde5df1ba103ac0a1fcd1b1472"
+          test "$(git rev-parse HEAD:docs/design/task-authority-client-intent.md)" = "38799ec6d27b66edb23b26547508afffec2fe3ac"
+          test "$(git rev-parse HEAD:docs/design/task-authority-intent-store.md)" = "3acdfa934e58b06fa3065f323d18f93da87d43c9"
+          test "$(git rev-parse HEAD:docs/design/task-authority-owner-v2.md)" = "4c6d6fcde6f6fc8301429cec8eec30a73186b761"
+          test "$(git rev-parse HEAD:docs/protocol.md)" = "f5ec481d024049d9d55194e818eff11fc051a9bf"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_owner_context.rs)" = "4a514ed31cfc003e2b5e84ca49f21105047f64f0"
+          test "$(git rev-parse HEAD:docs/design/task-authority-owner-context.md)" = "f95e56d464c68e7b48894819d8da133f882cb308"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Exact core codec and receipt tests
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/task-intent-core.log"
+          cargo test --locked -p nexus-core-proto --lib task_authority_client::tests:: -- --format pretty --color never | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          for n in authority_offline_never_confirms_and_retry_reuses_frozen_request profile_switch_drops_late_receipt_without_rebinding mismatched_transport_or_receipt_identity_cannot_accept wrong_attempt_or_canceled_reply_is_not_a_submit_receipt codec_is_bounded_and_draft_cannot_dispatch_without_confirmation; do
+            test "$(grep -Fxc -- "test task_authority_client::tests::$n ... ok" "$log" || true)" = 1
+            printf 'EXACT_INTENT_CORE_PASS %s\n' "$n"
+          done
+      - name: Exact private persistent store tests
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/task-intent-store.log"
+          cargo test --locked -p nexus-cli --lib task_intent_store::tests:: -- --format pretty --color never | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          for n in persisted_before_dispatch_and_restart_retries_same_key profile_switch_cannot_accept_or_rebind_late_response dispatch_not_exposed_when_staging_or_lock_fails no_overwrite_symlink_hardlink_or_copied_profile; do
+            test "$(grep -Fxc -- "test task_intent_store::tests::$n ... ok" "$log" || true)" = 1
+            printf 'EXACT_INTENT_STORE_PASS %s\n' "$n"
+          done
+      - name: Verify existing and appended wire encodings
+        run: |
+          set -euo pipefail
+          unset NEXUS_BLESS
+          log="$RUNNER_TEMP/owner-v2-wire.log"
+          cargo test --locked -p nexus-wire --test compat existing_messages_keep_their_encoding -- --exact --format pretty --color never | tee "$log"
+          test "$(grep -Fxc 'test existing_messages_keep_their_encoding ... ok' "$log" || true)" = 1
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          echo EXACT_OWNER_V2_WIRE_COMPAT_PASS
+      - name: Verify exact native Owner V2 protocol boundaries
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/owner-v2-runtime.log"
+          cargo test --locked -p nexus-runtime --lib owner_v2_ -- --format pretty --color never | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          for n in owner_v2_rpc_pins_root_authority_and_device_before_admission owner_v2_native_client_rejects_legacy_and_mismatched_reply_no_fallback; do
+            test "$(grep -Fxc "test tests::task_authority_store::$n ... ok" "$log" || true)" = 1
+            printf 'EXACT_OWNER_V2_RUNTIME_PASS %s\n' "$n"
+          done
+      - name: Verify exact owner context runtime and parser
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/owner-context-runtime.log"
+          cargo test --locked -p nexus-runtime --lib tests::task_authority_store::owner_context_is_native_only_and_tracks_verified_roster -- --exact --format pretty --color never | tee "$log"
+          test "$(grep -Fxc 'test tests::task_authority_store::owner_context_is_native_only_and_tracks_verified_roster ... ok' "$log" || true)" = 1
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          echo EXACT_OWNER_CONTEXT_RUNTIME_PASS
+          log="$RUNNER_TEMP/owner-context-parser.log"
+          cargo test --locked -p nexus-cli --lib task_owner_context::tests::context_requires_exact_native_response_and_nonzero_identity -- --exact --format pretty --color never | tee "$log"
+          test "$(grep -Fxc 'test task_owner_context::tests::context_requires_exact_native_response_and_nonzero_identity ... ok' "$log" || true)" = 1
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          echo EXACT_OWNER_CONTEXT_PARSER_PASS
+      - name: Check native CLI integration without dispatch
+        run: |
+          set -euo pipefail
+          cargo check --locked -p nexus-cli --lib
+          echo EXACT_OWNER_V2_CLI_CHECK_PASS
