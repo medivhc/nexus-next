@@ -1,14 +1,14 @@
-name: Android registered HTTPS bridge compile diagnostic
+name: Android registered HTTPS scope-only diagnostic
 on:
   push:
-    branches: [diagnostic/android-registered-https-bridge-fresh-grant]
+    branches: [diagnostic/android-registered-https-scope-only]
     paths:
       - .github/workflows/android-publication-guard-diagnostic.yml
 permissions:
   contents: read
 jobs:
   scope:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge-fresh-grant'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-scope-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -21,6 +21,10 @@ jobs:
           test "$(git rev-parse HEAD:tools/android-scope-probe/ScopeProbe.java)" = 0748dae83aa23995d21874420cddbcea57842bde
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java)" = f396e25f3af428575b705835d041ac360b598f34
           test "$(git rev-parse HEAD:tools/android_scope_fixture.py)" = 31df561dbf5ecd2fa079590b5aa82bacefe3eaf2
+          # Native bridge blobs already passed exact Android target check in 52067308037.
+          test "$(git rev-parse HEAD:crates/nexus-android/src/registered_source.rs)" = 29ff3c48d7526a47bfb6ccdc11d56aa812424530
+          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = 7925ba555bcf0e5bedda04b43aa80f23d22af18e
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusCore.java)" = 6110128a54deb773f65e5e2bb76a263c1415c781
       - name: Prepare SDK (disposable API 34 AVD)
         run: |
           sdk_manager=$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
@@ -163,68 +167,3 @@ jobs:
           name: android-scope-evidence
           path: target/scope/*.log
 
-  native:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge-fresh-grant'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    env:
-      CARGO_TERM_COLOR: never
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Verify exact native candidate and test blobs
-        run: |
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/drive_delivery.rs)" = 2aa48a4a2e1313ea9eb804caa3d6a2e27935c4f7
-          test "$(git rev-parse HEAD:crates/nexus-cli/tests/drive_delivery.rs)" = 5cca54397bb97fa0a20854a8c5cb6a1e2d377ce2
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/source_authority.rs)" = 1f75afbc057966a1e24d2f4c6bc0bfcb509931b7
-          test "$(git rev-parse HEAD:crates/nexus-android/src/registered_source.rs)" = 29ff3c48d7526a47bfb6ccdc11d56aa812424530
-          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = 7925ba555bcf0e5bedda04b43aa80f23d22af18e
-          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusCore.java)" = 6110128a54deb773f65e5e2bb76a263c1415c781
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-linux-android
-      - name: Run exact native unit and two real integration tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_exact() {
-            local name="$1" log
-            shift
-            log=$(mktemp "$RUNNER_TEMP/publication-test.XXXXXX")
-            if ! cargo test --locked -p nexus-cli "$@" "$name" -- --exact > "$log" 2>&1; then
-              # Compiler diagnostics only; no raw isolated peer logs or credentials.
-              grep -E '^error(\[E[0-9]+\])?:|^test result:' "$log" | sed -E 's/nxi1-[A-Za-z0-9]+/[redacted]/g' | tail -n 40 || true
-              rm -f "$log"
-              return 1
-            fi
-            local exact count
-            exact=$(grep -Fxc "test $name ... ok" "$log" || true)
-            count=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" || true)
-            rm -f "$log"
-            if ! test "$exact" = 1 || ! test "$count" = 1; then
-              echo "Missing exact positive test receipt: $name"
-              return 1
-            fi
-            printf 'EXACT_NATIVE_PASS %s 1 passed 0 failed 0 ignored\n' "$name"
-          }
-          run_exact drive::delivery::tests::verified_private_publication_is_single_use_and_fail_closed --lib
-          run_exact scoped_source_uses_native_manifest_and_private_publication --test drive_delivery
-          run_exact owner_source_registry_real_cli --test drive_delivery
-      - name: Check native Android target (no APK or production installation)
-        shell: bash
-        run: |
-          set -euo pipefail
-          ndk="$ANDROID_HOME/ndk/27.3.13750724"
-          if ! test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"; then
-            sdk_manager=$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
-            test -n "$sdk_manager"
-            (set +o pipefail; yes | "$sdk_manager" --licenses >/dev/null)
-            "$sdk_manager" 'ndk;27.3.13750724'
-          fi
-          llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$llvm/x86_64-linux-android26-clang"
-          export CC_x86_64_linux_android="$llvm/x86_64-linux-android26-clang"
-          export AR_x86_64_linux_android="$llvm/llvm-ar"
-          cargo check --locked -p nexus-android --lib --target x86_64-linux-android
-          echo EXACT_ANDROID_TARGET_CHECK_PASS
