@@ -20,7 +20,7 @@ use nexus_mesh_core::types::NodeShortId;
 
 use crate::fib::FibStore;
 use crate::slab::SlabPool;
-use crate::worker::{DataPlaneWorker, ForwardResult, SharedReplayState};
+use crate::worker::{DataPlaneWorker, ForwardResult, ShardedReplayState};
 
 const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Linux `recvmmsg` / `sendmmsg` 单次批量系统调用最大包数（稳态零堆分配）。
@@ -461,9 +461,10 @@ impl DataPlaneUdpServer {
 
         let shared_tx_counter = Arc::new(AtomicU64::new(1));
         let (init_gen, init_fib) = fib_store.load();
-        let shared_replay = Arc::new(std::sync::Mutex::new(SharedReplayState::new(
-            init_gen, &init_fib,
-        )));
+        // 防重放状态按 session_id 分片（REPLAY_SHARD_COUNT 个分片锁）：
+        // 热路径只锁命中的单个分片；tx counter 仍为全局 AtomicU64 CAS（无锁、
+        // 跨 worker nonce 严格唯一且相邻语义不变），二者均无全局互斥串行点。
+        let shared_replay = Arc::new(ShardedReplayState::new(init_gen, &init_fib));
         let mut handles = Vec::with_capacity(worker_count);
         for (idx, sock) in worker_sockets.into_iter().enumerate() {
             let fib = Arc::clone(&fib_store);
