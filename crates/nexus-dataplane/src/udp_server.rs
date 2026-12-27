@@ -4,7 +4,7 @@
 //! - 原生不可靠 UDP Datagram 转发（`F412-2`），彻底消除可靠流队头阻塞；
 //! - Linux 稳态收发路径已实现 `recvmmsg` / `sendmmsg` 批量系统调用（[`UDP_BATCH_SIZE`]）；
 //!   `UDP_SEGMENT` (GSO) / `UDP_GRO` 目前仅做内核能力探测上报（[`UdpOffloadCaps`]），
-//!   实际发送卸载路径尚未实现；`SO_REUSEPORT` 已支持但默认关闭，`io_uring` 未启用。
+//!   实际 GSO 发送卸载路径尚未实现——caps 中 `*_send_enabled` 恒为 `false`，`SO_REUSEPORT` 已支持但默认关闭，`io_uring` 未启用。
 //! - 公网 `real-vps` 5 Gbps 吞吐门禁（R411-R412 验收）尚未运行（`NOT_RUN`）；
 //!   本 crate 当前仅接受 loopback 监听与 loopback 转发，属实验性数据面。
 
@@ -27,14 +27,21 @@ const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 pub const UDP_BATCH_SIZE: usize = 32;
 
 /// 数据面内核卸载能力快照（纯安全 Rust 探测，非 Linux 平台自动降级为 `false`）。
+///
+/// 语义拆分（R411-R412 诚实化）：`*_supported` 是 `getsockopt` 探测到的内核能力，
+/// 仅代表内核开关存在；`*_enabled` 表示发送路径实际启用的卸载。GSO 批量发送
+/// （`UDP_SEGMENT`）尚未实现，故 `udp_gso_send_enabled` 恒为 `false`，
+/// 上层不得据 `udp_gso_supported` 假设发送已卸载。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UdpOffloadCaps {
     /// 是否启用了 Linux `recvmmsg` / `sendmmsg` 批量收发路径。
     pub batch_mmsg: bool,
-    /// 内核套接字是否支持 `UDP_SEGMENT` (GSO)。
+    /// 内核套接字是否支持 `UDP_SEGMENT` (GSO)（仅探测结果，不代表发送路径已启用）。
     pub udp_gso_supported: bool,
-    /// 内核套接字是否支持 `UDP_GRO`。
+    /// 内核套接字是否支持 `UDP_GRO`（仅探测结果）。
     pub udp_gro_supported: bool,
+    /// GSO（`UDP_SEGMENT`）批量发送路径是否实际启用；当前未实现，恒为 `false`。
+    pub udp_gso_send_enabled: bool,
     /// 是否为每个 worker 启用了 `SO_REUSEPORT` 独立接收队列。
     pub reuseport_enabled: bool,
 }
@@ -447,6 +454,8 @@ impl DataPlaneUdpServer {
             batch_mmsg: cfg!(target_os = "linux"),
             udp_gso_supported,
             udp_gro_supported,
+            // GSO 批量发送路径尚未实现：探测结果只如实上报 supported，enabled 恒 false。
+            udp_gso_send_enabled: false,
             reuseport_enabled,
         };
         let reservation = match pre_reservation {
@@ -512,7 +521,10 @@ impl DataPlaneUdpServer {
         self.offload_caps.reuseport_enabled
     }
 
-    /// 返回当前数据面启用的内核卸载能力快照。
+    /// 返回当前数据面的内核卸载能力快照。
+    ///
+    /// 注意：`udp_gso_send_enabled` 恒为 `false`（发送卸载未实现），`udp_gso_supported`
+    /// 仅为内核探测结果，上层决策应以 `*_enabled` 字段为准。
     pub fn offload_caps(&self) -> UdpOffloadCaps {
         self.offload_caps
     }
@@ -557,6 +569,28 @@ mod quarantine_tests {
     };
     use nexus_mesh_core::types::{CipherSuite, SessionId};
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+
+    #[test]
+    fn gso_caps_split_probed_vs_enabled() {
+        // Default：未探测/未启用时 enabled 必须为 false。
+        let caps = UdpOffloadCaps::default();
+        assert!(!caps.udp_gso_send_enabled);
+        assert!(!caps.udp_gso_supported);
+        assert!(!caps.udp_gro_supported);
+    }
+
+    #[test]
+    fn bound_server_reports_gso_probe_but_never_claims_send_enabled() {
+        // 即使内核探测到 GSO/GRO 支持（supported 可能为 true），发送路径未实现，
+        // udp_gso_send_enabled 必须恒为 false，避免上层误判发送已卸载。
+        let fib = empty_fib();
+        let server =
+            DataPlaneUdpServer::bind("127.0.0.1:0".parse().unwrap(), NodeShortId([9; 3]), fib, 1, 64)
+                .unwrap();
+        let caps = server.offload_caps();
+        assert!(!caps.udp_gso_send_enabled);
+        server.shutdown();
+    }
 
     fn empty_fib() -> Arc<FibStore> {
         Arc::new(FibStore::new(FibSnapshot::new(
