@@ -12,6 +12,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
@@ -46,19 +48,22 @@ final class PinnedFixtureDelivery {
     static void deliver(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
                         String task, String host, int port, int allowedPort, File destination,
                         int length, byte[] expected, int operation, Checkpoint checkpoint) throws IOException {
-        deliver(scope, grant, task, host, port, allowedPort, destination, length, expected, operation, checkpoint, null);
+        deliver(scope, grant, task, host, port, allowedPort, destination, length, expected, operation, checkpoint, null, null);
     }
 
     static void deliver(WorkspaceNetworkScope scope, WorkspaceNetworkScope.Grant grant,
                         String task, String host, int port, int allowedPort, File destination,
-                        int length, byte[] expected, int operation, Checkpoint checkpoint, SSLContext tls) throws IOException {
+                        int length, byte[] expected, int operation, Checkpoint checkpoint, SSLContext tls,
+                        byte[] leafSha256) throws IOException {
         // The trusted instrumentation caller supplies the sole fixture endpoint.
         // The operation chooses a fixed test route; no remote URL or caller-supplied headers.
         if (!TASK.equals(task) || !HOST.equals(host) || port != allowedPort || port <= 0
                 || length != SIZE || expected == null || expected.length != 32
+                || (tls == null ? leafSha256 != null : leafSha256 == null || leafSha256.length != 32)
                 || "PCLRDTES".indexOf(operation) < 0
                 || !Files.notExists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) throw new IOException("fixture admission denied");
         byte[] expectedDigest = expected.clone();
+        byte[] expectedLeaf = leafSha256 == null ? null : leafSha256.clone();
         long deadline = SystemClock.elapsedRealtime() + LIMIT_MS;
         check(scope, grant, task, deadline);
         File temporary = File.createTempFile("scope-", ".part", destination.getParentFile());
@@ -78,6 +83,18 @@ final class PinnedFixtureDelivery {
                     secure.setSSLParameters(parameters);
                     secure.setSoTimeout((int)Math.max(1, deadline - SystemClock.elapsedRealtime()));
                     secure.startHandshake();
+                    check(scope, grant, task, deadline);
+                    // CA and HTTPS endpoint authentication must succeed first. Then
+                    // require the registered DER leaf fingerprint before ANY HTTP bytes.
+                    Certificate[] peers = secure.getSession().getPeerCertificates();
+                    try {
+                        if (peers.length == 0 || !MessageDigest.isEqual(expectedLeaf,
+                                sha256().digest(peers[0].getEncoded()))) {
+                            throw new IOException("fixture TLS leaf fingerprint mismatch");
+                        }
+                    } catch (CertificateEncodingException error) {
+                        throw new IOException("fixture TLS leaf encoding denied", error);
+                    }
                     check(scope, grant, task, deadline);
                 }
                 String request = "GET /pinned/" + (char)operation + " HTTP/1.1\r\nHost: "
