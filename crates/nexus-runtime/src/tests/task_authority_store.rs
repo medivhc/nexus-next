@@ -525,3 +525,48 @@ async fn owner_context_is_native_only_and_tracks_verified_roster() {
     let mut removed = roster; removed.version = 3; removed.devices.retain(|d| d.node_id != S);
     node.adopt_roster(&removed.sign(&root)).unwrap(); assert!(context(&node).is_err());
 }
+
+#[tokio::test]
+async fn bound_owner_v2_rejects_stale_context_before_dial_and_after_response() {
+    use crate::task_authority::{OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([52;32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A,S,T].into_iter().enumerate().map(|(i,node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    save(&sys, KEY_ROOT_PUB, &root.public()).unwrap();
+    save(&sys, KEY_ROSTER, &signed).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let node = Node::new(TestTransport { id: 2, network: Some((A,tx)) }, sys, "owner").unwrap();
+    let CtlResponse::TaskAuthorityOwnerContext { root: r, owner, boot, roster_generation: g } =
+        node.ctl_authority_owner_context().unwrap() else { panic!("context") };
+    let req = || OwnerRequest::Cancel { id:"fixed-id".into() };
+    for (rr,oo,bb,gg) in [(PublicKey([9;32]),owner,boot,g),(r,X,boot,g),(r,owner,[0;16],g),(r,owner,boot,g+1)] {
+        assert!(node.ctl_authority_owner_bound_v2(rr,oo,bb,gg,A,req()).await.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+    let response = Response::TaskAuthorityOwnerV2 { root:r, authority:A, reply:OwnerReply::Canceled };
+    let server = async {
+        let mut stream = rx.recv().await.unwrap();
+        let header = read_msg::<_,RequestHeader>(&mut stream).await.unwrap();
+        assert_eq!(header.principal,Principal::Device);
+        assert_eq!(header.request("fixture").unwrap(),Request::TaskAuthorityOwnerV2 { root:r,authority:A,request:req() });
+        write_response(&mut stream,&response).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+    let (ok,()) = tokio::join!(node.ctl_authority_owner_bound_v2(r,owner,boot,g,A,req()),server);
+    assert!(matches!(ok,Ok(CtlResponse::TaskAuthorityOwnerV2 { reply:OwnerReply::Canceled,.. })));
+    let switched = async {
+        let mut stream = rx.recv().await.unwrap();
+        let _ = read_msg::<_,RequestHeader>(&mut stream).await.unwrap();
+        *node.roster_epoch.borrow_mut() += 1;
+        write_response(&mut stream,&response).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+    let (stale,()) = tokio::join!(node.ctl_authority_owner_bound_v2(r,owner,boot,g,A,req()),switched);
+    assert_eq!(stale.unwrap_err().code,ErrorCode::Denied);
+    assert!(rx.try_recv().is_err());
+}

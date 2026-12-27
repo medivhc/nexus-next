@@ -1797,6 +1797,60 @@ impl<T: Transport, S: System> Node<T, S> {
             roster_generation: *self.roster_epoch.borrow() })
     }
 
+    fn check_owner_bound_context(&self, root: PublicKey, owner: NodeId, boot: [u8; 16], roster_generation: u64)
+        -> Result<(), WireError> {
+        match self.ctl_authority_owner_context()? {
+            CtlResponse::TaskAuthorityOwnerContext { root: r, owner: o, boot: b, roster_generation: g }
+                if (r,o,b,g) == (root,owner,boot,roster_generation) => Ok(()),
+            _ => Err(err(ErrorCode::Denied, "Task Authority owner context changed")),
+        }
+    }
+
+    // Dedicated one-shot native path. Check after every connection await before
+    // initiating the request, and again before accepting a response. No roster
+    // push, connection-replace retry or V1 fallback under a retired context.
+    // A send already initiated may have committed despite later invalidation.
+    #[allow(clippy::too_many_arguments)]
+    async fn ctl_authority_owner_bound_v2(&self, root: PublicKey, owner: NodeId,
+        boot: [u8;16], roster_generation: u64, authority: NodeId,
+        request: task_authority::OwnerRequest) -> Result<CtlResponse, WireError> {
+        let current = || self.check_owner_bound_context(root, owner, boot, roster_generation);
+        current()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::Denied, "Authority requires enrollment"))?;
+        let device = roster.device(authority).ok_or_else(|| err(ErrorCode::Denied, "Authority not in roster"))?;
+        if matches!(&request, task_authority::OwnerRequest::Submit { capability, .. } if capability != "echo") {
+            return Err(err(ErrorCode::Denied, "Task Authority V2 capability denied"));
+        }
+        if authority == self.me() {
+            current()?;
+            let reply = self.authority_owner(owner, &Principal::Device, request.clone())?;
+            return Self::checked_owner_v2_response(root, authority, owner, &request,
+                Response::TaskAuthorityOwnerV2 { root, authority, reply });
+        }
+        let unreachable = || err(ErrorCode::Unreachable, "Task Authority bound call uncertain");
+        let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(device.node_id, Proto::Rpc))
+            .await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        current()?;
+        let mut stream = tokio::time::timeout(REQUEST_TIMEOUT, conn.open_bi())
+            .await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        let body = Request::TaskAuthorityOwnerV2 { root, authority, request: request.clone() };
+        current()?;
+        conn.set_priority(&mut stream, body.class().priority());
+        let header = RequestHeader::new(self.roster_version(), Principal::Device, &body);
+        let send = async {
+            write_msg(&mut stream, &header).await?;
+            stream.shutdown().await
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, send).await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        let response = tokio::time::timeout(reply_wait(None), read_response(&mut stream))
+            .await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        current()?;
+        match response {
+            Response::Error(e) => Err(e),
+            response => Self::checked_owner_v2_response(root, authority, owner, &request, response),
+        }
+    }
+
     async fn ctl_authority_owner_v2(&self, root: PublicKey, authority: NodeId, request: task_authority::OwnerRequest)
         -> Result<CtlResponse, WireError> {
         if self.trust.borrow().root != Some(root) {
@@ -2172,6 +2226,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
                 else { Box::pin(self.ctl_authority_owner_v2(root, authority, request)).await }
             }
+            CtlRequest::TaskAuthorityOwnerBoundV2 { root, owner, boot, roster_generation, authority, request } => {
+                if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
+                else { Box::pin(self.ctl_authority_owner_bound_v2(root, owner, boot, roster_generation, authority, request)).await }
+            }
             CtlRequest::TaskAuthorityTarget { root, authority, request } => {
                 if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
                 else { Box::pin(self.ctl_authority_target(root, authority, request)).await }
@@ -2457,7 +2515,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 带凭据的控制调用：凭据必须属于本网络，而且 agent 不能做管理操作。
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
-        if matches!(req, CtlRequest::TaskAuthorityOwner { .. } | CtlRequest::TaskAuthorityTarget { .. } | CtlRequest::TaskAuthorityOwnerV2 { .. } | CtlRequest::TaskAuthorityOwnerContext) {
+        if matches!(req, CtlRequest::TaskAuthorityOwner { .. } | CtlRequest::TaskAuthorityTarget { .. } | CtlRequest::TaskAuthorityOwnerV2 { .. } | CtlRequest::TaskAuthorityOwnerContext | CtlRequest::TaskAuthorityOwnerBoundV2 { .. }) {
             return Err(err(ErrorCode::Denied, "Task Authority requires Device"));
         }
         if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {

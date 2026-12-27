@@ -1992,6 +1992,8 @@ pub enum CtlRequest {
     TaskAuthorityOwnerV2 { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
     /// Local Device-only read; not a network/Agent request.
     TaskAuthorityOwnerContext,
+    /// Owner-local activation adapter: exact daemon context, no legacy fallback.
+    TaskAuthorityOwnerBoundV2 { root: PublicKey, owner: NodeId, boot: [u8; 16], roster_generation: u64, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
