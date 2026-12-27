@@ -2337,3 +2337,64 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
 
     Ok(())
 }
+
+/// Nexus interactive redundancy sends priority-8 stream data on a second
+/// path, but the receiver must still deliver each byte exactly once, even
+/// when the application reads in tiny pieces (datagram framing reads a
+/// 2-byte length first). Priority 7 (datagram flows) must not be
+/// duplicated onto another path at all.
+#[test]
+fn nexus_interactive_duplicate_delivered_once_and_datagram_priority_not_duplicated()
+-> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let mut paths = vec![PathId::ZERO];
+    for _ in 0..2 {
+        paths.push(pair.open_path(
+            Client,
+            FourTuple::from_remote(server_addr),
+            PathStatus::Available,
+        )?);
+        pair.drive();
+    }
+    let stream_frames = |pair: &mut ConnPair| {
+        paths
+            .iter()
+            .map(|path| pair.path_stats(Client, *path).unwrap().frame_tx.stream)
+            .collect::<Vec<_>>()
+    };
+
+    // 2-byte frame length + a 1252-byte datagram, as in exit forwarding.
+    let payload: Vec<u8> = (0..1254u32).map(|i| (i % 251) as u8).collect();
+    for (priority, expect_duplicate) in [(8, true), (7, false)] {
+        let before = stream_frames(&mut pair);
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        let mut tx = pair.send_stream(Client, stream);
+        tx.set_priority(priority).unwrap();
+        tx.write(&payload).unwrap();
+        tx.finish().unwrap();
+        pair.drive();
+        let after = stream_frames(&mut pair);
+        let carrying = before
+            .iter()
+            .zip(&after)
+            .filter(|(b, a)| a > b)
+            .count();
+        if expect_duplicate {
+            assert!(carrying >= 2, "priority 8 was not duplicated: {before:?} -> {after:?}");
+        } else {
+            assert_eq!(carrying, 1, "priority 7 must use one path: {before:?} -> {after:?}");
+        }
+
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true).unwrap();
+        let mut delivered = Vec::new();
+        while let Some(chunk) = chunks.next(2).unwrap() {
+            delivered.extend_from_slice(&chunk.bytes);
+        }
+        let _ = chunks.finalize();
+        assert_eq!(delivered, payload, "priority {priority} delivered duplicate bytes");
+    }
+    Ok(())
+}
