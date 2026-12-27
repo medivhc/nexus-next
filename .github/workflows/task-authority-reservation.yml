@@ -1,0 +1,46 @@
+name: Isolated Task Authority durable reservation diagnostic
+on:
+  push:
+    branches: [diagnostic/task-authority-reservation]
+permissions:
+  contents: read
+jobs:
+  reservation:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/task-authority-reservation' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Exact activation and durable reservation tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 75a2f41ca6bb3095d18b077c0db329cd511a603a"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/task-authority-reservation.yml"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = "4bda186de2bd9030a20fba37fd1b20260fe6647f"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = "fa8e6e116b4a640d1ee12a4e81ba55db0b0daf5e"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_owner_context.rs)" = "4a514ed31cfc003e2b5e84ca49f21105047f64f0"
+          export CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/task-reservation-target.XXXXXX")"
+          log="$RUNNER_TEMP/task-reservation.log"
+          cargo test --locked -p nexus-cli --lib task_profile_activation::tests:: -- --format pretty --color never | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          for name in activation_aba_and_revoke_never_accept_retired_epoch stable_identity_reopens_but_rejects_copied_profile owner_profile_id_refuses_symlink_hardlink_and_partial_record durable_reservation_cannot_be_rebound_to_new_opaque_epoch; do
+            test "$(grep -Fxc "test task_profile_activation::tests::$name ... ok" "$log" || true)" = 1
+            printf 'EXACT_PROFILE_RESERVATION_PASS %s\n' "$name"
+          done
