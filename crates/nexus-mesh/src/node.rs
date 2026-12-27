@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Mutex, RwLock};
 
-use crate::control::{check_lsa_seq_safe, sign_lsa, verify_lsa_signature, ControlEnvelope};
+use crate::control::{
+    check_lsa_seq_safe, sign_lsa, verify_lsa_signature, ControlEnvelope, LsaSeqStore,
+};
 use crate::engine::now_ms;
 use crate::fec_wire::{FecWireReceiver, FecWireSender};
 use crate::l3::{check_subnet_acl_fail_closed, parse_l3_packet, L3PacketMeta, DEFAULT_HOP_TTL};
@@ -302,6 +304,7 @@ struct SharedState {
     last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
     routing: RwLock<Arc<RoutingTable>>,
     lsa_seq: AtomicU64,
+    lsa_seq_store: Option<LsaSeqStore>,
     started_at_ms: u64,
     expected_routes: usize,
     relay_wss_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
@@ -320,6 +323,23 @@ pub const DEFAULT_RELAY_WSS_SNI: &str = "nexus.relay";
 pub const DEFAULT_RELAY_WSS_PATH: &str = "/mesh-v2";
 
 impl MeshDaemon {
+    /// 从 `status_file` 同目录派生 LSA 序号持久化文件路径（issue #385）。
+    fn lsa_seq_store_path(cfg: &MeshDaemonConfig) -> Option<std::path::PathBuf> {
+        cfg.status_file
+            .as_ref()
+            .map(|sf| sf.with_extension("lsaseq.json"))
+    }
+
+    fn open_lsa_seq_store(cfg: &MeshDaemonConfig) -> Option<LsaSeqStore> {
+        Self::lsa_seq_store_path(cfg).map(LsaSeqStore::new)
+    }
+
+    /// 冷启动恢复本机 LSA 序号：持久化值 + `LSA_SEQ_RESTART_STEP` 小步进（issue #385）。
+    /// 避免重启后 seq 从 1 重来而被全网 `check_lsa_seq_safe` 拒绝导致长时间不可达。
+    fn restore_lsa_seq(cfg: &MeshDaemonConfig) -> u64 {
+        Self::open_lsa_seq_store(cfg).map_or(0, |store| store.restore())
+    }
+
     /// 启动守护进程（绑定真实 UDP 套接字、注册中继、拉起握手/心跳/OSPF/TUN 四条异步管线）。
     pub async fn start(cfg: MeshDaemonConfig, tun: L3TunInterface) -> io::Result<Self> {
         Self::start_with_wss_options(cfg, tun, None, None).await
@@ -437,6 +457,8 @@ impl MeshDaemon {
             (None, None)
         };
 
+        let restored_lsa_seq = Self::restore_lsa_seq(&cfg);
+        let lsa_seq_store = Self::open_lsa_seq_store(&cfg);
         let shared = Arc::new(SharedState {
             cfg,
             trusted_endpoint_introducers,
@@ -454,7 +476,8 @@ impl MeshDaemon {
             lsdb: RwLock::new(lsdb),
             last_lsa_seq: RwLock::new(HashMap::new()),
             routing: RwLock::new(routing),
-            lsa_seq: AtomicU64::new(0),
+            lsa_seq: AtomicU64::new(restored_lsa_seq),
+            lsa_seq_store,
             started_at_ms,
             expected_routes,
             relay_wss_tx: wss_tx,
@@ -916,6 +939,9 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
     let lsa_period = if st.cfg.role == NodeRole::Leaf { 3 } else { 12 };
     if any_established && (topology_changed || round % lsa_period == 1) {
         let seq = st.lsa_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(store) = &st.lsa_seq_store {
+            store.save(seq);
+        }
         let proxy_subnets: Vec<SubnetAnnouncement> = st
             .cfg
             .proxy_subnets

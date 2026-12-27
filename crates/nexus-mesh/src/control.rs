@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -83,6 +84,52 @@ pub fn check_lsa_seq_safe(last_seq: Option<u64>, incoming_seq: u64) -> bool {
     }
 }
 
+/// LSA 序号冷启动恢复步进：重启后从「持久化值 + 该步进」恢复，避免恰好复用上次尾号。
+pub const LSA_SEQ_RESTART_STEP: u64 = 8;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LsaSeqPersist {
+    last_seq: u64,
+}
+
+/// LSA 序号持久化存储（R413+ 冷启动，issue #385）。
+///
+/// 将本机最后发布的 LSA 序号写入数据目录；重启后从「持久化值 + `LSA_SEQ_RESTART_STEP`」
+/// 恢复，避免序号从 1 重来而被全网 `check_lsa_seq_safe` 拒绝导致长时间不可达。
+pub struct LsaSeqStore {
+    path: PathBuf,
+}
+
+impl LsaSeqStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// 读取持久化的最后发布序号（无文件、损坏或为 0 时返回 `None`）。
+    pub fn load(&self) -> Option<u64> {
+        let raw = std::fs::read(&self.path).ok()?;
+        let persist: LsaSeqPersist = serde_json::from_slice(&raw).ok()?;
+        (persist.last_seq > 0).then_some(persist.last_seq)
+    }
+
+    /// 原子化保存（先写临时文件再 rename，避免崩溃留下半写文件）。
+    pub fn save(&self, seq: u64) {
+        let Ok(json) = serde_json::to_vec(&LsaSeqPersist { last_seq: seq }) else {
+            return;
+        };
+        let tmp = self.path.with_extension("lsaseq.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+
+    /// 重启恢复起点：持久化值 + 小步进（无持久化时返回 0，保持首次冷启动语义）。
+    pub fn restore(&self) -> u64 {
+        self.load()
+            .map_or(0, |seq| seq.saturating_add(LSA_SEQ_RESTART_STEP))
+    }
+}
+
 /// 控制面报文封装（走端到端加密 `FrameType::Control`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlEnvelope {
@@ -131,6 +178,7 @@ pub struct OspfControlPlane {
     public_backbone: bool,
     network_id: NetworkId,
     seq: RwLock<u64>,
+    seq_store: Option<LsaSeqStore>,
     lsdb: RwLock<LinkStateDb>,
     last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
     local_neighbors: RwLock<Vec<NeighborLink>>,
@@ -164,6 +212,7 @@ impl OspfControlPlane {
             public_backbone,
             network_id,
             seq: RwLock::new(0),
+            seq_store: None,
             lsdb: RwLock::new(lsdb),
             last_lsa_seq: RwLock::new(HashMap::new()),
             local_neighbors: RwLock::new(Vec::new()),
@@ -179,6 +228,24 @@ impl OspfControlPlane {
     pub fn with_signing_seed(mut self, seed: [u8; 32]) -> Self {
         self.local_seed = Some(seed);
         self
+    }
+
+    /// 挂载 LSA 序号持久化文件并执行冷启动恢复（issue #385）：
+    /// 存在持久化值时，本机序号从「持久化值 + `LSA_SEQ_RESTART_STEP`」起步，
+    /// 保证重启后首个发布序号严格大于上次持久化值、不回退。
+    pub async fn with_lsa_seq_store(mut self, path: PathBuf) -> Self {
+        let store = LsaSeqStore::new(path);
+        let restored = store.restore();
+        if restored > 0 {
+            *self.seq.write().await = restored;
+        }
+        self.seq_store = Some(store);
+        self
+    }
+
+    /// 读取当前本机 LSA 序号（测试与诊断用）。
+    pub async fn current_lsa_seq(&self) -> u64 {
+        *self.seq.read().await
     }
 
     pub fn local_id(&self) -> NodeId {
@@ -216,6 +283,9 @@ impl OspfControlPlane {
             *s += 1;
             *s
         };
+        if let Some(store) = &self.seq_store {
+            store.save(next_seq);
+        }
         let lsa = LinkStateAdvertisement {
             origin: self.local_id,
             seq: next_seq,
@@ -375,5 +445,114 @@ impl OspfControlPlane {
 
     pub async fn local_address(&self) -> Option<NodeAddress> {
         self.snapshot.read().await.ipam.get(&self.local_id)
+    }
+}
+
+#[cfg(test)]
+mod lsa_seq_restart_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn nid(b: u8) -> NodeId {
+        let mut id = [0u8; 32];
+        id[0] = b;
+        NodeId(id)
+    }
+
+    fn net() -> NetworkId {
+        NetworkId([7u8; 32])
+    }
+
+    fn up_neighbor(peer: NodeId) -> NeighborLink {
+        NeighborLink {
+            peer,
+            rtt_ms: 5.0,
+            loss_rate: 0.0,
+            metered: false,
+            up: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn lsa_seq_store_roundtrip_and_restore_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lsa-seq.json");
+        let store = LsaSeqStore::new(PathBuf::from(&path));
+        assert_eq!(store.load(), None, "empty store loads None");
+        assert_eq!(store.restore(), 0, "no persistence restores 0");
+
+        store.save(41);
+        assert_eq!(store.load(), Some(41));
+        assert_eq!(store.restore(), 41 + LSA_SEQ_RESTART_STEP);
+    }
+
+    #[tokio::test]
+    async fn corrupted_seq_file_falls_back_to_cold_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lsa-seq.json");
+        std::fs::write(&path, b"not-json").expect("write garbage");
+        let store = LsaSeqStore::new(PathBuf::from(&path));
+        assert_eq!(store.load(), None, "corrupted file falls back to cold start");
+        assert_eq!(store.restore(), 0);
+    }
+
+    #[tokio::test]
+    async fn control_plane_seq_restored_no_regression_after_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = PathBuf::from(dir.path().join("lsa-seq.json"));
+        let id = nid(0x11);
+        let members = vec![id, nid(0x12), nid(0x13)];
+
+        // 第一运行：发布多次 LSA，产生持久化序号
+        let cp1 = OspfControlPlane::new(id, NodeRole::Router, false, net(), members.clone())
+            .expect("cp1")
+            .with_lsa_seq_store(path.clone())
+            .await;
+        let mut last_seq = 0u64;
+        for _ in 0..3 {
+            let lsa = cp1
+                .publish_local_state(vec![up_neighbor(nid(0x12))], Vec::new())
+                .await
+                .expect("publish");
+            last_seq = lsa.seq;
+        }
+        assert!(last_seq > 0);
+        assert_eq!(
+            LsaSeqStore::new(path.clone()).load(),
+            Some(last_seq),
+            "每次发布后应立即持久化"
+        );
+
+        // 重启：新实例应从「持久化值 + 步进」恢复，且首个发布序号严格递增不回退
+        let cp2 = OspfControlPlane::new(id, NodeRole::Router, false, net(), members.clone())
+            .expect("cp2")
+            .with_lsa_seq_store(path.clone())
+            .await;
+        assert_eq!(
+            cp2.current_lsa_seq().await,
+            last_seq + LSA_SEQ_RESTART_STEP,
+            "重启后序号应从持久化值 + 小步进恢复"
+        );
+        let lsa = cp2
+            .publish_local_state(vec![up_neighbor(nid(0x12))], Vec::new())
+            .await
+            .expect("publish after restart");
+        assert!(lsa.seq > last_seq, "重启后发布序号不得回退");
+        assert_eq!(lsa.seq, last_seq + LSA_SEQ_RESTART_STEP + 1);
+
+        // 恢复后的序号必须能通过全网 seq 安全校验
+        assert!(check_lsa_seq_safe(Some(last_seq), lsa.seq));
+    }
+
+    #[tokio::test]
+    async fn without_store_seq_starts_from_one() {
+        let id = nid(0x21);
+        let cp = OspfControlPlane::new(id, NodeRole::Router, false, net(), vec![id, nid(0x22)])
+            .expect("cp");
+        let lsa = cp
+            .publish_local_state(vec![up_neighbor(nid(0x22))], Vec::new())
+            .await
+            .expect("publish");
+        assert_eq!(lsa.seq, 1, "未挂载持久化时保持原有首次冷启动语义");
     }
 }
