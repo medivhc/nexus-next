@@ -499,7 +499,7 @@ mod lsa_seq_restart_tests {
     #[tokio::test]
     async fn control_plane_seq_restored_no_regression_after_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = PathBuf::from(dir.path().join("lsa-seq.json"));
+        let path = dir.path().join("lsa-seq.json");
         let id = nid(0x11);
         let members = vec![id, nid(0x12), nid(0x13)];
 
