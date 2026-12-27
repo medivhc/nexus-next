@@ -62,10 +62,14 @@ final class RegisteredWorkspaceLifecycle {
         if (owner != null && epoch == owner) invalidate();
     }
 
+    synchronized boolean matches(Epoch owner, Object service, WorkspaceDownloadJob.Request request) {
+        return owner != null && epoch == owner && owner.service == service
+            && request != null && request.mode == WorkspaceDownloadJob.Mode.REGISTERED_SOURCE
+            && request.belongsTo(owner.network, owner.directory);
+    }
+
     synchronized Ticket admit(Epoch owner, Object service, WorkspaceDownloadJob.Request request) {
-        if (owner == null || epoch != owner || owner.service != service || task != null
-                || request == null || request.mode != WorkspaceDownloadJob.Mode.REGISTERED_SOURCE
-                || !request.belongsTo(owner.network, owner.directory))
+        if (!matches(owner, service, request) || task != null)
             throw new IllegalStateException("registered source owner denied");
         task = new Ticket(owner, request);
         return task;

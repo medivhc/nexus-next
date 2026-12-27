@@ -8,6 +8,18 @@ import java.util.Comparator;
 public final class RegisteredWorkspaceOwnerTest {
     private static void check(boolean value) { if (!value) throw new AssertionError(); }
 
+    private static WorkspaceDownloadJob.Request request(NetworkProfiles.Selection selection, String source) {
+        return new WorkspaceDownloadJob.Request(selection.profile.id, selection.dataDir, "demo:/file",
+            "a".repeat(64), java.util.UUID.randomUUID().toString(),
+            WorkspaceDownloadJob.Mode.REGISTERED_SOURCE, source, 1);
+    }
+
+    private static void denied(Runnable action) {
+        try { action.run(); }
+        catch (IllegalStateException expected) { return; }
+        throw new AssertionError("expected denial");
+    }
+
     public static void main(String[] args) throws Exception {
         Path root = Files.createTempDirectory("registered-owner-test");
         Object first = new Object();
@@ -19,6 +31,8 @@ public final class RegisteredWorkspaceOwnerTest {
             owner.serviceCreated(first, root);
             RegisteredWorkspaceLifecycle.Epoch a = profiles.bindRegisteredRuntime(first, original);
             check(owner.isCurrent(a));
+            WorkspaceDownloadJob.Request originalTask = request(original, "source-a");
+            RegisteredWorkspaceOwner.Prepared stale = owner.prepare(originalTask);
             NetworkProfiles.Profile alternate = profiles.create("another", "device");
             profiles.commitActive(original.profile.id, original.profile.id);
             check(owner.isCurrent(a)); // creating an inactive profile and no-op select don't revoke
@@ -30,12 +44,36 @@ public final class RegisteredWorkspaceOwnerTest {
             owner.serviceCreated(second, root);
             RegisteredWorkspaceLifecycle.Epoch b = profiles.bindRegisteredRuntime(second, original);
             check(owner.isCurrent(b) && b != a);
+            java.util.concurrent.atomic.AtomicInteger cancellations = new java.util.concurrent.atomic.AtomicInteger();
+            denied(() -> owner.admit(stale, originalTask, cancellations::incrementAndGet));
+            check(cancellations.get() == 1); // old confirmation cannot rebind after A->B->A
+            WorkspaceDownloadJob.Request task = request(original, "source-a");
+            WorkspaceDownloadJob.Request wrong = request(original, "source-b");
+            RegisteredWorkspaceOwner.Prepared mismatch = owner.prepare(task);
+            denied(() -> owner.admit(mismatch, wrong, cancellations::incrementAndGet));
+            denied(() -> owner.admit(mismatch, task, cancellations::incrementAndGet));
+            check(cancellations.get() == 3); // wrong identity consumes confirmation
+            RegisteredWorkspaceOwner.Prepared approved = owner.prepare(task);
+            RegisteredWorkspaceLifecycle.Ticket ticket = owner.admit(approved, task, cancellations::incrementAndGet);
+            check(owner.current(ticket, task) && !owner.current(ticket, wrong));
+            denied(() -> owner.admit(approved, task, cancellations::incrementAndGet));
+            check(cancellations.get() == 4 && owner.current(ticket, task));
+            RegisteredWorkspaceOwner.Prepared concurrent = owner.prepare(wrong);
+            denied(() -> owner.admit(concurrent, wrong, cancellations::incrementAndGet));
+            check(cancellations.get() == 5 && owner.current(ticket, task));
+            owner.retire(ticket);
+            check(cancellations.get() == 6 && !owner.current(ticket, task));
+            RegisteredWorkspaceLifecycle.Ticket next = owner.admit(owner.prepare(wrong), wrong,
+                cancellations::incrementAndGet);
+            owner.retire(ticket); // stale completion must not revoke new task
+            check(owner.current(next, wrong) && cancellations.get() == 6);
             owner.runtimeDetached(first);
             owner.serviceDestroyed(first);
             check(owner.isCurrent(b));
             check(profiles.bindRegisteredRuntime(first, original) == null);
             owner.runtimeDetached(second);
-            check(!owner.isCurrent(b));
+            check(!owner.isCurrent(b) && !owner.current(next, wrong) && cancellations.get() == 7);
+            denied(() -> owner.prepare(wrong));
             RegisteredWorkspaceLifecycle.Epoch c = profiles.bindRegisteredRuntime(second, original);
             check(owner.isCurrent(c) && c != b);
             owner.serviceDestroyed(second);
