@@ -247,6 +247,7 @@ impl<T: Transport> WebNode<T> {
             device: self.label().to_string(),
             time_ms: up.now_ms,
             message: format!("网页上传：{}", up.name),
+            agent: None,
         };
         let commit = objects.put(commit.encode());
         Ok(Some(Prepared { device, commit, objects, chunks }))
