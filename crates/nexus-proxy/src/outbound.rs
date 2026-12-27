@@ -953,4 +953,48 @@ mod quarantined_protocol_tests {
             assert_eq!(&buf[..n], b"ss-aead-ok");
         }
     }
+
+    /// 外部互操作（需真实节点，默认 `#[ignore]`，不进 CI）：用隔离中的 Trojan 原型对一个真实服务端做
+    /// HTTP 往返。节点参数只经环境变量 `NEXUS_TROJAN_NODE`（`ip|port|sni|password|insecure`）传入，
+    /// 输出只含状态分类，不打印节点地址或口令。covers: R413
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "external-interop: needs NEXUS_TROJAN_NODE"]
+    async fn external_trojan_node_http_roundtrip() {
+        let Ok(spec) = std::env::var("NEXUS_TROJAN_NODE") else {
+            println!("INTEROP_RESULT=NOT_RUN");
+            return;
+        };
+        let f: Vec<&str> = spec.splitn(5, '|').collect();
+        assert_eq!(f.len(), 5, "bad NEXUS_TROJAN_NODE");
+        let addr: SocketAddr = format!("{}:{}", f[0], f[1]).parse().unwrap();
+        let target = TargetAddr::new("example.com", 80);
+        let spec = OutboundSpec::Trojan {
+            addr,
+            sni: f[2].to_string(),
+            password: f[3].to_string(),
+            allow_insecure_tls: f[4] == "1",
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut s = dial_outbound_unchecked(&spec, &target).await?;
+            s.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut buf = vec![0u8; 64];
+            let mut n = 0;
+            while n < 12 {
+                let k = s.read(&mut buf[n..]).await?;
+                if k == 0 {
+                    break;
+                }
+                n += k;
+            }
+            Ok::<_, io::Error>(buf[..n].starts_with(b"HTTP/1."))
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => println!("INTEROP_RESULT=PASS"),
+            Ok(Ok(false)) => println!("INTEROP_RESULT=BAD_REPLY"),
+            Ok(Err(e)) => println!("INTEROP_RESULT=FAIL:{:?}", e.kind()),
+            Err(_) => println!("INTEROP_RESULT=FAIL:Timeout"),
+        }
+    }
 }
