@@ -58,6 +58,13 @@ class MeshV2NatIdleBenchTest(unittest.TestCase):
         self.assertEqual(fail_m["value"], 60.0)
         self.assertTrue(self._eval_metric("mobile_idle_tls_handshakes_per_hour", fail_m)["verdict"].startswith("FAIL"))
 
+    def test_dual_nat_topology_has_distinct_wan_gateways(self) -> None:
+        self.assertIn("NA", nat_idle.NS)
+        self.assertIn("NC", nat_idle.NS)
+        self.assertIn("W", nat_idle.NS)
+        self.assertEqual(len(set(nat_idle.WAN_IP.values())), 3)
+        self.assertNotEqual(nat_idle.LAN_NET["A"], nat_idle.LAN_NET["C"])
+
 
 if __name__ == "__main__":
     unittest.main()

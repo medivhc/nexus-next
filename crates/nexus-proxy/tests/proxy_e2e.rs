@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use nexus_proxy::health::HealthCache;
 use nexus_proxy::listener::NativeProxyEngine;
-use nexus_proxy::outbound::{
-    dial_outbound, OutboundSpec, SsCipher, TargetAddr,
-};
+use nexus_proxy::outbound::{dial_outbound, OutboundSpec, SsCipher, TargetAddr};
 use nexus_proxy_core::pipeline::{R107HardPolicy, UnifiedPolicyEngine};
 use nexus_proxy_core::rules::{CachedHealth, CompiledRuleEngine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -166,19 +164,20 @@ async fn f406_and_f408_mixed_inbound_and_fail_closed_policy() {
     let n = h.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"mixed-http-connect");
 
-    // 3. Layer 0 拦截：.internal / blocked.test / r107.test 必须立即拒绝且零直连泄漏
+    // 3. Layer 0 拦截：.internal / blocked.test / r107.test 必须返回 HTTP 403 拒绝且零直连泄漏
     for blocked in ["vault.internal", "ads.blocked.test", "app.r107.test"] {
-        let mut c = dial_outbound(
+        let res = dial_outbound(
             &OutboundSpec::HttpConnect {
                 addr: proxy_addr,
                 basic_auth: None,
             },
             &TargetAddr::new(blocked, 443),
         )
-        .await
-        .unwrap();
-        let res = c.read(&mut buf).await.unwrap_or(0);
-        assert_eq!(res, 0, "{blocked} must be closed immediately (fail-closed)");
+        .await;
+        assert!(
+            res.is_err(),
+            "{blocked} must be rejected with HTTP 403 (never return 200)"
+        );
     }
 }
 
@@ -201,24 +200,52 @@ async fn quarantined_outbounds_do_not_connect() {
     let addr = listener.local_addr().unwrap();
     let target = TargetAddr::new("fixture.invalid", 443);
     for spec in [
-        OutboundSpec::Trojan { addr, sni: "fixture.invalid".into(), password: "test".into(), allow_insecure_tls: true },
-        OutboundSpec::Trojan { addr, sni: "fixture.invalid".into(), password: "test".into(), allow_insecure_tls: false },
-        OutboundSpec::ShadowsocksAead { addr, cipher: SsCipher::Aes256Gcm, password: "test".into() },
-        OutboundSpec::ShadowsocksAead { addr, cipher: SsCipher::ChaCha20Poly1305, password: "test".into() },
+        OutboundSpec::Trojan {
+            addr,
+            sni: "fixture.invalid".into(),
+            password: "test".into(),
+            allow_insecure_tls: true,
+        },
+        OutboundSpec::Trojan {
+            addr,
+            sni: "fixture.invalid".into(),
+            password: "test".into(),
+            allow_insecure_tls: false,
+        },
+        OutboundSpec::ShadowsocksAead {
+            addr,
+            cipher: SsCipher::Aes256Gcm,
+            password: "test".into(),
+        },
+        OutboundSpec::ShadowsocksAead {
+            addr,
+            cipher: SsCipher::ChaCha20Poly1305,
+            password: "test".into(),
+        },
     ] {
         match dial_outbound(&spec, &target).await {
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::Unsupported),
             Ok(_) => panic!("quarantined outbound unexpectedly succeeded"),
         }
     }
-    assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn native_listener_rejects_non_loopback_before_bind() {
     for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[2001:db8::1]:0"] {
-        let result = NativeProxyEngine::bind(address.parse().unwrap(), empty_policy("DIRECT"),
-            BTreeMap::new(), vec![], HealthCache::new()).await;
+        let result = NativeProxyEngine::bind(
+            address.parse().unwrap(),
+            empty_policy("DIRECT"),
+            BTreeMap::new(),
+            vec![],
+            HealthCache::new(),
+        )
+        .await;
         match result {
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
             Ok(_) => panic!("non-loopback listener accepted"),

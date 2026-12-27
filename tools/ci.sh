@@ -10,6 +10,7 @@ CI_GROUP="${NEXUS_CI_GROUP:-all}"
 CI_LOG="${NEXUS_CI_LOG:-/tmp/nexus-ci.log}"
 CI_TIMINGS="${NEXUS_CI_TIMINGS:-target/ci/timings-${CI_GROUP}.jsonl}"
 mkdir -p "$(dirname "$CI_LOG")" "$(dirname "$CI_TIMINGS")"
+source tools/ci_compile_evidence.sh
 
 shard_includes() {
   local decision
@@ -27,7 +28,7 @@ step() {
   fi
   local start=$(date +%s.%N)
   local status=0
-  "$@" > "$CI_LOG" 2>&1 || status=$?
+  run_ci_command "$name" "$@" > "$CI_LOG" 2>&1 || status=$?
   local elapsed=$(awk -v a="$(date +%s.%N)" -v b="$start" 'BEGIN { print a - b }')
   python3 tools/ci_shards.py record \
     --file "$CI_TIMINGS" --name "$name" --seconds "$elapsed" --status "$status" -- "$@" \
@@ -49,6 +50,15 @@ else
 fi
 step "L0 clippy"               cargo clippy --all-targets --quiet -- -D warnings
 step "vendor iroh 路径选择单测" env CARGO_TARGET_DIR=target/vendor-iroh cargo test --locked --quiet --manifest-path vendor/iroh/Cargo.toml --lib socket::biased_rtt_path_selector::
+# Only a validated partial impact matrix excludes this regression. Vendor and
+# wire changes, unknown/global inputs and full backstops all run the full matrix.
+# Standalone or malformed selection never skips the test.
+if [ "$CI_GROUP" != l0 ] || [ "${NEXUS_CI_PR_MODE:-0}" != 1 ] ||
+   [ "$(python3 tools/ci_shards.py vendor-noq "${NEXUS_CI_SELECTED_GROUPS:-}")" != skip ]; then
+  step "vendor noq-proto 交互冗余回归" bash tools/ci_vendor_noq_regression.sh
+else
+  echo "vendor noq-proto regression excluded by partial impact matrix"
+fi
 # Build the helper binary first, then compile-only targets last so a saved
 # target cache ends with the test-unified binary. PR shards compile only the
 # targets they execute; main/nightly/manual retain compile-only coverage.

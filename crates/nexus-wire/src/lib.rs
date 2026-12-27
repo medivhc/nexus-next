@@ -900,6 +900,12 @@ pub struct RecoveryReadiness {
 pub enum TrafficClass {
     /// 终端、控制、查询。
     Interactive,
+    /// UDP 数据报（出口转发、服务数据报、端口组数据报）：多是实时流量（DNS、语音、QUIC），
+    /// 调度上紧随交互，但不进交互冗余——冗余会把每段流数据再多发一份副本（原发+1 副本，
+    /// 共 2 份；vendor/noq-proto `nexus_write_dups` 每段只再发一次），对自带重传/FEC 的
+    /// QUIC/WebRTC 是无谓的链路层多路放大。接收端按 offset 去重、出口本就只交付一遍；
+    /// 真机出口重复的来源未明、仍 open，本类只消除链路层多发的这一份，不宣称出口不再重复。
+    Datagram,
     /// 远端命令：输出可能很大，但通常短。
     Normal,
     /// 服务和出口的连接。
@@ -908,9 +914,14 @@ pub enum TrafficClass {
 
 impl TrafficClass {
     /// 发送优先级，越大越先发。
+    /// 交互冗余的阈值是 8（常量 `NEXUS_REDUNDANT_PRIORITY`，在
+    /// vendor/noq-proto/src/connection/streams/state.rs）：优先级达到 8 的流数据每段会再
+    /// 多发一份副本。数据报类取 7，保留实时调度、不触发多发。改这里的数值或 vendor 阈值
+    /// 时，须与 crates/nexus-wire/tests/class.rs 的阈值断言一起核对。
     pub fn priority(self) -> i32 {
         match self {
             TrafficClass::Interactive => 8,
+            TrafficClass::Datagram => 7,
             TrafficClass::Normal => 0,
             TrafficClass::Bulk => -8,
         }
@@ -942,7 +953,9 @@ impl Request {
             | Request::VaultPush { .. }
             | Request::VaultPull
             | Request::RootRotate { .. } => TrafficClass::Interactive,
-            | Request::SvcDatagram { .. } | Request::ExitDatagram { .. } => TrafficClass::Interactive,
+            | Request::SvcDatagram { .. } | Request::ExitDatagram { .. } => TrafficClass::Datagram,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::SvcGroupDatagram { .. } => TrafficClass::Datagram,
             Request::NodeInfo
             | Request::RosterSync
             | Request::RosterPush { .. }
@@ -962,7 +975,7 @@ impl Request {
             #[cfg(not(target_arch = "wasm32"))]
             Request::Connectivity(_) | Request::NodeProfile | Request::EnrollmentApproverInbox
             | Request::EnrollmentApproverDecide(_) | Request::SvcGroups
-            | Request::SvcGroupConnect { .. } | Request::SvcGroupDatagram { .. }
+            | Request::SvcGroupConnect { .. }
             | Request::SessionAttachVerified { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::RecoveryShareStore(_) | Request::RecoveryShareDrop { .. } | Request::RecoveryShareRequest { .. } => {

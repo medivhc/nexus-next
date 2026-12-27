@@ -209,11 +209,25 @@ impl RelayServer {
     /// 仅启动回环地址的实验中继，允许 `:0` 自动选择本机端口。
     /// 注册需要 Ed25519 签名，且表项/并发连接均有上限。
     pub async fn start(bind_addr: SocketAddr) -> io::Result<Self> {
+        Self::start_with_sni(bind_addr, &["nexus.relay", "localhost"]).await
+    }
+
+    /// 启动 443 复用中继并指定自签名 TLS 证书 SAN/SNI 列表（用于公网抗封锁前 SNI 伪装配置）。
+    pub async fn start_with_sni(bind_addr: SocketAddr, sni_names: &[&str]) -> io::Result<Self> {
         if !bind_addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "experimental unauthenticated mesh relay is loopback-only",
             ));
+        }
+        if sni_names.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relay SNI list must not be empty",
+            ));
+        }
+        for name in sni_names {
+            crate::wss::validate_wss_sni(name)?;
         }
         let tcp_listener = TcpListener::bind(bind_addr).await?;
         let actual_addr = tcp_listener.local_addr()?;
@@ -221,8 +235,7 @@ impl RelayServer {
         let udp_socket = Arc::new(bind_udp_socket(actual_addr, true)?);
         let udp_addr = udp_socket.local_addr()?;
 
-        let (certs, key) =
-            generate_ephemeral_cert(&["nexus.relay", "localhost"]).map_err(io::Error::other)?;
+        let (certs, key) = generate_ephemeral_cert(sni_names).map_err(io::Error::other)?;
         let tls_cfg = make_server_config(certs, key, vec![ALPN_TLS.to_vec(), ALPN_HTTP11.to_vec()])
             .map_err(io::Error::other)?;
 

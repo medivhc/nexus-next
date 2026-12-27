@@ -17,6 +17,7 @@ import java.util.concurrent.Executor;
 /** Single-flight download with one durable request per network. Resume is explicit. */
 final class WorkspaceDownloadJob {
     enum Phase { RUNNING, SUCCEEDED, FAILED }
+    enum Mode { WORKSPACE, REGISTERED_SOURCE }
 
     static final class Request {
         final String networkId;
@@ -24,17 +25,38 @@ final class WorkspaceDownloadJob {
         final String path;
         final String commit;
         final String jobId;
+        final Mode mode;
+        final String sourceId;
+        final long sourceRevision;
 
         Request(String networkId, Path dataDir, String path, String commit) {
-            this(networkId, dataDir, path, commit, UUID.randomUUID().toString());
+            this(networkId, dataDir, path, commit, UUID.randomUUID().toString(), Mode.WORKSPACE, "", 0);
         }
 
         Request(String networkId, Path dataDir, String path, String commit, String jobId) {
+            this(networkId, dataDir, path, commit, jobId, Mode.WORKSPACE, "", 0);
+        }
+
+        Request(String networkId, Path dataDir, String path, String commit, String jobId,
+                Mode mode, String sourceId, long sourceRevision) {
+            if (mode == null || sourceId == null ||
+                    (mode == Mode.WORKSPACE && (!sourceId.isEmpty() || sourceRevision != 0)) ||
+                    (mode == Mode.REGISTERED_SOURCE && (!sourceId.matches("[A-Za-z0-9-]{1,64}") || sourceRevision != 1)))
+                throw new IllegalArgumentException("下载来源身份无效");
+            this.mode = mode;
+            this.sourceId = sourceId;
+            this.sourceRevision = sourceRevision;
             this.networkId = networkId;
             this.dataDir = dataDir;
             this.path = path;
             this.commit = commit;
             this.jobId = UUID.fromString(jobId).toString();
+        }
+
+        boolean sameIdentity(Request other) {
+            return belongsTo(other.networkId, other.dataDir) && jobId.equals(other.jobId)
+                && path.equals(other.path) && commit.equals(other.commit) && mode == other.mode
+                && sourceId.equals(other.sourceId) && sourceRevision == other.sourceRevision;
         }
 
         boolean belongsTo(String networkId, Path dataDir) {
@@ -139,6 +161,12 @@ final class WorkspaceDownloadJob {
 
     private static void persist(Request request) throws IOException {
         Properties p = new Properties();
+        p.setProperty("version", "2");
+        p.setProperty("mode", request.mode == Mode.WORKSPACE ? "workspace" : "registered-source");
+        if (request.mode == Mode.REGISTERED_SOURCE) {
+            p.setProperty("source_id", request.sourceId);
+            p.setProperty("source_revision", Long.toString(request.sourceRevision));
+        }
         p.setProperty("network", request.networkId);
         p.setProperty("path", request.path);
         p.setProperty("commit", request.commit);
@@ -181,10 +209,26 @@ final class WorkspaceDownloadJob {
                 p.load(in);
             }
             if (!network.equals(p.getProperty("network"))) throw new IllegalArgumentException();
+            String version = p.getProperty("version");
+            String mode = p.getProperty("mode");
+            Mode selected;
+            String sourceId = "";
+            long sourceRevision = 0;
+            if ((version == null && mode == null) || ("2".equals(version) && "workspace".equals(mode))) {
+                // Legacy files never had source fields. Mixed records cannot downgrade.
+                if (p.containsKey("source_id") || p.containsKey("source_revision"))
+                    throw new IllegalArgumentException();
+                selected = Mode.WORKSPACE;
+            } else if ("2".equals(version) && "registered-source".equals(mode)) {
+                selected = Mode.REGISTERED_SOURCE;
+                sourceId = p.getProperty("source_id");
+                sourceRevision = Long.parseLong(p.getProperty("source_revision"));
+            } else throw new IllegalArgumentException();
             Request request = new Request(network, dir, workspacePath(p.getProperty("path")),
-                    pinnedCommit(p.getProperty("commit")), p.getProperty("job"));
+                    pinnedCommit(p.getProperty("commit")), p.getProperty("job"), selected, sourceId, sourceRevision);
             if (previous != null && previous.request.belongsTo(network, dir)
                     && previous.request.jobId.equals(request.jobId)) {
+                if (!previous.request.sameIdentity(request)) throw new IllegalArgumentException();
                 latest = previous;
                 return;
             }
@@ -213,6 +257,20 @@ final class WorkspaceDownloadJob {
             throw new IllegalStateException("已有下载任务正在运行");
         }
         final Request request = new Request(networkId, dataDir, workspacePath(path), pinnedCommit(commit));
+        return startRequest(request, runner);
+    }
+
+    /** Internal future registration entry; no UI or transport is enabled yet. */
+    synchronized Request startRegistered(String networkId, Path dataDir, String path, String commit,
+            String sourceId, long revision, Runner runner) {
+        if (latest != null && latest.result.phase == Phase.RUNNING)
+            throw new IllegalStateException("已有下载任务正在运行");
+        Request request = new Request(networkId, dataDir, workspacePath(path), pinnedCommit(commit),
+            UUID.randomUUID().toString(), Mode.REGISTERED_SOURCE, sourceId, revision);
+        return startRequest(request, runner);
+    }
+
+    private Request startRequest(Request request, Runner runner) {
         try {
             persist(request);
         } catch (IOException e) {
@@ -224,6 +282,12 @@ final class WorkspaceDownloadJob {
 
     private void launch(final Request request, Runner runner) {
         latest = new Snapshot(request, Result.running());
+        // The registered-source bridge is not enabled. Do not dispatch to the
+        // ordinary runner, even on process-death recovery.
+        if (request.mode == Mode.REGISTERED_SOURCE) {
+            latest = new Snapshot(request, Result.failed("已登记来源的下载通道尚不可用；不会回退到 Workspace"));
+            return;
+        }
         try {
             executor.execute(new Runnable() {
                 @Override public void run() {
