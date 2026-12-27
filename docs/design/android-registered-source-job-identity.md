@@ -93,3 +93,37 @@ identity. No actual registered HTTPS dispatch or source-stream JNI adapter is
 enabled. The remaining bridge must bind the pinned app profile, trusted
 descriptor, scope/grant, worker cancellation, WebPKI hostname + registered leaf
 pin before HTTP, and the JNI monitor RAII to the native publish guard.
+
+
+### Registered one-file JNI bridge candidate (not enabled)
+
+A trusted local JNI entry now resolves descriptor from pinned profile FD and
+live owner, then invokes the existing native one-use publisher. No Java URL,
+trust configuration, destination pathname or remote credential is accepted by
+the JNI entry. The Java worker uses the descriptor's HTTPS DNS name, exact DER
+leaf pin plus default platform trust and HTTPS hostname verification, and only
+then sends a GET. Strict bounded Content-Length framing disallows redirects,
+transfer/content encoding, range, excess and truncated bytes. DNS and socket
+are scoped/protected; application payload budget is descriptor size (not physical
+wire bytes). A two-chunk 16KiB bounded native channel limits read-ahead; dropping
+an unfinished reader closes the scope and unblocks pending socket/DNS/channel.
+Worker completion may lag close; no new dispatch is allowed on the scope.
+
+Final publication uses checked raw JNI MonitorEnter/Exit because jni 0.21.1's
+lock_obj ignores the return code. The current-thread native runtime holds
+registry guard, then task monitor, then exact scope monitor. Reentrant current
+check and native monotonic deadline precede synchronous rename; no await or
+blocking transport is inside these monitors. Release in reverse order. The
+active task owner is still an app-local trust boundary; a future dispatch must
+bind profile/service lifetime to the scope and prove profile selection change
+invalidates it. No claim against hostile same-UID filesystem changes.
+
+The isolated scope instrumentation compiles the production Java transport and
+tests its strict HTTP envelope parser; native target compile covers JNI typing.
+The existing TLS tests exercise separately scoped fixture TLS, not this new JNI
+bridge. A complete real AOSP owner registration + production HTTPS transfer +
+native verified publication is still NOT_RUN; needs diagnostic-only AVD trust
+configuration for a local CA (no production trust bypass), positive and alternate
+leaf rejection before app bytes, revocation and cancellation during actual
+transfer, and end-to-end app-private publication evidence. No source-mode job
+runner or user-facing UI is enabled.

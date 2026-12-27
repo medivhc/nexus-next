@@ -63,6 +63,25 @@ public final class ScopeProbe extends Instrumentation {
     private static void require(boolean ok, String why) {
         if (!ok) throw new AssertionError(why);
     }
+    private static void verifyRegisteredEnvelope() throws IOException {
+        final String good = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+        RegisteredWorkspaceHttps.verifyHeader(good.getBytes(java.nio.charset.StandardCharsets.US_ASCII), 4);
+        for (String bad : new String[] {
+            good.replace("200 OK", "302 Found"),
+            good.replace("Content-Length: 4", "Content-Length: 4\r\nContent-Length: 4"),
+            good.replace("Connection: close", "Transfer-Encoding: chunked"),
+            good.replace("Connection: close", "Content-Encoding: gzip"),
+            good.replace("Content-Length: 4", "Content-Length: 5"),
+            good.replace("Connection: close", "Connection: close\ninvalid"),
+            good.substring(0, good.length() - 2)
+        }) {
+            try {
+                RegisteredWorkspaceHttps.verifyHeader(bad.getBytes(java.nio.charset.StandardCharsets.US_ASCII), 4);
+                throw new AssertionError("registered source envelope accepted invalid framing");
+            } catch (IOException expected) { /* fail closed */ }
+        }
+    }
+
     private static void rejected(WorkspaceNetworkScope scope, long handle) throws IOException {
         try {
             scope.authorize("fixture", handle, false, false);
@@ -397,6 +416,8 @@ public final class ScopeProbe extends Instrumentation {
                     require(commits[0] == 1, "closed scope executed publication");
                 }
                 result.putString("publication_guard", "PASS: current commits once, wrong-task stale and closed deny before callback");
+                verifyRegisteredEnvelope();
+                result.putString("registered_http_envelope", "PASS: production parser rejects wrong status, length and ambiguous framing");
                 result.putString("scope_probe", "PASS");
                 code = Activity.RESULT_OK;
             }

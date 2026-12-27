@@ -1,14 +1,14 @@
-name: Android scoped DNS and owner prepublication diagnostic
+name: Android registered HTTPS bridge compile diagnostic
 on:
   push:
-    branches: [diagnostic/android-scoped-dns-owner-prereq]
+    branches: [diagnostic/android-registered-https-bridge]
     paths:
       - .github/workflows/android-publication-guard-diagnostic.yml
 permissions:
   contents: read
 jobs:
   scope:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-scoped-dns-owner-prereq'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -18,7 +18,8 @@ jobs:
       - name: Verify exact production scope blob
         run: |
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = 37e625892e2e82871705bf49ec49803dd429b2ae
-          test "$(git rev-parse HEAD:tools/android-scope-probe/ScopeProbe.java)" = 038c606996a1b43b72985ae5d788c8a5af0011e8
+          test "$(git rev-parse HEAD:tools/android-scope-probe/ScopeProbe.java)" = 8f38e2794f6921f0a962ef1f2452afa5ab818d88
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java)" = f396e25f3af428575b705835d041ac360b598f34
           test "$(git rev-parse HEAD:tools/android_scope_fixture.py)" = 31df561dbf5ecd2fa079590b5aa82bacefe3eaf2
       - name: Prepare SDK (disposable API 34 AVD)
         run: |
@@ -35,7 +36,8 @@ jobs:
           bt="$ANDROID_HOME/build-tools/34.0.0"
           jar="$ANDROID_HOME/platforms/android-34/android.jar"
           javac -source 8 -target 8 -bootclasspath "$jar" -d target/scope/classes \
-            tools/android-scope-probe/ScopeProbe.java tools/android-scope-probe/PinnedFixtureDelivery.java android/src/link/bewith/nexus/WorkspaceNetworkScope.java
+            tools/android-scope-probe/ScopeProbe.java tools/android-scope-probe/PinnedFixtureDelivery.java android/src/link/bewith/nexus/WorkspaceNetworkScope.java \
+            android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java
           "$bt/d8" --min-api 26 --lib "$jar" --output target/scope/dex $(find target/scope/classes -name '*.class')
           "$bt/aapt2" link --manifest tools/android-scope-probe/AndroidManifest.xml -I "$jar" -o target/scope/unsigned.apk
           (cd target/scope/dex && zip -q ../unsigned.apk classes.dex)
@@ -156,7 +158,7 @@ jobs:
           path: target/scope/*.log
 
   native:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-scoped-dns-owner-prereq'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-https-bridge'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -170,6 +172,9 @@ jobs:
           test "$(git rev-parse HEAD:crates/nexus-cli/src/drive_delivery.rs)" = 2aa48a4a2e1313ea9eb804caa3d6a2e27935c4f7
           test "$(git rev-parse HEAD:crates/nexus-cli/tests/drive_delivery.rs)" = 5cca54397bb97fa0a20854a8c5cb6a1e2d377ce2
           test "$(git rev-parse HEAD:crates/nexus-cli/src/source_authority.rs)" = 1f75afbc057966a1e24d2f4c6bc0bfcb509931b7
+          test "$(git rev-parse HEAD:crates/nexus-android/src/registered_source.rs)" = 29ff3c48d7526a47bfb6ccdc11d56aa812424530
+          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = 7925ba555bcf0e5bedda04b43aa80f23d22af18e
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusCore.java)" = 6110128a54deb773f65e5e2bb76a263c1415c781
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android

@@ -17,6 +17,9 @@ final class NexusCore {
     static native String nativeDriveSource(int profileFd, String action, String id, String path,
         String commit, String https, String cert, boolean approve);
     static native String nativeDriveDownload(String dataDir, String job, String path, String commit);
+    // Trusted local bridge, deliberately not wired to the job runner or UI.
+    static native String nativeDriveDownloadRegistered(RegisteredWorkspaceHttps transfer, int profileFd,
+            String job, String path, String commit, String source, long revision, long timeoutMs);
     static native String nativeScreen(String dataDir, String held, boolean renew, long nowMs);
     /** 离线核验 R122 原始邀请码；不入网、不联网、不保存凭据。 */
     static native String nativePreviewNetworkInvite(String invite);
