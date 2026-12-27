@@ -224,6 +224,8 @@ fn f412_2_batch_mmsg_forwards_128_burst_and_reports_offload_caps() {
     let caps = server.offload_caps();
     assert_eq!(caps.batch_mmsg, cfg!(target_os = "linux"));
     assert!(!caps.reuseport_enabled);
+    // GSO 发送卸载未实现：无论内核探测结果如何，enabled 必须诚实上报 false。
+    assert!(!caps.udp_gso_send_enabled);
     let server_addr = server.local_addr();
 
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
