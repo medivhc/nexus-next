@@ -22,10 +22,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android
+      # Fixture retry: Java 8 anonymous Conditions with Android bootclasspath (no LambdaMetafactory).
       - name: Exact native compile and disposable APK instrumentation
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:tools/android-lifecycle-probe/RegisteredLifecycleProbe.java)" = bce7d5dd207d127ce8ca49d8128283527a64eb7e
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 4b1b7eab84578b67ec4cf76a74994442de62f2ad
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusVpnService.java)" = 3a2634b62bdbc1afaa8f543132eefe316cdc47d0
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NetworkProfiles.java)" = b6ddf09682063d96365ac8b78fa53edc787ea19c

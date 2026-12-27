@@ -34,6 +34,11 @@ public final class RegisteredLifecycleProbe extends Instrumentation {
             return (RegisteredWorkspaceLifecycle.Epoch) field(RegisteredWorkspaceOwner.class, "epoch", OWNER);
         }
     }
+    private static Object ownerService() throws Exception {
+        synchronized (OWNER) {
+            return field(RegisteredWorkspaceOwner.class, "service", OWNER);
+        }
+    }
     private static boolean alive() throws Exception {
         Method m = NexusVpnService.class.getDeclaredMethod("nativeRuntimeAlive");
         m.setAccessible(true); return (Boolean)m.invoke(null);
@@ -47,19 +52,27 @@ public final class RegisteredLifecycleProbe extends Instrumentation {
         }
         throw new IOException("lifecycle deadline");
     }
-    private void startRuntime(String profile) throws Exception {
-        try (ParcelFileDescriptor p = getUiAutomation().executeShellCommand(
-                "am start -n link.bewith.nexus/.Automation --es name lifecycle-fixture --es relay disabled --ez discovery false --es rendezvous disabled");
-                java.io.InputStream stream = new ParcelFileDescriptor.AutoCloseInputStream(p)) {
+    private void startRuntime(final String profile) throws Exception {
+        try (java.io.InputStream stream = new ParcelFileDescriptor.AutoCloseInputStream(
+                getUiAutomation().executeShellCommand(
+                    "am start -n link.bewith.nexus/.Automation --es name lifecycle-fixture --es relay disabled --ez discovery false --es rendezvous disabled"))) {
             while (stream.read() != -1) { }
         }
-        waitFor(() -> service()!=null && NexusVpnService.runningProfileDirectory(profile)!=null
-                && alive() && OWNER.isCurrent(epoch()));
+        waitFor(new Condition() {
+            @Override public boolean ok() throws Exception {
+                return service()!=null && NexusVpnService.runningProfileDirectory(profile)!=null
+                        && alive() && OWNER.isCurrent(epoch());
+            }
+        });
     }
-    private void stopRuntime(Context ctx, RegisteredWorkspaceLifecycle.Epoch old) throws Exception {
+    private void stopRuntime(Context ctx, final RegisteredWorkspaceLifecycle.Epoch old) throws Exception {
         ctx.startService(new Intent(ctx,NexusVpnService.class).setAction(NexusVpnService.ACTION_STOP));
-        waitFor(() -> NexusVpnService.backupRuntimeStopped() && service()==null && !OWNER.isCurrent(old)
-                && field(RegisteredWorkspaceOwner.class,"service",OWNER)==null);
+        waitFor(new Condition() {
+            @Override public boolean ok() throws Exception {
+                return NexusVpnService.backupRuntimeStopped() && service()==null && !OWNER.isCurrent(old)
+                        && ownerService()==null;
+            }
+        });
     }
     private void select(Context ctx, NetworkProfiles profiles, String from, String to) throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
@@ -76,8 +89,11 @@ public final class RegisteredLifecycleProbe extends Instrumentation {
         ctx.startService(i);
         require(latch.await(30,TimeUnit.SECONDS) && result.get()==0
                 && profiles.activeSelection().profile.id.equals(to));
-        waitFor(() -> NexusVpnService.backupRuntimeStopped()
-                && field(RegisteredWorkspaceOwner.class,"service",OWNER)==null);
+        waitFor(new Condition() {
+            @Override public boolean ok() throws Exception {
+                return NexusVpnService.backupRuntimeStopped() && ownerService()==null;
+            }
+        });
     }
     @Override public void onStart() {
         Bundle b = new Bundle();
