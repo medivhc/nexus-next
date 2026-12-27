@@ -1,0 +1,38 @@
+name: R86 exact pre/post diagnostic
+on:
+  push:
+    branches: [test/r86-prepost-363-diagnostic]
+    paths:
+      - .github/workflows/r86-prepost-diagnostic.yml
+permissions:
+  contents: read
+jobs:
+  trial:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/r86-prepost-363-diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check exact-test guard rejects no-match
+        run: |
+          set -euo pipefail
+          bash -n tools/ci_vendor_noq_regression.sh
+          cargo() { printf '%s\n' 'running 0 tests' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured'; }
+          export -f cargo
+          if bash tools/ci_vendor_noq_regression.sh; then exit 1; fi
+          cargo() { printf '%s\n' 'running 1 test' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured'; }
+          export -f cargo
+          bash tools/ci_vendor_noq_regression.sh
+      - name: Exact pre/post R86 diagnostic
+        run: python3 -B tools/r86_prepost_diagnostic.py
+      - name: Save only sanitized records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r86-prepost-evidence
+          path: ${{ runner.temp }}/r86-prepost-evidence.json
+          retention-days: 7
+          if-no-files-found: warn
