@@ -125,13 +125,15 @@ final class PinnedFixtureDelivery {
                 // has a single cooperating publisher; serialize all fixture commits and
                 // recheck absence under its lock. No general filesystem no-replace claim.
                 synchronized (PUBLISH_LOCK) {
-                    synchronized (scope) {
-                        check(scope, grant, task, deadline);
-                        if (!Files.notExists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                            throw new IOException("fixture destination occupied at publish");
+                    scope.withPublicationGuard(grant, task, new WorkspaceNetworkScope.Publication() {
+                        @Override public void commit() throws IOException {
+                            check(scope, grant, task, deadline);
+                            if (!Files.notExists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                                throw new IOException("fixture destination occupied at publish");
+                            }
+                            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
                         }
-                        Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
-                    }
+                    });
                 }
                 }
             }

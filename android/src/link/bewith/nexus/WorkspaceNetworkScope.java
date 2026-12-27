@@ -220,6 +220,26 @@ final class WorkspaceNetworkScope implements Closeable {
         if (!grant.taskId.equals(taskId)) throw new IOException("path task mismatch");
     }
 
+    /** Package-private trusted publication callback. Never call arbitrary remote code. */
+    interface Publication {
+        void commit() throws IOException;
+    }
+
+    /**
+     * Serialize the final local commit with network generation callbacks.
+     * The caller must already hold its native source/registry guard and
+     * task cancellation/budget guard, and must never acquire those locks
+     * inside this callback. No DNS, socket IO, or awaiting another thread
+     * while holding the monitor. JNI publication must be synchronous.
+     * A valid grant does NOT authorize a file, source or native path.
+     */
+    synchronized void withPublicationGuard(Grant grant, String taskId,
+                                           Publication publication) throws IOException {
+        checkTask(grant, taskId);
+        if (publication == null) throw new IOException("missing publication");
+        publication.commit();
+    }
+
     /**
      * Actual Android primitives; no default resolver or unbound connect.
      * Scoped DNS is blocking and cannot be cancelled by Socket.close(); check

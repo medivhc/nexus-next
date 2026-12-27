@@ -989,6 +989,12 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     let desired = if let Some((name, file)) = one {
         Snapshot { dirs: BTreeSet::new(), files: BTreeMap::from([(name, file)]) }
     } else { snapshot(ctl, &base, at).await? };
+    // Registered descriptors authorize concrete pinned files, not an empty
+    // batch. Never let a vacuous adapter guard authorize an empty tree.
+    // Ordinary Workspace downloads still support empty directories.
+    if source.is_some() && desired.files.is_empty() {
+        return Err(invalid("注册来源任务没有可授权的文件"));
+    }
     let mut total = 0u64;
     for file in desired.files.values() {
         if file.size > MAX_FILE { return Err(invalid("本版单文件上限为 128 MiB")); }

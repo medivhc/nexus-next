@@ -33,3 +33,30 @@ publication checks verify marker separation and fresh guard after a fully
 staged denial. AOSP uses the actual download Activity, restoring a legacy local
 record and a future-mode record from fixture setup; source recovery must fail
 without Cat even when its file is accessible over Workspace.
+
+
+## Platform publication guard prerequisite (no production transport)
+
+The scoped network callback monitor now exposes one package-private synchronous
+publication callback. It checks the exact task/grant under the same monitor as
+loss, reclassification and close. The disposable fixture calls that boundary
+at its existing final move and tests current, wrong-task, stale and closed
+grants; this is not native filesystem publication or a new download feature.
+A future JNI adapter must acquire native registry and task cancellation/budget
+guards before entering this monitor, recheck deadline/owner and the exact
+descriptor, then perform only the bounded synchronous verified Rust rename.
+Do not acquire native registry/task locks or wait for other threads from inside
+the monitor (deadlock risk), and never perform DNS, socket IO or read a source
+there. Release guards in reverse order. The registered revision/bytes must
+remain unchanged; network generation alone is not authority. The adapter must
+also implement cancellable bounded DNS, TLS certificate fingerprint pinning,
+byte budgets and close-on-cancel; this prerequisite does none of those and
+leaves registered-source dispatch fail-closed. Callback observation is the
+linearization boundary, not proof of instantaneous physical-link state.
+
+
+### Native bridge review
+
+The current Rust source adapter returns a Rust RAII publication guard. A Java synchronized callback cannot return that monitor as a live guard: returning from the method releases it. A future JNI adapter should use JNI MonitorEnter/MonitorExit (jni 0.21 lock_obj RAII on the attached thread) on the same WorkspaceNetworkScope object, then invoke checkTask reentrantly, and retain that guard from the exact native publication boundary through rename. It must acquire the pinned owner registry guard and task cancellation/budget guard first, never cross an await holding a JNI monitor, and explicitly check the monotonic job deadline immediately before rename rather than relying on tokio timeout to preempt synchronous filesystem operations. Do not pass raw callback pointers or Java-controlled destination paths. A JNI implementation is still NOT_RUN / not wired; the Java fixture exercises only the synchronized callback.
+
+The real source registry rejects zero requests and binds one descriptor to one exact pinned file. An empty explicit-source tree now rejects before creating its job stage; ordinary metadata-only empty directory download still works. The abstract fake adapter can accept a vacuous batch, so the real-world fixture regression verifies this rejection at the core boundary, not just the registry. A single source ID/revision remains insufficient for an arbitrary multi-file directory until a separately authorized per-file source mapping exists. No production registered dispatch is enabled by these changes.

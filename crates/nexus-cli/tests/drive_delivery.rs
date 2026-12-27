@@ -450,10 +450,21 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         w.cli_ok("laptop", &["drive", "create", "work"]).await;
         assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/a"], b"old!").await.code, 0);
         assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/z"], b"tail").await.code, 0);
+        w.cli_ok("laptop", &["drive", "mkdir", "work:/empty"]).await;
         let commit = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "pinned"]).await;
         let pin = commit["commit"].as_str().unwrap();
         assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/a"], b"new!").await.code, 0);
         w.cli_ok("laptop", &["drive", "commit", "work", "-m", "new"]).await;
+        // A concrete registered source cannot authorize an empty batch. The
+        // permissive test adapter would otherwise accept it without file checks.
+        let empty_source = Source::new("registered-empty", pin, "good");
+        let empty = download_private_from_source(&no_cat, dir.path(), "registered-empty", "work:/empty", pin, &empty_source).await;
+        assert_eq!(empty["ok"], false, "{empty}");
+        assert_eq!(empty_source.opens.get(), 0);
+        assert!(!dir.path().join("downloads/registered-empty").exists());
+        let ordinary_empty = nexus_cli::drive::download_private(&no_cat, dir.path(), "ordinary-empty", "work:/empty", pin).await;
+        assert_eq!(ordinary_empty["ok"], true, "{ordinary_empty}");
+        assert!(dir.path().join("downloads/ordinary-empty/content").is_dir());
         for (job, mode, expected_opens) in [("denied","denied",0), ("lost","lost",1),
             ("corrupt","corrupt",1), ("partial","partial",1), ("excess","excess",1)] {
             let source = Source::new(job, pin, mode);

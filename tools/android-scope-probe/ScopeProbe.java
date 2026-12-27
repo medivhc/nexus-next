@@ -163,6 +163,18 @@ public final class ScopeProbe extends Instrumentation {
                     if (grant == null) SystemClock.sleep(500);
                 }
                 require(grant != null, "NOT_RUN: no eligible unmetered validated Wi-Fi network after callbacks");
+                final int[] commits = {0};
+                WorkspaceNetworkScope.Publication publication = new WorkspaceNetworkScope.Publication() {
+                    @Override public void commit() { commits[0]++; }
+                };
+                scope.withPublicationGuard(grant, "fixture", publication);
+                require(commits[0] == 1, "current publication callback not executed");
+                try {
+                    scope.withPublicationGuard(grant, "other", publication);
+                    throw new AssertionError("wrong task publication accepted");
+                } catch (IOException expected) {
+                    require(commits[0] == 1, "wrong task executed publication");
+                }
                 try (WorkspaceNetworkScope.Connection connection = scope.connect(grant, hostname, port, 8000)) {
                     Socket socket = connection.socket();
                     socket.setSoTimeout(8000);
@@ -295,10 +307,22 @@ public final class ScopeProbe extends Instrumentation {
                     while (!socket.isClosed() && SystemClock.elapsedRealtime() < lossEnd) SystemClock.sleep(250);
                     require(socket.isClosed(), "network loss/reclassification failed to close tracked socket");
                     rejectedConnect(scope, grant, hostname, port);
+                    try {
+                        scope.withPublicationGuard(grant, "fixture", publication);
+                        throw new AssertionError("stale publication accepted");
+                    } catch (IOException expected) {
+                        require(commits[0] == 1, "stale grant executed publication");
+                    }
                     result.putString("loss", "PASS: callback invalidated connection and denied old grant");
                 }
                 scope.close();
                 rejectedConnect(scope, grant, hostname, port);
+                try {
+                    scope.withPublicationGuard(grant, "fixture", publication);
+                    throw new AssertionError("closed publication accepted");
+                } catch (IOException expected) {
+                    require(commits[0] == 1, "closed scope executed publication");
+                }
                 result.putString("scope_probe", "PASS");
                 code = Activity.RESULT_OK;
             }
