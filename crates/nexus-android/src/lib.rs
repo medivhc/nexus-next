@@ -7,6 +7,8 @@
 //! 这里有 unsafe：JNI 导出函数要求不改名（`no_mangle`），网卡来自一个原始文件描述符。
 
 mod backup;
+#[cfg(target_os = "android")]
+mod registered_source;
 mod dns_probe;
 mod local_forward;
 mod network_invite;
@@ -1744,6 +1746,21 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownload(
     let commit = string(&mut env, &commit);
     let result = drive_download_json(std::path::Path::new(&dir), &job, &path, &commit);
     env.new_string(result).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// Local trusted registered-source adapter; not exposed by WorkspaceDownloadJob.
+/// The caller must have explicitly authorized its task scope; no remote inputs.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownloadRegistered(
+    mut env: JNIEnv, _class: JClass, transfer: JObject, fd: jint,
+    job: JString, path: JString, commit: JString, source: JString, revision: jlong, timeout_ms: jlong,
+) -> jstring {
+    let args = [job, path, commit, source].map(|value| string(&mut env, &value));
+    let [job, path, commit, source] = args;
+    let result = registered_source::run(&mut env, transfer, fd, job, path, commit, source,
+        revision.try_into().unwrap_or(0), timeout_ms.try_into().unwrap_or(0));
+    env.new_string(result.to_string()).map(|value| value.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 /// Synchronous native bridge. Java must use a worker thread.
