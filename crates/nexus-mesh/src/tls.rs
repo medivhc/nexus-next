@@ -62,6 +62,9 @@ pub fn make_client_config(alpn_protocols: Vec<Vec<u8>>) -> Arc<rustls::ClientCon
 }
 
 #[derive(Debug)]
+// 信任模型边界：外层 TLS 接受任意服务端证书（内层 Noise 认证兜底，外层仅加密传输）。
+// 后果：主动 MITM 可透明中继内层握手字节但无法解密或使握手成功（Noise 认证会失败），
+// 即「可中继不可解密」。如需隐藏元数据/防中继，后续可将 TLS exporter 绑定进 Noise 握手。
 struct OuterTransportCertVerifier;
 
 impl ServerCertVerifier for OuterTransportCertVerifier {
