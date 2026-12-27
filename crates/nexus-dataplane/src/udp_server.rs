@@ -2,8 +2,11 @@
 //!
 //! - 每个 worker 线程预分配独立 [`SlabPool`] 与 [`DataPlaneWorker`]，稳态热路径零堆分配；
 //! - 原生不可靠 UDP Datagram 转发（`F412-2`），彻底消除可靠流队头阻塞；
-//! - 注意：`SO_REUSEPORT` / `recvmmsg` / `sendmmsg` / `UDP_SEGMENT` (GSO) / `io_uring`
-//!   内核批量卸载属于平台扩展层，公网 `real-vps` 5 Gbps 门禁在目标环境单独验收（`NOT_RUN`）。
+//! - Linux 稳态收发路径已实现 `recvmmsg` / `sendmmsg` 批量系统调用（[`UDP_BATCH_SIZE`]）；
+//!   `UDP_SEGMENT` (GSO) / `UDP_GRO` 目前仅做内核能力探测上报（[`UdpOffloadCaps`]），
+//!   实际发送卸载路径尚未实现；`SO_REUSEPORT` 已支持但默认关闭，`io_uring` 未启用。
+//! - 公网 `real-vps` 5 Gbps 吞吐门禁（R411-R412 验收）尚未运行（`NOT_RUN`）；
+//!   本 crate 当前仅接受 loopback 监听与 loopback 转发，属实验性数据面。
 
 use std::collections::HashSet;
 use std::io;
