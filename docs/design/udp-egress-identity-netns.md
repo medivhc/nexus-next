@@ -1,0 +1,27 @@
+# R102 actual TUN-to-exit UDP diagnostic (opt-in)
+
+Baseline `b0845a4d08efcf5cf0cc44b31941f57247c80e72`. No production or mandatory CI changes. Python harness and embedded SOURCE/SINK compile checks passed; actual netns **NOT_RUN**. Stage in an isolated root Linux runner with `ip`, `/dev/net/tun`, and optionally `tc`, never on a production network.
+
+## Existing capabilities and why this narrow test fills the gap
+
+- `tools/multipath_check.py:116–250,423–457` already provides two real Nexus Linux daemons in two netns, a fixture relay, signed join and actual path enumeration. Its current traffic probe is Exec, not UDP.
+- `tools/linux_tun_dns_e2e.py:59–98` demonstrates TUN with DNS but only one local node. `tools/linux_remote_management_e2e.py:271–359` drives real per-service TUN UDP but data path is direct/SOCKS rather than Nexus exit.
+- `crates/nexus-cli/src/tun.rs:139–156` sends UDP into the runtime, `crates/nexus-runtime/src/lib.rs` `tun_target` accepts literal nonempty IP, and `crates/nexus-runtime/src/proxy_udp.rs:212–232,533–539` routes ExitDatagram as a framed ordered stream. The exit rejects its own addresses (`lib.rs` `exit_addresses`): endpoint must be in a third namespace, not a loopback alias on the exit. Caller config uses known fixed-exit policy and CIDR route as in CLI exit-policy tests.
+
+`tools/udp_egress_identity_netns.py` creates random, owned namespaces/veths only, two direct overlay links, real local relay, third UDP sink reachable from home exit only. Both daemons use fresh test identities and state; no host network route, production account, production pcap, arbitrary shell payload, or resolver change (fixture D-Bus disabled). Laptop uses a literal /32 TUN route and policy fixed to home; checks TUN route, verifies two direct paths, counts actual exit audit allows separately, requires marker/warmup and same sink socket. Four isolated per-target cases: two distinct payloads; same payload twice with first reply and then a 200ms sleep (ensures first egress precedes the wait); same payload twice with <100ms measured monotonic source send gap; and optional single send after configured link duplication. Controls require each of the two expected egress packets and both reverse replies plus zero observed suppressions. Fast duplicate case records actual counts, independent sideband sends and gap, not a product pass. Each case gets its own port, so the synthetic target's cumulative exit.udp_dedup events can be counted without publishing addresses or raw logs. The maximum observed counter is reported, not summed or called the final total; the stream may still be open. Fail closed on a missing/rotated/malformed diagnostic journal or a decreasing counter. Sink sees only bytes so it counts egress datagrams; count deficit is evidence of loss, not proof of which ordinal was lost; same count does not prove identity or exclude replay. Source echo counts are separate evidence of the reverse path. Neither endpoint prints payloads, addresses, hashes, keys or enrollment codes. Incomplete controls still report counts when acquired. Fixture namespaces deleted only if owned and empty; cleanup failure fails explicitly.
+
+```sh
+cargo build --release --locked -p nexus-cli --bin nexus
+cargo build --release --locked -p nexus-fabric-iroh --example local_relay
+sudo timeout 180s python3 tools/udp_egress_identity_netns.py --bin target/release/nexus --relay-bin target/release/examples/local_relay
+```
+
+Optional same-run second case `--inject-duplicate` uses actual netem duplicate 100% on outgoing isolated client veth links, sends only 1 distinct datagram, and reports egress counts. **This is configured link duplication, not yet a captured witness of a given ciphertext duplicate.** For definitive transport identity attribution, next add a fixture-only UDP ciphertext count/matching observer at the receiving test interfaces plus a fixture-only source frame write/read offset trace. No user traffic or raw artifact copies. Without the optional flag the injection case explicitly NOT_RUN. No receiver-side packet capture is added; controlled netem alone cannot identify which encrypted transport datagram was duplicated. Do not relabel output OBSERVED as product PASS; require valid setup, audit/control and cleanup receipts, then compare counts.
+
+For old/new wire compatibility use `--client-bin` with previous built binary; reverse roles via `--bin` old / `--client-bin` new in another isolated run. Existing 2-byte frame format unchanged. Both interoperability configurations are **NOT_RUN**; older binaries may not support current CLI fixture setup, which must be reported as incomplete not a wire-level defect. No automatic extra runs or gate changes.
+
+No claim of physical near/far network, Android, exact ciphertext replay, or source-of-duplicate root cause. Keep this case distinct from opt-in unit and transport characterization (previous candidate 4b5e9fd6) and from the production R86 diagnostic. Revisit removal of workaround after full causal evidence; do not blindly revert while original ChatGPT issue is unresolved.
+
+## Isolated hosted entry
+
+`test/udp-egress-identity-actual` only, path trigger on the new workflow, exact sole parent pinned to b0845a4 with checkout depth two, read-only Actions token and no other job. Build the same two binaries as Product Linux netns, run the four cases with bounded timeout and require complete controls + cleanup. This is diagnostic completion, not product acceptance or root-cause proof. No workflow has been launched.

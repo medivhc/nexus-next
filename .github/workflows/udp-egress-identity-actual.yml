@@ -1,0 +1,56 @@
+name: Isolated UDP egress identity diagnostic
+on:
+  push:
+    branches: [test/udp-egress-identity-actual]
+    paths: ['.github/workflows/udp-egress-identity-actual.yml']
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/udp-egress-identity-actual' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify isolated exact checkout
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = b0845a4d08efcf5cf0cc44b31941f57247c80e72
+          test "$(git rev-list --parents -n1 HEAD | wc -w)" = 2
+          expected=$(printf '%s\n' .github/workflows/udp-egress-identity-actual.yml docs/design/udp-egress-identity-netns.md tools/udp_egress_identity_netns.py)
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          command -v ip
+          command -v tc
+          sudo test -c /dev/net/tun
+          python3 -B -c "import ast; ast.parse(open('tools/udp_egress_identity_netns.py').read())"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build exact fixture binaries
+        run: |
+          cargo build --release --locked -p nexus-cli --bin nexus
+          cargo build --release --locked -p nexus-fabric-iroh --example local_relay
+      - name: Run only the synthetic isolated netns characterization
+        run: |
+          set -o pipefail
+          sudo timeout -k 15s 360s python3 -B tools/udp_egress_identity_netns.py \
+            --bin target/release/nexus --relay-bin target/release/examples/local_relay \
+            --inject-duplicate | tee "$RUNNER_TEMP/udp-identity-receipts.jsonl"
+      - name: Require complete diagnostic controls, not product PASS
+        run: |
+          python3 - "$RUNNER_TEMP/udp-identity-receipts.jsonl" <<'PY'
+          import json,sys
+          events=[json.loads(line) for line in open(sys.argv[1])]
+          cases=[e for e in events if 'case' in e]
+          assert [e['case'] for e in cases]==[
+              'distinct_payload_control','same_payload_after_ack_control',
+              'distinct_equal_two_paths','single_ingress_link_duplicate_configured']
+          assert all(e['status']=='OBSERVED' for e in cases)
+          assert events[-1]=={'cleanup_verified':True}
+          assert all('exit_dedup' in e and 'source_send_gap_ns' in e for e in cases)
+          print('DIAGNOSTIC_CONTROLS_COMPLETE (not product pass, not a duplicate ciphertext proof)')
+          PY
