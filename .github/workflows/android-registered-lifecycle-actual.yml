@@ -1,0 +1,104 @@
+name: Android registered lifecycle actual diagnostic
+on:
+  push:
+    branches: [diagnostic/android-registered-lifecycle-actual]
+    paths:
+      - .github/workflows/android-registered-lifecycle-actual.yml
+permissions:
+  contents: read
+concurrency:
+  group: android-registered-lifecycle-actual
+  cancel-in-progress: false
+jobs:
+  lifecycle:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-registered-lifecycle-actual' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - name: Exact native compile and disposable APK instrumentation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 4b1b7eab84578b67ec4cf76a74994442de62f2ad
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusVpnService.java)" = 3a2634b62bdbc1afaa8f543132eefe316cdc47d0
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NetworkProfiles.java)" = b6ddf09682063d96365ac8b78fa53edc787ea19c
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/drive_delivery.rs)" = 0cc88c9f5c4d0fd79a8ecfedb3bc24f9ab1b20cf
+          sdk_manager=$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          test -n "$sdk_manager"
+          (set +o pipefail; yes | "$sdk_manager" --licenses >/dev/null)
+          "$sdk_manager" 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          export NEXUS_ANDROID_SIGNING=debug
+          build="$RUNNER_TEMP/lifecycle-build"
+          git worktree add --detach "$build" "$GITHUB_SHA"
+          python3 - "$build" <<'PY'
+          from pathlib import Path
+          import sys, xml.etree.ElementTree as ET
+          root=Path(sys.argv[1])
+          manifest=root/"android/AndroidManifest.xml"
+          text=manifest.read_text()
+          assert text.count("</manifest>")==1
+          manifest.write_text(text.replace("</manifest>",'    <instrumentation android:name="link.bewith.nexus.RegisteredLifecycleProbe" android:targetPackage="link.bewith.nexus" />\n</manifest>'))
+          ET.parse(manifest)
+          source=root/"android/src/link/bewith/nexus/RegisteredLifecycleProbe.java"
+          assert not source.exists()
+          source.write_bytes(Path("tools/android-lifecycle-probe/RegisteredLifecycleProbe.java").read_bytes())
+          PY
+          git -C "$build" diff --exit-code -- android/res/xml/network_security_config.xml
+          git diff --exit-code -- android/AndroidManifest.xml android/res/xml/network_security_config.xml
+          "$build/tools/build-android.sh" x86_64
+          test -s "$build/target/android/nexus-debug.apk"
+          test ! -e "$build/target/android/nexus-release.apk"
+          echo ANDROID_AVD_HOME="$RUNNER_TEMP/lifecycle-avd" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/lifecycle-avd"
+          ANDROID_AVD_HOME="$RUNNER_TEMP/lifecycle-avd" "${sdk_manager%/*}/avdmanager" create avd -n lifecycle -p "$RUNNER_TEMP/lifecycle-avd/lifecycle.avd" -k 'system-images;android-34;google_apis;x86_64' <<< no
+      - name: Actual VPN lifecycle and owner epochs
+        run: |
+          set -euo pipefail
+          adb="$ANDROID_HOME/platform-tools/adb"
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          accel=()
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          "$adb" start-server
+          "$ANDROID_HOME/emulator/emulator" -avd lifecycle -port 5554 -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader -memory 2048 -cores 2 "${accel[@]}" > "$RUNNER_TEMP/lifecycle-emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          deadline=$((SECONDS + 900))
+          while true; do
+            kill -0 "$pid"
+            (( SECONDS < deadline ))
+            if boot=$(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) && test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          "$adb" -s emulator-5554 install -g "$RUNNER_TEMP/lifecycle-build/target/android/nexus-debug.apk"
+          "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP
+          "$adb" -s emulator-5554 shell wm dismiss-keyguard || true
+          "$adb" -s emulator-5554 shell appops set link.bewith.nexus ACTIVATE_VPN allow
+          timeout 750 "$adb" -s emulator-5554 shell am instrument -w link.bewith.nexus/link.bewith.nexus.RegisteredLifecycleProbe > "$RUNNER_TEMP/lifecycle-instrument.log"
+          python3 - "$RUNNER_TEMP/lifecycle-instrument.log" <<'PY'
+          from pathlib import Path
+          import sys
+          lines=Path(sys.argv[1]).read_text().splitlines()
+          for key in ("actual_runtime_owner","restart_epoch","profile_aba","stale_owner_denial","lifecycle_probe"):
+              marker="INSTRUMENTATION_RESULT: "+key+"=PASS"
+              assert lines.count(marker)==1, key
+              print(marker)
+          assert lines.count("INSTRUMENTATION_CODE: -1")==1
+          PY
+      - name: Cleanup disposable APK
+        if: always()
+        run: |
+          if test -d "$RUNNER_TEMP/lifecycle-build"; then
+            git worktree remove --force "$RUNNER_TEMP/lifecycle-build"
+          fi
