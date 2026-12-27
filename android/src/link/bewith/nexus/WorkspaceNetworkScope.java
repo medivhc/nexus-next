@@ -227,7 +227,13 @@ final class WorkspaceNetworkScope implements Closeable {
         for (Entry entry : entries.values()) {
             if (eligible(entry, true, true)) result.add(new Candidate(this, entry));
         }
-        result.sort((a, b) -> Long.compare(a.handle, b.handle));
+        // The Android build uses javac -bootclasspath android.jar; its stub
+        // LambdaMetafactory does not support lambda lowering.
+        result.sort(new java.util.Comparator<Candidate>() {
+            @Override public int compare(Candidate a, Candidate b) {
+                return Long.compare(a.handle, b.handle);
+            }
+        });
         return java.util.Collections.unmodifiableList(result);
     }
 

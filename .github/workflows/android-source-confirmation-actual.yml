@@ -30,7 +30,7 @@ jobs:
           test "$(git rev-parse HEAD:crates/nexus-android/src/registered_source.rs)" = 29ff3c48d7526a47bfb6ccdc11d56aa812424530
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java)" = f396e25f3af428575b705835d041ac360b598f34
           test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = d4a548f86d8ccfcb743587098eec51d0a8e480ef
-          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = 53c2526963ffe18ad85be3d303c23e2f7083d7ed
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = d1941246c5b2c1dd342153aadfeeb06234c20e6c
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 33714694467337c23bd8c2abd24de16d0ca5d02d
       - name: Verify fixture regression helpers
         run: |
