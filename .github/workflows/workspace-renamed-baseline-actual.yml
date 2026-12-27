@@ -1,0 +1,81 @@
+name: Workspace verified baseline reuse diagnostic
+on:
+  push:
+    branches: [test/workspace-renamed-baseline-actual]
+    paths: ['.github/workflows/workspace-renamed-baseline-actual.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/workspace-renamed-baseline-actual' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify isolated candidate ancestry and scope
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 28e6371c6e6363a41df35a25e63a854662fd3e1d
+          test "$(git rev-parse HEAD^^)" = 457b9e32a01145e3d9cd9b124e79a9e912a2cd7a
+          test "$(git rev-list --parents -n1 HEAD | wc -w)" = 2
+          test "$(git rev-list --parents -n1 HEAD^ | wc -w)" = 2
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/workspace-renamed-baseline-actual.yml
+          test -z "$(git status --porcelain)"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Build only the exact integration target once
+        run: |
+          set -euo pipefail
+          cargo test --locked -p nexus-cli --test drive_delivery --no-run --message-format=json > "$RUNNER_TEMP/workspace-cargo.jsonl"
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          rows=[json.loads(line) for line in Path(os.environ["RUNNER_TEMP"],"workspace-cargo.jsonl").read_text().splitlines()]
+          done=[r for r in rows if r.get("reason")=="build-finished"]
+          assert len(done)==1 and done[0].get("success") is True
+          hits=[Path(r["executable"]) for r in rows
+                if r.get("reason")=="compiler-artifact" and r.get("executable")
+                and r.get("target",{}).get("name")=="drive_delivery"
+                and r.get("target",{}).get("kind")==["test"] and r.get("profile",{}).get("test")]
+          assert len(hits)==1
+          candidate=hits[0]
+          root=Path.cwd().resolve()
+          assert candidate.is_file() and not candidate.is_symlink()
+          assert candidate.resolve().is_relative_to(root/"target"/"debug")
+          assert os.access(candidate,os.X_OK)
+          helper=root/"target/debug/nexus"
+          assert helper.is_file() and not helper.is_symlink() and os.access(helper,os.X_OK)
+          Path(os.environ["RUNNER_TEMP"],"workspace-test-path").write_text(str(candidate.resolve())+"\n")
+          print("ONE_CARGO_BUILD_EXACT_TEST_BINARY")
+          PY
+          sudo setcap cap_net_admin+ep target/debug/nexus
+          test "$(getcap target/debug/nexus)" = 'target/debug/nexus cap_net_admin=ep'
+      - name: Execute exactly three fresh real cases
+        run: |
+          set -euo pipefail
+          binary=$(cat "$RUNNER_TEMP/workspace-test-path")
+          cd crates/nexus-cli
+          for name in pinned_directory_delivery renamed_directory_content_reuses_verified_baseline_across_nodes opt_in_http_race_cancels_loser_and_rejects_bad_content; do
+            "$binary" --exact "$name" --list | grep -Fx "$name: test"
+            log="$RUNNER_TEMP/workspace-$name.log"
+            "$binary" --exact "$name" --test-threads=1 >"$log" 2>&1 || { grep -E '^test result:|^test .*FAILED|^failures:' "$log" || true; exit 1; }
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" = 1
+            printf 'EXACT_WORKSPACE_PASS %s 1 passed 0 failed 0 ignored\n' "$name"
+          done
+          echo 'THREE_FRESH_WORKSPACE_CASES_COMPLETE'
