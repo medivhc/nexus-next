@@ -29,6 +29,7 @@ pub mod management_inbox;
 mod management_signed;
 mod management_sensors;
 mod management_socks5;
+pub mod mesh_v2;
 pub mod policy_validate;
 pub mod proxy_engine;
 pub mod route_optimize_cli;
@@ -222,6 +223,8 @@ pub enum Cmd {
         #[cfg(target_os = "linux")]
         #[arg(long = "managed-service", value_name = "UNIT.service=/path/to/netns", value_parser = daemon::ManagedServiceBinding::parse)]
         managed_services: Vec<daemon::ManagedServiceBinding>,
+        #[command(flatten)]
+        mesh_v2: Box<MeshV2Args>,
         #[command(flatten)]
         anchor: Box<AnchorArgs>,
     },
@@ -1162,6 +1165,29 @@ pub enum WebCmd {
         #[arg(long, value_name = "地址:端口", default_value = "127.0.0.1:8080")]
         listen: String,
     },
+}
+
+/// Mesh v2 可选接入参数（R413）：默认全部不给，等价于 legacy。
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct MeshV2Args {
+    /// 传输后端开关（R413 双轨接入）：legacy（默认，保持现有路径零改动）或 mesh-v2（使用本机真实密钥与已验签名册启动双轨 Mesh v2）。
+    #[arg(long = "transport-backend", value_name = "legacy|mesh-v2")]
+    pub transport_backend: Option<String>,
+    /// Mesh v2 UDP 监听地址（仅在 --transport-backend mesh-v2 时生效，默认 127.0.0.1:0）。
+    #[arg(long = "mesh-v2-listen", value_name = "地址:端口")]
+    pub mesh_v2_listen: Option<String>,
+    /// 非管理节点使用的 Admin 根签发 Mesh v2 成员凭证 JSON 路径（默认 <data_dir>/mesh_v2_proof.json）。
+    #[arg(long = "mesh-v2-proof", value_name = "路径")]
+    pub mesh_v2_proof: Option<PathBuf>,
+    /// 可选在回环地址启动 Mesh v2 原生单进程代理与真实 .internal 桥接（仅在 mesh-v2 时生效）。
+    #[arg(long = "mesh-v2-proxy", value_name = "地址:端口")]
+    pub mesh_v2_proxy: Option<String>,
+    /// Mesh v2 初始对端直连地址（可重复，格式：节点名=IP:端口）。
+    #[arg(long = "mesh-v2-peer", value_name = "节点名=地址:端口")]
+    pub mesh_v2_peer: Vec<String>,
+    /// Mesh v2 显式授权的端点介绍者设备名（可重复，须在已验签名册中）。
+    #[arg(long = "mesh-v2-introducer", value_name = "节点名")]
+    pub mesh_v2_introducer: Vec<String>,
 }
 
 /// 让这台设备同时做网络的锚点：内置中继、托管网页节点的页面、自动管理证书。

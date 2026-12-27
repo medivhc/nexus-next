@@ -81,6 +81,22 @@ impl StaticKeypair {
         }
     }
 
+    /// 按标准 RFC 7748 双有理映射由真实 Ed25519 节点种子派生静态 X25519 密钥对，
+    /// 使任意授权节点仅凭现有 `SignedRoster` 中的对端 Ed25519 公钥即可推导对端静态 X25519 公钥（R413）。
+    pub fn from_ed25519_seed_rfc7748(seed: [u8; 32]) -> Self {
+        let sk = SigningKey::from_bytes(&seed);
+        let vk = sk.verifying_key();
+        let node_id = NodeId(vk.to_bytes());
+        let x25519_secret = sk.to_scalar_bytes();
+        let x25519_public = X25519_BASEPOINT.mul_clamped(x25519_secret).to_bytes();
+        Self {
+            ed_seed: seed,
+            x25519_secret,
+            node_id,
+            x25519_public,
+        }
+    }
+
     pub fn node_id(&self) -> NodeId {
         self.node_id
     }
@@ -92,6 +108,20 @@ impl StaticKeypair {
     pub fn dh(&self, peer_x25519_pub: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
         x25519_dh(&self.x25519_secret, peer_x25519_pub)
     }
+}
+
+/// 由网络根公钥确定性派生 Mesh v2 `NetworkId`（与现有 `SignedRoster::root` 唯一绑定）。
+pub fn network_id_from_root_pubkey(root_pub: &[u8; 32]) -> NetworkId {
+    NetworkId(blake3::derive_key(
+        "nexus/mesh-v2/network-id-from-root",
+        root_pub,
+    ))
+}
+
+/// 将 `SignedRoster` 中的 Ed25519 节点公钥按 RFC 7748 转换为对应的静态 X25519 公钥。
+pub fn x25519_public_from_ed25519_pubkey(ed_pub: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
+    let vk = VerifyingKey::from_bytes(ed_pub).map_err(|_| NoiseError::BadKey)?;
+    Ok(vk.to_montgomery().to_bytes())
 }
 
 fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {

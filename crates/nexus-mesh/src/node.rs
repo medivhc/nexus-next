@@ -136,7 +136,8 @@ struct IntroducedEndpointState {
 
 impl IntroducedEndpointState {
     fn live(&self, now: Instant) -> Option<IntroducedEndpoint> {
-        self.candidate.filter(|candidate| now < candidate.expires_at)
+        self.candidate
+            .filter(|candidate| now < candidate.expires_at)
     }
 
     fn offer(&mut self, addr: SocketAddr, introducer: NodeId, now: Instant) {
@@ -154,7 +155,10 @@ impl IntroducedEndpointState {
 
     fn claim(&mut self, now: Instant) -> Option<IntroducedEndpoint> {
         let candidate = self.live(now)?;
-        if self.last_attempt.is_some_and(|last| now.saturating_duration_since(last) < INTRODUCED_PROBE_INTERVAL) {
+        if self
+            .last_attempt
+            .is_some_and(|last| now.saturating_duration_since(last) < INTRODUCED_PROBE_INTERVAL)
+        {
             return None;
         }
         self.last_attempt = Some(now);
@@ -175,7 +179,10 @@ struct ProbeWindow {
 
 impl ProbeWindow {
     fn refresh(&mut self, now: Instant) {
-        if self.start.is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1)) {
+        if self
+            .start
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1))
+        {
             self.start = Some(now);
             self.count = 0;
         }
@@ -193,7 +200,8 @@ impl IntroducedProbeBudget {
         self.global.refresh(now);
         let window = self.by_sender.entry(sender).or_default();
         window.refresh(now);
-        if self.global.count >= INTRODUCED_GLOBAL_BUDGET || window.count >= INTRODUCED_SENDER_BUDGET {
+        if self.global.count >= INTRODUCED_GLOBAL_BUDGET || window.count >= INTRODUCED_SENDER_BUDGET
+        {
             return false;
         }
         self.global.count += 1;
@@ -319,6 +327,17 @@ pub struct MeshDaemon {
 pub const DEFAULT_RELAY_WSS_SNI: &str = "nexus.relay";
 pub const DEFAULT_RELAY_WSS_PATH: &str = "/mesh-v2";
 
+/// 预签发的真实成员鉴权材料（供非 Admin 的普通 Member 节点接入 Mesh v2，绝不持有 `root_seed`）。
+#[derive(Debug, Clone)]
+pub struct PreIssuedMeshAuth {
+    /// 网络根公钥（来自已验签的 `SignedRoster::root`）。
+    pub root_pub: [u8; 32],
+    /// 由持有根私钥的 Admin 节点签发给本机的 `MembershipProof`。
+    pub local_proof: MembershipProof,
+    /// 使用标准 RFC 7748 Ed25519→X25519 派生，使所有节点仅凭名册公钥即可完成静态 DH。
+    pub use_rfc7748_x25519: bool,
+}
+
 impl MeshDaemon {
     /// 启动守护进程（绑定真实 UDP 套接字、注册中继、拉起握手/心跳/OSPF/TUN 四条异步管线）。
     pub async fn start(cfg: MeshDaemonConfig, tun: L3TunInterface) -> io::Result<Self> {
@@ -333,8 +352,13 @@ impl MeshDaemon {
         relay_wss_path: Option<String>,
     ) -> io::Result<Self> {
         Self::start_with_endpoint_introducers(
-            cfg, tun, relay_wss_sni, relay_wss_path, BTreeSet::new(),
-        ).await
+            cfg,
+            tun,
+            relay_wss_sni,
+            relay_wss_path,
+            BTreeSet::new(),
+        )
+        .await
     }
 
     /// Isolated-lab endpoint introduction is opt-in per authenticated peer identity.
@@ -342,6 +366,30 @@ impl MeshDaemon {
     pub async fn start_with_endpoint_introducers(
         cfg: MeshDaemonConfig,
         tun: L3TunInterface,
+        relay_wss_sni: Option<String>,
+        relay_wss_path: Option<String>,
+        trusted_endpoint_introducers: BTreeSet<NodeId>,
+    ) -> io::Result<Self> {
+        Self::start_with_auth(
+            cfg,
+            tun,
+            None,
+            relay_wss_sni,
+            relay_wss_path,
+            trusted_endpoint_introducers,
+        )
+        .await
+    }
+
+    /// 以显式预签发成员凭证（[`PreIssuedMeshAuth`]）启动守护进程（R413 真实身份/名册对接）。
+    ///
+    /// - 传入 `auth = Some(...)` 时绝不读取 `cfg.root_seed`，并在绑定任何套接字前先强制校验
+    ///   `local_proof` 的根签名、网络归属、节点身份绑定与有效期（fail-closed）；
+    /// - 仍完整保留默认构建的回环隔离边界，不削弱既有安全护栏。
+    pub async fn start_with_auth(
+        cfg: MeshDaemonConfig,
+        tun: L3TunInterface,
+        auth: Option<PreIssuedMeshAuth>,
         relay_wss_sni: Option<String>,
         relay_wss_path: Option<String>,
         trusted_endpoint_introducers: BTreeSet<NodeId>,
@@ -368,29 +416,67 @@ impl MeshDaemon {
                 "experimental mesh daemon is restricted to loopback fixtures",
             ));
         }
-        let keypair = StaticKeypair::from_ed25519_seed(cfg.node_seed);
-        if trusted_endpoint_introducers.iter().any(|id| {
-            *id == keypair.node_id() || !cfg.peers.iter().any(|p| p.node_id == *id)
-        }) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                                      "endpoint introducer must be a configured remote peer"));
+
+        let (keypair, root_pub, local_proof) = match auth {
+            Some(pre) => {
+                let kp = if pre.use_rfc7748_x25519 {
+                    StaticKeypair::from_ed25519_seed_rfc7748(cfg.node_seed)
+                } else {
+                    StaticKeypair::from_ed25519_seed(cfg.node_seed)
+                };
+                if pre.local_proof.node_id != kp.node_id() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "mesh v2 membership proof node_id does not match local device key",
+                    ));
+                }
+                pre.local_proof
+                    .verify(
+                        &pre.root_pub,
+                        cfg.network_id,
+                        &kp.x25519_public(),
+                        now_ms(),
+                        1,
+                    )
+                    .map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("invalid mesh v2 membership proof: {e:?}"),
+                        )
+                    })?;
+                (kp, pre.root_pub, pre.local_proof)
+            }
+            None => {
+                let kp = StaticKeypair::from_ed25519_seed(cfg.node_seed);
+                let rp = SigningKey::from_bytes(&cfg.root_seed)
+                    .verifying_key()
+                    .to_bytes();
+                let proof = MembershipProof::issue(
+                    &cfg.root_seed,
+                    cfg.network_id,
+                    kp.node_id(),
+                    kp.x25519_public(),
+                    1,
+                    u64::MAX,
+                );
+                (kp, rp, proof)
+            }
+        };
+
+        if trusted_endpoint_introducers
+            .iter()
+            .any(|id| *id == keypair.node_id() || !cfg.peers.iter().any(|p| p.node_id == *id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "endpoint introducer must be a configured remote peer",
+            ));
         }
-        let root_pub = SigningKey::from_bytes(&cfg.root_seed)
-            .verifying_key()
-            .to_bytes();
         let policy = HandshakePolicy {
             network_id: cfg.network_id,
             root_pub,
             min_epoch: 1,
         };
-        let local_proof = MembershipProof::issue(
-            &cfg.root_seed,
-            cfg.network_id,
-            keypair.node_id(),
-            keypair.x25519_public(),
-            1,
-            u64::MAX,
-        );
 
         let mut members = cfg.all_member_ids.clone();
         members.push(keypair.node_id());
@@ -667,7 +753,11 @@ impl MeshDaemon {
             rx_l3_packets: self.shared.metrics.rx_l3.load(Ordering::Relaxed),
             forwarded_hops: self.shared.metrics.forwarded_hops.load(Ordering::Relaxed),
             fec_recovered_packets: self.shared.metrics.fec_recovered.load(Ordering::Relaxed),
-            rejected_endpoint_announcements: self.shared.metrics.rejected_endpoint_announcements.load(Ordering::Relaxed),
+            rejected_endpoint_announcements: self
+                .shared
+                .metrics
+                .rejected_endpoint_announcements
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -785,8 +875,8 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
             //   自第 2 个 tick 起主动发起，兼容非对称/被动路由器拓扑。
             let has_relay = st.cfg.relay_udp.is_some() || st.cfg.relay_wss.is_some();
             let instant = Instant::now();
-            let has_candidate = guard.direct_addr.is_none()
-                && guard.introduced_endpoint.live(instant).is_some();
+            let has_candidate =
+                guard.direct_addr.is_none() && guard.introduced_endpoint.live(instant).is_some();
             let has_direct = guard.direct_addr.is_some() || has_candidate;
             let should_initiate = if st.keypair.node_id() < peer_id {
                 has_direct || has_relay
@@ -799,7 +889,12 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                     let Some(candidate) = guard.introduced_endpoint.claim(instant) else {
                         continue;
                     };
-                    if !st.introduced_probe_budget.lock().await.claim(candidate.introducer, Instant::now()) {
+                    if !st
+                        .introduced_probe_budget
+                        .lock()
+                        .await
+                        .claim(candidate.introducer, Instant::now())
+                    {
                         continue;
                     }
                     if Instant::now() >= candidate.expires_at {
@@ -989,7 +1084,10 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                 rx_l3_packets: st.metrics.rx_l3.load(Ordering::Relaxed),
                 forwarded_hops: st.metrics.forwarded_hops.load(Ordering::Relaxed),
                 fec_recovered_packets: st.metrics.fec_recovered.load(Ordering::Relaxed),
-                rejected_endpoint_announcements: st.metrics.rejected_endpoint_announcements.load(Ordering::Relaxed),
+                rejected_endpoint_announcements: st
+                    .metrics
+                    .rejected_endpoint_announcements
+                    .load(Ordering::Relaxed),
             };
             if let Ok(json) = serde_json::to_string_pretty(&snap) {
                 let _ = std::fs::write(path, json);
@@ -1048,9 +1146,7 @@ async fn broadcast_peer_endpoints(st: &SharedState) {
         let g = p.lock().await;
         if g.session.is_some() {
             if let Some((addr, verified_at)) = g.verified_direct_rx {
-                if verified_at.elapsed() <= Duration::from_secs(2)
-                    && g.direct_addr == Some(addr)
-                {
+                if verified_at.elapsed() <= Duration::from_secs(2) && g.direct_addr == Some(addr) {
                     observed.push((*id, addr));
                 }
             }
@@ -1323,12 +1419,17 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                     // peer_id comes from the successfully authenticated
                     // session above, never from the advertised target or LSA.
                     if !st.trusted_endpoint_introducers.contains(&peer_id) {
-                        st.metrics.rejected_endpoint_announcements.fetch_add(1, Ordering::Relaxed);
+                        st.metrics
+                            .rejected_endpoint_announcements
+                            .fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    if target_peer == st.keypair.node_id() || target_peer == peer_id
-                        || addr.port() == 0 || addr.ip().is_unspecified()
-                        || addr.ip().is_multicast() || addr.ip() == std::net::IpAddr::V4(Ipv4Addr::BROADCAST)
+                    if target_peer == st.keypair.node_id()
+                        || target_peer == peer_id
+                        || addr.port() == 0
+                        || addr.ip().is_unspecified()
+                        || addr.ip().is_multicast()
+                        || addr.ip() == std::net::IpAddr::V4(Ipv4Addr::BROADCAST)
                     {
                         return;
                     }
@@ -1343,7 +1444,9 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                     // Never override an explicit bootstrap endpoint or a
                     // recently authenticated direct observation.
                     if g.bootstrap.direct_addr.is_some()
-                        || g.verified_direct_rx.is_some_and(|(_, at)| instant.saturating_duration_since(at) <= Duration::from_millis(500))
+                        || g.verified_direct_rx.is_some_and(|(_, at)| {
+                            instant.saturating_duration_since(at) <= Duration::from_millis(500)
+                        })
                     {
                         return;
                     }
@@ -1354,7 +1457,12 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                         return;
                     }
                     if let Some(candidate) = g.introduced_endpoint.claim(instant) {
-                        if !st.introduced_probe_budget.lock().await.claim(candidate.introducer, Instant::now()) {
+                        if !st
+                            .introduced_probe_budget
+                            .lock()
+                            .await
+                            .claim(candidate.introducer, Instant::now())
+                        {
                             return;
                         }
                         let loss_pm = (g.loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u16;
@@ -1363,7 +1471,8 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
                             ping[0] = PING_KIND;
                             ping[1..9].copy_from_slice(&now.to_be_bytes());
                             ping[9..11].copy_from_slice(&loss_pm.to_be_bytes());
-                            if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &ping) {
+                            if let Ok(pkt) = sess.seal_packet(FrameType::Keepalive, 0, None, &ping)
+                            {
                                 drop(g);
                                 if Instant::now() < candidate.expires_at {
                                     let _ = st.udp_socket.send_to(&pkt, candidate.addr).await;
@@ -1602,7 +1711,6 @@ async fn flush_pending_fec(st: &SharedState) {
     }
 }
 
-
 #[cfg(test)]
 mod introduced_endpoint_tests {
     use super::*;
@@ -1630,7 +1738,13 @@ mod introduced_endpoint_tests {
         assert!(state.live(expired).is_none());
         state.offer(next, other, expired);
         assert!(state.claim(expired).is_none());
-        assert_eq!(state.claim(expired + INTRODUCED_PROBE_INTERVAL).unwrap().addr, next);
+        assert_eq!(
+            state
+                .claim(expired + INTRODUCED_PROBE_INTERVAL)
+                .unwrap()
+                .addr,
+            next
+        );
         state.clear();
         state.offer(first, sender, expired + INTRODUCED_PROBE_INTERVAL);
         assert!(state.claim(expired + INTRODUCED_PROBE_INTERVAL).is_none());

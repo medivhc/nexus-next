@@ -69,6 +69,7 @@ fn main() {
                 action: _,
                 name, local_only, preflight, job_admission_budget, relay, relay_only, public_relay_fallback, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
                 no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
+                mesh_v2: mesh_v2_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
             } => {
@@ -206,7 +207,60 @@ fn main() {
                         Err(code) => return code,
                     }
                 }
-                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, serve_relay_fallback: relay_bind.is_none(), gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
+                let resolved_backend = match nexus_cli::mesh_v2::resolve_transport_backend(
+                    mesh_v2_args.transport_backend.as_deref(),
+                    std::env::var("NEXUS_TRANSPORT_BACKEND").ok().as_deref(),
+                ) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
+                    }
+                };
+                let mut mesh_v2_opts = nexus_cli::mesh_v2::MeshV2Options {
+                    backend: resolved_backend,
+                    proof_path: mesh_v2_args.mesh_v2_proof.clone(),
+                    trusted_introducers: mesh_v2_args.mesh_v2_introducer.clone(),
+                    ..Default::default()
+                };
+                if let Some(v) = mesh_v2_args.mesh_v2_listen.as_deref() {
+                    match parse_addr("--mesh-v2-listen", v) {
+                        Ok(a) => mesh_v2_opts.listen_udp = a,
+                        Err(code) => return code,
+                    }
+                }
+                if let Some(v) = mesh_v2_args.mesh_v2_proxy.as_deref() {
+                    match parse_addr("--mesh-v2-proxy", v) {
+                        Ok(a) if a.ip().is_loopback() => mesh_v2_opts.proxy_listen = Some(a),
+                        Ok(_) => {
+                            let msg = format!("--mesh-v2-proxy 只能是本机回环地址：{v}");
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                        Err(code) => return code,
+                    }
+                }
+                for spec in &mesh_v2_args.mesh_v2_peer {
+                    match nexus_cli::mesh_v2::parse_mesh_v2_peer(spec) {
+                        Ok((peer_name, addr)) => {
+                            mesh_v2_opts.peer_endpoints.insert(peer_name, addr);
+                        }
+                        Err(msg) => {
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                    }
+                }
+                let mesh = daemon::MeshOptions {
+                    extra_rendezvous,
+                    serve_relay,
+                    serve_relay_fallback: relay_bind.is_none(),
+                    gateway: *gateway,
+                    transit_udp,
+                    transit_udp_fallback,
+                    transit_udp_public: udp_public,
+                    mesh_v2: mesh_v2_opts,
+                };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {

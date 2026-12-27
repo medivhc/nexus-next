@@ -359,6 +359,8 @@ pub struct MeshOptions {
     pub transit_udp_fallback: bool,
     /// `--transit-udp-public`：转接 UDP 对外公布的地址；空时自动。
     pub transit_udp_public: Vec<std::net::SocketAddr>,
+    /// 可选双轨 Mesh v2 接入参数（R413，默认 `Legacy` 不启用）。
+    pub mesh_v2: crate::mesh_v2::MeshV2Options,
 }
 
 /// 把移动端电源模式（R281）翻译成传输层端点参数。
@@ -550,6 +552,42 @@ async fn run_inner(
     if exit_to_own_addresses {
         node.allow_exit_to_own_addresses();
     }
+    // 可选双轨 Mesh v2 接入（R413）：默认 Legacy 不启动，零改动；显式开启时严格使用真实 device_key 与已验签 SignedRoster。
+    let mesh_v2_handle = if mesh.mesh_v2.backend == crate::mesh_v2::TransportBackend::MeshV2 {
+        let handle = crate::mesh_v2::MeshV2Handle::start(data_dir, &mesh.mesh_v2).await?;
+        let udp_str = handle.mesh_listen_addr().to_string();
+        node.add_listener("mesh_v2", &udp_str, &["nexus-mesh-v2"]);
+        if let Some(proxy_addr) = handle.proxy_listen_addr() {
+            let ps = proxy_addr.to_string();
+            node.add_listener("mesh_v2_proxy", &ps, &["socks5", "http"]);
+            eprintln!(
+                "nexus daemon: Mesh v2 双轨已启动 udp={udp_str} vip4={} vip6={} roster_v={} proxy={ps}",
+                handle.virtual_ipv4(),
+                handle.virtual_ipv6(),
+                handle.roster_version(),
+            );
+        } else {
+            eprintln!(
+                "nexus daemon: Mesh v2 双轨已启动 udp={udp_str} vip4={} vip6={} roster_v={}",
+                handle.virtual_ipv4(),
+                handle.virtual_ipv6(),
+                handle.roster_version(),
+            );
+        }
+        nexus_fabric::diag::emit(
+            "daemon.mesh_v2.start",
+            nexus_fabric::diag::json!({
+                "udp": udp_str,
+                "virtual_ipv4": handle.virtual_ipv4().to_string(),
+                "virtual_ipv6": handle.virtual_ipv6().to_string(),
+                "roster_version": handle.roster_version(),
+                "proxy": handle.proxy_listen_addr().map(|a| a.to_string()),
+            }),
+        );
+        Some(handle)
+    } else {
+        None
+    };
 
     #[cfg(target_os = "linux")]
     let platform = {
@@ -811,6 +849,9 @@ async fn run_inner(
             (Err(e), None) => mark(Reason::Error, Some(e.to_string())),
             (Ok(()), None) => mark(stop_signal::reason().unwrap_or(Reason::CleanStop), None),
         }
+    }
+    if let Some(handle) = mesh_v2_handle {
+        handle.shutdown();
     }
     let _ = engine_stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), engine_task).await;
