@@ -161,7 +161,9 @@ scenario! {
         };
         let (out, ()) = tokio::join!(agent, approver);
         assert_eq!(out.code, 0, "{}", out.stderr);
-        assert_eq!(w.cli("laptop", &["drive", "cat", "notes:/a.txt"]).await.stdout, "minutes");
+        // R199：agent 未提交的改动只有它自己看得到；人要等 agent commit 后才可见。
+        let seen = as_agent(&w, "laptop", &cred, &["drive", "cat", "notes:/a.txt"]).await;
+        assert_eq!((seen.code, seen.stdout.as_str()), (0, "minutes"), "{}", seen.stderr);
 
         // 超时：按拒绝处理，文件没有写入。
         w.cli_ok("laptop", &["approval", "timeout", "1s"]).await;

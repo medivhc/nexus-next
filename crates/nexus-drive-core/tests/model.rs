@@ -163,7 +163,7 @@ fn identical_content_is_stored_once() {
 #[test]
 fn commits_round_trip() {
     use nexus_drive_core::Commit;
-    let c = Commit { tree: Hash::of(b"t"), parents: vec![Hash::of(b"p")], device: "laptop".into(), time_ms: 42, message: "first".into() };
+    let c = Commit { tree: Hash::of(b"t"), parents: vec![Hash::of(b"p")], device: "laptop".into(), time_ms: 42, message: "first".into(), agent: None };
     assert_eq!(Commit::decode(&c.encode()), Some(c));
     assert_eq!(Commit::decode(b"garbage"), None);
 }
