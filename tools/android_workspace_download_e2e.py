@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
+import uuid
 import tempfile
 import time
 
@@ -128,6 +130,70 @@ def check_ui(device, ws, pin, expected_hash, relay):
         wait_for("Android receipt separates logical payload from network traffic",
                  lambda: expected in field_text(device, "workspace_download_detail"), timeout=25)
 
+    # Local owner registration through actual production Activity + JNI.
+    # No endpoint is contacted; reserved .test host is merely metadata.
+    def source_dialog():
+        device.wait_tap("owner HTTPS source UI", lambda item: item == "workspace_source_open")
+
+    def source_status(prefix):
+        wait_for("source authority " + prefix,
+                 lambda: field_text(device, "workspace_source_result").startswith(prefix), timeout=45)
+
+    profile_mode_before = device.shell("stat", "-c", "%a", DATA)
+    source_dialog()
+    source_id = "android-owner-source"
+    fill(device, "workspace_source_id", source_id)
+    fill(device, "workspace_source_path", ws + ":/nested/payload.bin")
+    fill(device, "workspace_source_commit", pin)
+    fill(device, "workspace_source_https", "https://source-fixture.test/payload.bin")
+    fill(device, "workspace_source_cert", "a" * 64)
+    device.wait_tap("register owner source", lambda item: item == "workspace_source_register")
+    device.wait_tap("cancel owner source", lambda item: item == "取消")
+    device.wait_tap("inspect cancelled source", lambda item: item == "workspace_source_inspect")
+    source_status("来源授权未确认")
+    assert device.shell("stat", "-c", "%a", DATA) == profile_mode_before
+    device.wait_tap("register owner source again", lambda item: item == "workspace_source_register")
+    device.wait_tap("approve owner source", lambda item: item == "确认")
+    source_status("已登记 · " + source_id + " · 修订 1")
+    # Independent read of the app's persisted record, not just a UI message.
+    source_record = f"{DATA}/workspace-source-authority-v1/{source_id}.json"
+    record = json.loads(device.shell("cat", source_record))
+    assert record["commit"] == pin and record["path"] == ws + ":/nested/payload.bin"
+    assert record["https"] == "https://source-fixture.test/payload.bin"
+    assert record["cert_sha256"] == "a" * 64 and record["revoked"] is False
+    assert device.shell("stat", "-c", "%a", source_record) == "600"
+    device.wait_tap("close source dialog", lambda item: item == "关闭")
+    force_stop_reconnect()
+    source_dialog()
+    fill(device, "workspace_source_id", source_id)
+    device.wait_tap("inspect persisted source", lambda item: item == "workspace_source_inspect")
+    source_status("已登记 · " + source_id + " · 修订 1")
+    device.wait_tap("revoke source", lambda item: item == "workspace_source_revoke")
+    device.wait_tap("approve revoke", lambda item: item == "确认")
+    source_status("已撤销 · " + source_id + " · 修订 2")
+    revoked = json.loads(device.shell("cat", source_record))
+    assert revoked == dict(record, revision=2, revoked=True)
+    device.wait_tap("close source dialog", lambda item: item == "关闭")
+    force_stop_reconnect()
+    source_dialog()
+    fill(device, "workspace_source_id", source_id)
+    device.wait_tap("inspect revoked source", lambda item: item == "workspace_source_inspect")
+    source_status("已撤销 · " + source_id + " · 修订 2")
+    device.wait_tap("repeat revoke", lambda item: item == "workspace_source_revoke")
+    device.wait_tap("approve repeated revoke", lambda item: item == "确认")
+    source_status("来源授权未确认")
+    fill(device, "workspace_source_path", ws + ":/nested/payload.bin")
+    fill(device, "workspace_source_commit", pin)
+    fill(device, "workspace_source_https", "https://source-fixture.test/payload.bin")
+    fill(device, "workspace_source_cert", "a" * 64)
+    device.wait_tap("attempt to re-register tombstone", lambda item: item == "workspace_source_register")
+    device.wait_tap("approve attempted re-registration", lambda item: item == "确认")
+    source_status("来源授权未确认")
+    assert json.loads(device.shell("cat", source_record)) == revoked
+    device.wait_tap("inspect tombstone after rejected mutations", lambda item: item == "workspace_source_inspect")
+    source_status("已撤销 · " + source_id + " · 修订 2")
+    device.wait_tap("close source dialog", lambda item: item == "关闭")
+
     file_job = submit(ws + ":/nested/payload.bin", "下载完成")
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
     payload_bytes = int(device.shell("stat", "-c", "%s", file_job + "/content/payload.bin"))
@@ -139,6 +205,15 @@ def check_ui(device, ws, pin, expected_hash, relay):
     assert_payload(0, payload_bytes)
     # Verify real process-death recovery of the already published receipt. Its
     # immutable ID and contents survive, and an explicit retry is idempotent.
+    # Convert the persisted v2 local job to the exact old (unversioned)
+    # record shape while the app is stopped, then exercise real UI recovery.
+    request_record = f"{DATA}/workspace-download.request"
+    persisted = device.shell("cat", request_record)
+    assert "version=2" in persisted and "mode=workspace" in persisted
+    legacy = "\n".join(line for line in persisted.splitlines()
+                       if line not in ("version=2", "mode=workspace")) + "\n"
+    device.shell("am", "force-stop", APP)
+    device.adb("shell", f"printf %s {shlex.quote(legacy)} > {request_record}")
     force_stop_reconnect()
     resume(dir_job)
     assert_file(device, dir_job + "/content/nested/payload.bin", expected_hash)
@@ -179,6 +254,26 @@ def check_ui(device, ws, pin, expected_hash, relay):
     bad_job = submit(ws + ":/not-present", "下载失败")
     # test -e prints no output; explicitly ask the shell to report the result.
     assert device.adb("shell", f"test ! -e {bad_job}/content && echo absent") == "absent"
+    assert_file(device, file_job + "/content/payload.bin", expected_hash)
+
+    # Inject only the durable future-mode request, not a source transfer.
+    # The same file is known retrievable via Cat, so any silent downgrade
+    # would publish content and this real Activity acceptance would fail.
+    registered_job = str(uuid.uuid4())
+    registered_record = (f"version=2\nmode=registered-source\nnetwork=legacy\n"
+                         f"path={ws}:/nested/payload.bin\ncommit={pin}\njob={registered_job}\n"
+                         f"source_id={source_id}\nsource_revision=1\n")
+    device.shell("am", "force-stop", APP)
+    device.adb("shell", f"printf %s {shlex.quote(registered_record)} > {request_record}")
+    force_stop_reconnect()
+    wait_for("registered-source job restored",
+             lambda: field_text(device, "workspace_download_job") == registered_job
+             and field_text(device, "workspace_download_state") == "下载失败", timeout=35)
+    device.wait_tap("resume explicit source job", lambda item: item == "workspace_download_resume")
+    wait_for("unavailable source path fails closed without Cat",
+             lambda: "不会回退到 Workspace" in field_text(device, "workspace_download_detail"), timeout=35)
+    assert device.adb("shell", f"test ! -e {DATA}/downloads/{registered_job}/content && echo absent") == "absent"
+    assert "mode=registered-source" in device.shell("cat", request_record)
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
 
 
