@@ -1,0 +1,157 @@
+name: Android source confirmation actual diagnostic
+on:
+  push:
+    branches: [diagnostic/android-source-confirmation-actual]
+    paths:
+      - .github/workflows/android-source-confirmation-actual.yml
+permissions:
+  contents: read
+jobs:
+  registered:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/android-source-confirmation-actual'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initialize sanitized receipt
+        run: |
+          mkdir -p target/registered-android
+          printf '%s\n' '{"diagnostic_only":true,"status":"NOT_RUN","jobs":[{"job":"registered-good","instrumentation":"NOT_RUN","disk":"NOT_RUN"},{"job":"registered-leaf","instrumentation":"NOT_RUN","disk":"NOT_RUN"},{"job":"registered-corrupt","instrumentation":"NOT_RUN","disk":"NOT_RUN"},{"job":"registered-revoked","instrumentation":"NOT_RUN","disk":"NOT_RUN"},{"job":"registered-cancel","instrumentation":"NOT_RUN","disk":"NOT_RUN"},{"job":"registered-wrong-profile","instrumentation":"NOT_RUN","disk":"NOT_RUN"}]}' > target/registered-android/report.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify exact unchanged production trust and native bridge
+        run: |
+          test "$(git rev-parse HEAD:android/AndroidManifest.xml)" = 79a553fdf91c9edbd4282b44c41fdb8e554c3d08
+          test "$(git rev-parse HEAD:android/res/xml/network_security_config.xml)" = 2932f4eaa94c2e225fc835d8b780d7cd4ef1f052
+          test "$(git rev-parse HEAD:crates/nexus-android/src/registered_source.rs)" = 29ff3c48d7526a47bfb6ccdc11d56aa812424530
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java)" = f396e25f3af428575b705835d041ac360b598f34
+          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = d4a548f86d8ccfcb743587098eec51d0a8e480ef
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = 53c2526963ffe18ad85be3d303c23e2f7083d7ed
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 33714694467337c23bd8c2abd24de16d0ca5d02d
+      - name: Verify fixture regression helpers
+        run: |
+          python3 -m unittest discover -s tools -p test_prepare_android_registered_fixture.py -v
+          python3 -m unittest discover -s tools -p test_android_registered_source_e2e.py -v
+      - name: Prepare SDK (disposable API 34 AVD)
+        run: |
+          sdk_manager=$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          test -n "$sdk_manager"
+          (set +o pipefail; yes | "$sdk_manager" --licenses >/dev/null)
+          "$sdk_manager" 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          echo ANDROID_AVD_HOME="$RUNNER_TEMP/scope-avd" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/scope-avd"
+          ANDROID_AVD_HOME="$RUNNER_TEMP/scope-avd" "${sdk_manager%/*}/avdmanager" create avd -n scope -p "$RUNNER_TEMP/scope-avd/scope.avd" -k 'system-images;android-34;google_apis;x86_64' <<< no
+      - name: Build diagnostic-only actual Nexus APK with exact local CA domain
+        run: |
+          set -euo pipefail
+          # Host-only synthetic DNS and TCP server, no external download.
+          tlsdir="$RUNNER_TEMP/registered-tls"
+          mkdir -m 700 "$tlsdir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=DisposableScopeCA -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$tlsdir/ca.key" -out "$tlsdir/ca.pem" 2>/dev/null
+          for mode in GOOD WRONG_HOST ALTERNATE_LEAF; do
+            name=scope-fixture.test
+            if test "$mode" = WRONG_HOST; then name=wrong-fixture.test; fi
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout "$tlsdir/$mode.key" -out "$tlsdir/$mode.csr" 2>/dev/null
+            printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' "$name" > "$tlsdir/$mode.ext"
+            openssl x509 -req -days 1 -in "$tlsdir/$mode.csr" -CA "$tlsdir/ca.pem" -CAkey "$tlsdir/ca.key" -CAcreateserial -extfile "$tlsdir/$mode.ext" -out "$tlsdir/$mode.pem" 2>/dev/null
+          done
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=scope-fixture.test -addext 'subjectAltName=DNS:scope-fixture.test' -keyout "$tlsdir/UNTRUSTED.key" -out "$tlsdir/UNTRUSTED.pem" 2>/dev/null
+          tls_ca=$(openssl x509 -in "$tlsdir/ca.pem" -outform DER | base64 -w0)
+          leaf_pin=$(openssl x509 -in "$tlsdir/GOOD.pem" -outform DER | openssl dgst -sha256 -binary | base64 -w0)
+          alternate_pin=$(openssl x509 -in "$tlsdir/ALTERNATE_LEAF.pem" -outform DER | openssl dgst -sha256 -binary | base64 -w0)
+          test "$leaf_pin" != "$alternate_pin"
+          openssl verify -CAfile "$tlsdir/ca.pem" -purpose sslserver -verify_hostname scope-fixture.test "$tlsdir/GOOD.pem" "$tlsdir/ALTERNATE_LEAF.pem"
+          build="$RUNNER_TEMP/registered-build"
+          git worktree add --detach "$build" "$GITHUB_SHA"
+          python3 tools/prepare_android_registered_fixture.py --diagnostic-only --checkout "$build" --ca "$tlsdir/ca.pem"
+          git diff --exit-code -- android/AndroidManifest.xml android/res/xml/network_security_config.xml
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          export NEXUS_ANDROID_SIGNING=debug
+          "$build/tools/build-android.sh" x86_64
+          mv "$build/target/android/nexus-debug.apk" "$RUNNER_TEMP/registered-fixture.apk"
+          test ! -e "$build/target/android/nexus-debug.apk"
+          test ! -e "$build/target/android/nexus-release.apk"
+      - name: Build host fixture CLI and relay
+        run: |
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+      - name: Actual owner UI, registry, TLS and native private publication
+        run: |
+          set -euo pipefail
+          private=$(mktemp -d "$RUNNER_TEMP/registered-run.XXXXXX")
+          tlsdir="$RUNNER_TEMP/registered-tls"
+          host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$host"
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          adb="$ANDROID_HOME/platform-tools/adb"
+          sudo python3 -u tools/android_confirmation_scope_fixture.py --host "$host" --tls-dir "$tlsdir" --ready "$private/ready" > "$private/fixture.log" 2>&1 &
+          fixture_pid=$!
+          emulator_pid=
+          cleanup() {
+            if test -n "$emulator_pid"; then kill "$emulator_pid" 2>/dev/null || true; fi
+            sudo kill "$fixture_pid" 2>/dev/null || true
+            rm -rf "$private"
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 50); do test -s "$private/ready" && break; sleep .2; done
+          test -s "$private/ready"
+          read -r port tls_port bad_host_port untrusted_port alternate_leaf_port < <(cat "$private/ready"; echo)
+          accel=()
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          "$adb" start-server
+          "$ANDROID_HOME/emulator/emulator" -avd scope -port 5554 -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader -memory 2048 -cores 2 -dns-server "$host" "${accel[@]}" > "$private/emulator.log" 2>&1 &
+          emulator_pid=$!
+          deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= deadline )); then exit 1; fi
+            if boot=$(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) && test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          # Exercise real NetworkMonitor HTTP validation against the isolated host fixture.
+          # Never mark a network validated, disable validation, or alter admission rules.
+          "$adb" -s emulator-5554 shell svc data disable
+          "$adb" -s emulator-5554 shell svc wifi disable
+          "$adb" -s emulator-5554 shell settings put global captive_portal_mode 1
+          # Modular Android NetworkMonitor gets mUseHttps from DeviceConfig, not
+          # Settings.Global. Configure the intended real HTTP-only fixture before creating
+          # the new Wi-Fi NetworkMonitor; this does not disable validation or grant VALIDATED.
+          "$adb" -s emulator-5554 shell device_config put connectivity captive_portal_use_https 0
+          test "$("$adb" -s emulator-5554 shell device_config get connectivity captive_portal_use_https | tr -d '\r')" = 0
+          "$adb" -s emulator-5554 shell settings put global captive_portal_http_url "http://$host:$port/scope-validation"
+          "$adb" -s emulator-5554 shell settings put global private_dns_mode off
+          "$adb" -s emulator-5554 shell svc wifi enable
+          for i in $(seq 1 90); do grep -Fxq VALIDATION_FIXTURE_HTTP_204 "$private/fixture.log" && break; sleep 1; done
+          grep -Fxq VALIDATION_FIXTURE_HTTP_204 "$private/fixture.log" || { echo 'NOT_RUN: Android validation fixture not reached'; exit 1; }
+          leaf_pin=$(openssl x509 -in "$tlsdir/GOOD.pem" -outform DER | openssl dgst -sha256 -r | awk '{print $1}')
+          rc=0
+          python3 -u tools/android_registered_source_e2e.py --serial emulator-5554 --relay-host "$host" \
+            --adb "$adb" --sdk "$ANDROID_HOME" --apk "$RUNNER_TEMP/registered-fixture.apk" \
+            --bin target/release/nexus --android-bin "$RUNNER_TEMP/registered-build/target/android/x86_64/nexus" \
+            --relay-bin target/release/examples/local_relay --tls-port "$tls_port" --alternate-port "$alternate_leaf_port" \
+            --leaf-sha256 "$leaf_pin" --fixture-log "$private/fixture.log" --report target/registered-android/report.json \
+            > "$private/harness.log" 2>&1 || rc=$?
+          printf 'REGISTERED_SOURCE_FIXTURE_EXIT=%s\n' "$rc"
+          exit "$rc"
+      - name: Upload sanitized receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-source-confirmation-actual
+          path: target/registered-android/report.json
+          if-no-files-found: error
+      - name: Remove diagnostic APK, trust overlay and CA keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/registered-fixture.apk"
+          if test -d "$RUNNER_TEMP/registered-build"; then
+            git worktree remove --force "$RUNNER_TEMP/registered-build"
+          fi
+          rm -rf "$RUNNER_TEMP/registered-tls"
