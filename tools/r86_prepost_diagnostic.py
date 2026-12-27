@@ -42,6 +42,11 @@ def metrics(path):
     except (OSError,ValueError,TypeError,KeyError):
         return None
 
+def namespace_snapshot(root):
+    rc, raw = run(["sudo","ip","netns","list"],root,10)
+    if rc != 0: return None
+    return sorted(line.split()[0] for line in raw.splitlines() if line.split())
+
 def main():
     root=Path.cwd().resolve()
     temp=Path(os.environ["RUNNER_TEMP"])
@@ -89,17 +94,24 @@ def main():
                 side=row["side"]
                 if report_data["builds"].get(side,{}).get("status")!="PASS": continue
                 checkout=dirs[side]
+                before_ns=namespace_snapshot(root)
+                if before_ns is None:
+                    row.update(status="FAIL",cleanup_verified=False); save(); break
                 rec=work/("trial-"+str(row["index"])+".json")
-                rc,_=run(["sudo","python3","-u",str(checkout/"tools/multipath_check.py"),
+                rc,_=run(["sudo","timeout","--signal=TERM","--kill-after=10s","570s","python3","-u",str(checkout/"tools/multipath_check.py"),
                          "--bin",str(checkout/"target/release/nexus"),
                          "--relay-bin",str(checkout/"target/release/examples/local_relay"),
                          "--require","--delay-ms","20","--only","failover,redundancy,relay",
                          "--record",str(rec)],checkout,600)
                 evidence=metrics(rec)
-                passed=rc==0 and evidence is not None and evidence["alive"] and evidence["cut_max_pause_s"]<=THRESHOLD
-                row.update(status="PASS" if passed else "FAIL",exit=rc,metrics=evidence)
+                after_ns=namespace_snapshot(root)
+                clean=after_ns is not None and before_ns==after_ns
+                passed=rc==0 and clean and evidence is not None and evidence["alive"] and evidence["cut_max_pause_s"]<=THRESHOLD
+                row.update(status="PASS" if passed else "FAIL",exit=rc,metrics=evidence,cleanup_verified=clean)
                 print(json.dumps(row,sort_keys=True),flush=True)
                 save()
+                # A timed-out or contaminated fixture cannot be followed by a comparable trial.
+                if rc in (124,125,137) or not clean: break
         finally:
             for checkout in dirs.values():
                 run(["git","worktree","remove","--force",str(checkout)],root,90)
