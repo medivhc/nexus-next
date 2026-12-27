@@ -50,3 +50,19 @@ mismatch, parser differences on Cargo output, ignored targets, leftover global
 test state or test nondeterminism. A failed measurement does not authorize
 skipping any tests. For eventual production switch validate warm target and
 sccache behavior separately and preserve nightly full backstop.
+
+## 2026-12-27 worker fixture path boundary
+
+Run 52113698633 sim passed, while both real and pair reached the original
+worker suite and timed out starting its replacement daemon after the first
+local worker PASS. The runner temporary root plus nested diagnostic TMPDIR
+makes the replacement owner data/ctl.sock pathname 109 bytes (one-byte NUL
+required), exceeding Linux sockaddr_un.sun_path 108. The authority and original
+paths are 107 and 106 bytes, respectively. Actual daemon stderr was not retained;
+this arithmetic and identical failure points strongly support, but do not prove,
+the exact historical bind error. A short unique owner-private /tmp per group
+preserves fixture isolation, and is removed by TemporaryDirectory. It does not
+alter test commands, gates, timeouts, or original worker code. The worker-only
+smoke must pass native pathname boundary checks and all six original worker
+proof markers before repeating any full-shard comparison. No full comparison
+result is claimed from the failed run.

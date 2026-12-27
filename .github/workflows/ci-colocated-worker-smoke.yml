@@ -1,0 +1,68 @@
+name: Diagnostic colocated worker smoke
+on:
+  push:
+    branches: [diagnostic/ci-colocated-worker-smoke]
+permissions:
+  contents: read
+concurrency:
+  group: diagnostic-ci-colocated-worker-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/ci-colocated-worker-smoke' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Verify socket pathname boundary and worker receipts
+        run: |
+          set -euo pipefail
+          python3 -B tools/test_ci_colocated_pair.py
+          test -z "$(git status --porcelain --untracked-files=all)"
+          python3 -B - <<'PY'
+          import errno, os, socket, tempfile
+          from pathlib import Path
+          import sys
+          sys.path.insert(0,"tools")
+          with tempfile.TemporaryDirectory(prefix="nx-bound-",dir="/tmp") as tmp:
+              for size in (107,109):
+                  p=Path(tmp)/("x"*(size-len(os.fsencode(tmp))-1))
+                  assert len(os.fsencode(p))==size
+                  with socket.socket(socket.AF_UNIX) as s:
+                      try:
+                          s.bind(str(p))
+                      except OSError as e:
+                          assert size==109 and (e.errno in (None,errno.ENAMETOOLONG,errno.EINVAL)), "unexpected bind failure"
+                          print("LINUX_UNIX_PATH_109_REJECTED")
+                      else:
+                          assert size==107
+                          print("LINUX_UNIX_PATH_107_ACCEPTED")
+          PY
+          cargo build --locked --quiet -p nexus-cli --bin nexus
+          python3 -B - <<'PY'
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory(prefix="nxp-",dir="/tmp") as tmp:
+              log=Path(os.environ["RUNNER_TEMP"])/"worker-smoke.jsonl"
+              env=dict(os.environ,TMPDIR=tmp,PAIR_COMMAND_LOG=str(log))
+              subprocess.run(["python3","-B","tools/ci_colocated_pair.py","command","R261 真实本机 worker 回执","python3","tools/job_worker_e2e.py","--bin","target/debug/nexus"],env=env,check=True)
+              row=json.loads(log.read_text())
+              assert row["status"]==0 and len(row["worker_proofs"])==6
+              print("EXACT_SHORT_TMP_WORKER_PASS six proofs")
+          PY

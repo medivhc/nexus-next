@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -240,12 +241,14 @@ def run(group_names, dest):
         timings=dest.parent/(group+"-timings.jsonl")
         log=dest.parent/(group+"-last.log")
         require(not any(x.exists() for x in (cmdlog,timings,log)), "previous receipts present")
-        scratch=dest.parent/(group+"-tmp")
-        scratch.mkdir(mode=0o700)
-        env=dict(os.environ, TMPDIR=str(scratch), NEXUS_CI_GROUP=group,NEXUS_CI_PR_MODE="0",NEXUS_CI_LOG=str(log),
-                 NEXUS_CI_TIMINGS=str(timings),PAIR_COMMAND_LOG=str(cmdlog))
-        p=subprocess.run(["bash","-c",source,"tools/ci.sh"],cwd=ROOT,env=env)
-        require(p.returncode==0, "ci.sh failed")
+        # The worker fixture nests remote-owner/replacement/data/ctl.sock.
+        # RUNNER_TEMP/pair-measure/... crosses Linux sun_path (107 pathname bytes).
+        # Use a private, unique, short directory and clean it after each group.
+        with tempfile.TemporaryDirectory(prefix="nxp-", dir="/tmp") as scratch:
+            env=dict(os.environ, TMPDIR=scratch, NEXUS_CI_GROUP=group,NEXUS_CI_PR_MODE="0",NEXUS_CI_LOG=str(log),
+                     NEXUS_CI_TIMINGS=str(timings),PAIR_COMMAND_LOG=str(cmdlog))
+            p=subprocess.run(["bash","-c",source,"tools/ci.sh"],cwd=ROOT,env=env)
+            require(p.returncode==0, "ci.sh failed")
         rows=[json.loads(x) for x in cmdlog.read_text().splitlines()]
         times=[json.loads(x) for x in timings.read_text().splitlines()]
         report["groups"][group]=validate_group(group,rows,times)
