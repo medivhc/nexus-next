@@ -15,6 +15,8 @@ pub mod doctor;
 pub mod drive;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod source_authority;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod task_intent_store;
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;

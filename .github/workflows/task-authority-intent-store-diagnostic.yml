@@ -1,0 +1,59 @@
+name: Isolated Task Authority intent persistence diagnostic
+on:
+  push:
+    branches: [diagnostic/task-authority-intent-store-actual]
+    paths:
+      - '.github/workflows/task-authority-intent-store-diagnostic.yml'
+permissions:
+  contents: read
+jobs:
+  intent_store:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/task-authority-intent-store-actual' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact isolated source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git cat-file -p HEAD | grep '^parent ')" = "parent a7aaee1017ebcbeae7fe1475e6976ca9b49e71f6"
+          test "$(git rev-parse HEAD^)" = "a7aaee1017ebcbeae7fe1475e6976ca9b49e71f6"
+          test "$(git rev-parse HEAD:crates/nexus-core-proto/src/task_authority_client.rs)" = "2d7e8603a532e73f6fe97c5de2d972395358c848"
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = "fa8e6e116b4a640d1ee12a4e81ba55db0b0daf5e"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Exact core codec and receipt tests
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/task-intent-core.log"
+          cargo test --locked -p nexus-core-proto --lib task_authority_client::tests:: -- --format pretty --color never | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          for n in authority_offline_never_confirms_and_retry_reuses_frozen_request profile_switch_drops_late_receipt_without_rebinding mismatched_transport_or_receipt_identity_cannot_accept wrong_attempt_or_canceled_reply_is_not_a_submit_receipt codec_is_bounded_and_draft_cannot_dispatch_without_confirmation; do
+            test "$(grep -Fxc -- "test task_authority_client::tests::$n ... ok" "$log" || true)" = 1
+            printf 'EXACT_INTENT_CORE_PASS %s\n' "$n"
+          done
+      - name: Exact private persistent store tests
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/task-intent-store.log"
+          cargo test --locked -p nexus-cli --lib task_intent_store::tests:: -- --format pretty --color never | tee "$log"
+          test "$(grep -Ec '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+          for n in persisted_before_dispatch_and_restart_retries_same_key profile_switch_cannot_accept_or_rebind_late_response dispatch_not_exposed_when_staging_or_lock_fails no_overwrite_symlink_hardlink_or_copied_profile; do
+            test "$(grep -Fxc -- "test task_intent_store::tests::$n ... ok" "$log" || true)" = 1
+            printf 'EXACT_INTENT_STORE_PASS %s\n' "$n"
+          done
