@@ -19,6 +19,8 @@ pub mod source_authority;
 pub mod task_intent_store;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod task_owner_context;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod task_profile_activation;
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;
