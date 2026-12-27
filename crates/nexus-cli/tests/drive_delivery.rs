@@ -130,6 +130,82 @@ fn pinned_directory_delivery() {
     });
 }
 
+
+#[test]
+fn renamed_directory_content_reuses_verified_baseline_across_nodes() {
+    run_real(&["laptop", "anchor", "desktop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let output = dest.to_str().unwrap();
+        let sources = dir.path().join("sources.json");
+        let source_file = sources.to_str().unwrap();
+        let body = nexus_testkit::pseudo_random(256 * 1024, 73);
+        w.network("laptop", &["anchor", "desktop"]).await;
+        w.cli_ok("anchor", &["drive", "serve", "on"]).await;
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/old", "--exec"], &body).await.code, 0);
+        let pin1 = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v1"]).await["commit"].as_str().unwrap().to_owned();
+        assert_eq!(w.cli_ok("desktop", &["drive", "sync", "work"]).await["head"], pin1);
+        let hash = content(&w, &pin1, "work:/old").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let http_body = body.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let name = line.split_whitespace().nth(1).unwrap().to_owned();
+                while !line.is_empty() && line != "\r\n" {
+                    line.clear();
+                    stream.read_line(&mut line).await.unwrap();
+                }
+                tx.send(name).unwrap();
+                let mut stream = stream.into_inner();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", http_body.len()).as_bytes()).await.unwrap();
+                stream.write_all(&http_body).await.unwrap();
+            }
+        });
+        let http = |route: &str| json!({"kind":"http", "locator":format!("http://{endpoint}/{route}"), "content": &hash});
+        write_sources(&sources, json!({"old": [http("old")]}));
+        let first = w.cli_ok("desktop", &["drive", "deliver", "work:/", output, "--at", &pin1, "--sources", source_file]).await;
+        assert_eq!(first["transferred_bytes"], body.len() as u64);
+        assert_eq!(requests.try_recv().unwrap(), "/old");
+        assert_eq!(fs::read(dest.join("old")).unwrap(), body);
+        assert_ne!(fs::metadata(dest.join("old")).unwrap().permissions().mode() & 0o111, 0);
+
+        w.cli_ok("laptop", &["drive", "mv", "work:/old", "work:/moved"]).await;
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/copy"], &body).await.code, 0);
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/changed"], b"new").await.code, 0);
+        let pin2 = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v2"]).await["commit"].as_str().unwrap().to_owned();
+        assert_eq!(w.cli_ok("desktop", &["drive", "sync", "work"]).await["head"], pin2);
+        assert_eq!(content(&w, &pin2, "work:/moved").await, hash);
+        assert_eq!(content(&w, &pin2, "work:/copy").await, hash);
+        write_sources(&sources, json!({"moved": [http("unexpected-moved")], "copy": [http("unexpected-copy")]}));
+        let before = w.cli_ok("desktop", &["drive", "where", "work:/"]).await["local_bytes"].as_u64().unwrap();
+        let second = w.cli_ok("desktop", &["drive", "deliver", "work:/", output, "--at", &pin2, "--from", &pin1, "--sources", source_file]).await;
+        assert_eq!(second["transferred"], json!(["changed"]));
+        assert_eq!(second["transferred_bytes"], 3);
+        assert_eq!(second["reused"], json!(["copy", "moved"]));
+        assert!(requests.try_recv().is_err());
+        assert!(!dest.join("old").exists());
+        assert_eq!(fs::read(dest.join("moved")).unwrap(), body);
+        assert_eq!(fs::read(dest.join("copy")).unwrap(), body);
+        assert_eq!(fs::read(dest.join("changed")).unwrap(), b"new");
+        assert_ne!(fs::metadata(dest.join("moved")).unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(fs::metadata(dest.join("copy")).unwrap().permissions().mode() & 0o111, 0);
+        let after = w.cli_ok("desktop", &["drive", "where", "work:/"]).await["local_bytes"].as_u64().unwrap();
+        assert_eq!(after - before, 3, "only changed content should enter receiver CAS");
+        fs::write(dest.join("copy"), b"local edit").unwrap();
+        let retry = w.cli("desktop", &["drive", "deliver", "work:/", output, "--at", &pin2, "--from", &pin2]).await;
+        assert_ne!(retry.code, 0);
+        assert_eq!(fs::read(dest.join("copy")).unwrap(), b"local edit");
+        server.abort();
+    });
+}
+
 // covers: R272
 #[test]
 fn private_android_download_core() {
