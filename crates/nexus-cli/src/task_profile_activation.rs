@@ -2,6 +2,8 @@
 //! UI, Agent or Web entry. Trusted owner code must call reserve/deactivate at
 //! actual application lifecycle transitions, not when a worker callback arrives.
 use crate::task_owner_context::PinnedOwnerContext;
+use crate::task_intent_store::{IntentStore, PreparedSubmit};
+use nexus_core_proto::{NodeId, PublicKey, task_authority::{OwnerRequest, OwnerReply}};
 use nexus_core_proto::task_authority_client::{Profile, Session};
 use nix::fcntl::{Flock, FlockArg};
 use rustix::fs::{self as at, Mode, OFlags, RenameFlags};
@@ -68,7 +70,7 @@ impl Gate {
     fn valid(&self,e:&Arc<Epoch>)->bool { self.active.as_ref().is_some_and(|a|Arc::ptr_eq(a,e)) }
 }
 struct Manager { gate:Gate, bound:Option<Bound> }
-struct Bound { _profile:fs::File, session:Session, context:PinnedOwnerContext }
+struct Bound { _profile:fs::File, session:Session, context:Arc<PinnedOwnerContext> }
 static MANAGER:OnceLock<Mutex<Manager>>=OnceLock::new();
 fn manager()-> &'static Mutex<Manager> {
     MANAGER.get_or_init(||Mutex::new(Manager{gate:Gate{next:0,active:None},bound:None}))
@@ -76,6 +78,22 @@ fn manager()-> &'static Mutex<Manager> {
 /// Opaque pending ticket; dropped or stale ticket cannot publish a binding.
 pub(crate) struct Activation { epoch:Arc<Epoch>, profile:fs::File }
 pub(crate) struct Lease { epoch:Arc<Epoch> }
+
+/// An unexported durable reservation bound to the exact process-local activation.
+/// Request bytes cannot be obtained through this wrapper without checking the
+/// activation again. This is not an actual transport or authorization grant.
+pub(crate) struct ReservedSubmit {
+    epoch: Arc<Epoch>,
+    prepared: PreparedSubmit,
+}
+pub(crate) struct InFlightSubmit { reserved: ReservedSubmit }
+impl ReservedSubmit {
+    fn verify_epoch(&self, epoch: &Arc<Epoch>) -> io::Result<()> {
+        if !Arc::ptr_eq(&self.epoch, epoch) { return Err(denied()); }
+        Ok(())
+    }
+}
+
 
 /// Call synchronously under actual owner lifecycle. A late async result must
 /// finish this already-reserved ticket, never reserve one on callback.
@@ -100,16 +118,72 @@ impl Activation {
         let mut m=manager().lock().map_err(|_|denied())?;
         if !m.gate.valid(&self.epoch) || m.bound.is_some() {return Err(denied());}
         let session=Session{profile:Profile{id,root:initial.root(),owner:initial.owner()},generation:self.epoch.generation};
-        m.bound=Some(Bound{_profile:self.profile,session,context});
+        m.bound=Some(Bound{_profile:self.profile,session,context:Arc::new(context)});
         Ok(Lease{epoch:self.epoch})
     }
 }
 impl Lease {
+
+    // Snapshot the pinned context under the gate, release it for I/O, then
+    // reacquire the gate before any durable mutation or request handoff.
+    // Daemon boot/roster checks are a prerequisite, NOT atomic authorization
+    // of a later RPC; the eventual Owner V2 must enforce these itself.
+    async fn check_daemon(&self) -> io::Result<()> {
+        let context = {
+            let m = manager().lock().map_err(|_| denied())?;
+            if !m.gate.valid(&self.epoch) { return Err(denied()); }
+            m.bound.as_ref().ok_or_else(denied)?.context.clone()
+        };
+        context.current().await
+    }
+
+    /// Reconciliation uses only the original persisted intent ID. The caller
+    /// cannot substitute a new authority, target, input, or idempotency key.
+    pub(crate) async fn reserve_submit(&self, intent_id: &str, confirmed: bool) -> io::Result<ReservedSubmit> {
+        self.check_daemon().await?;
+        self.with_current(|profile, session, _| {
+            let prepared = IntentStore::open(profile)?.prepare(intent_id, session, confirmed)?;
+            Ok(ReservedSubmit { epoch: self.epoch.clone(), prepared })
+        })
+    }
+
+    /// Only for the future local authenticated transport adapter. The callback
+    /// must initiate the actual send synchronously, not queue or return a request
+    /// for later use. No network await, lifecycle reentry, or user callback here.
+    /// A successful handoff is NOT a remote receipt. Owner V2 is still missing;
+    /// do not connect this method to Owner V1 or expose it to UI/API callers.
+    pub(crate) async fn with_reserved_request(&self, reserved: ReservedSubmit,
+        initiate: impl FnOnce(PublicKey, NodeId, OwnerRequest) -> io::Result<()>) -> io::Result<InFlightSubmit> {
+        reserved.verify_epoch(&self.epoch)?;
+        self.check_daemon().await?;
+        self.with_current(|_, _, _| {
+            reserved.verify_epoch(&self.epoch)?;
+            initiate(reserved.prepared.root(), reserved.prepared.authority(), reserved.prepared.request())?;
+            Ok(InFlightSubmit { reserved })
+        })
+    }
+
+    /// Only the future root-pinned native Owner V2 adapter can supply these
+    /// authenticated values. Receipt persistence is inside the same activation
+    /// gate; no successful return if the task stayed Unconfirmed. A changed
+    /// daemon or retired activation conservatively leaves Unconfirmed.
+    pub(crate) async fn accept_submit(&self, in_flight: InFlightSubmit,
+        authenticated_root: PublicKey, authenticated_authority: NodeId,
+        reply: Option<OwnerReply>) -> io::Result<String> {
+        let reserved = in_flight.reserved;
+        reserved.verify_epoch(&self.epoch)?;
+        self.check_daemon().await?;
+        self.with_current(|profile, session, _| {
+            reserved.verify_epoch(&self.epoch)?;
+            IntentStore::open(profile)?.accept(reserved.prepared, session,
+                authenticated_root, authenticated_authority, reply)
+        })
+    }
     /// Internal synchronous critical section for future prepare/receipt adapter.
     /// No await or network I/O inside closure. Transport must independently
     /// pin/recheck the daemon and bind actual send initiation under this gate;
     /// an opaque Lease alone is NOT authorization for later network dispatch.
-    pub(crate) fn with_current<T>(&self, f:impl FnOnce(&fs::File,Session,&PinnedOwnerContext)->io::Result<T>)->io::Result<T> {
+    fn with_current<T>(&self, f:impl FnOnce(&fs::File,Session,&PinnedOwnerContext)->io::Result<T>)->io::Result<T> {
         let m=manager().lock().map_err(|_|denied())?;
         if !m.gate.valid(&self.epoch) {return Err(denied());}
         let b=m.bound.as_ref().ok_or_else(denied)?;
@@ -127,6 +201,36 @@ mod tests {
         assert_ne!(a.generation,again.generation);
         g.active=None; assert!(!g.valid(&again));
         g.next=u64::MAX; assert!(g.reserve().is_err() && g.active.is_none());
+    }
+
+    #[test]
+    fn durable_reservation_cannot_be_rebound_to_new_opaque_epoch() {
+        use nexus_core_proto::{job::DEFAULT_TTL_MS, task_authority_client::Intent};
+        let a = tempfile::tempdir().unwrap();
+        let profile = dir(a.path());
+        let store = IntentStore::open(&profile).unwrap();
+        let identity = Profile { id: [1;32], root: PublicKey([2;32]), owner: NodeId([3;32]) };
+        let intent = Intent::new(identity, NodeId([4;32]), NodeId([5;32]),
+            "fixed-key".into(), b"echo".to_vec(), DEFAULT_TTL_MS).unwrap();
+        let id = "a".repeat(64);
+        store.create(&id, identity, &intent).unwrap();
+        let mut gate = Gate { next:0, active:None };
+        let old = gate.reserve().unwrap();
+        let prepared = store.prepare(&id, Session { profile:identity, generation:old.generation }, true).unwrap();
+        let reserved = ReservedSubmit { epoch:old.clone(), prepared };
+        assert!(reserved.verify_epoch(&old).is_ok());
+        assert!(store.load(&id, identity).unwrap().is_unconfirmed());
+        let request = reserved.prepared.request();
+        let new = gate.reserve().unwrap();
+        assert!(!gate.valid(&old));
+        assert!(reserved.verify_epoch(&new).is_err());
+        // Same numeric generation is not sufficient (e.g. process restart).
+        assert!(reserved.verify_epoch(&Arc::new(Epoch { generation:old.generation })).is_err());
+        let retry = store.prepare(&id, Session { profile:identity, generation:new.generation }, true).unwrap();
+        assert_eq!(retry.request(), request);
+        assert!(store.accept(retry, Session { profile:identity, generation:new.generation },
+            identity.root, NodeId([4;32]), None).is_err());
+        assert!(store.load(&id, identity).unwrap().is_unconfirmed());
     }
     fn dir(p:&std::path::Path)->fs::File {
         fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();

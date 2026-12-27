@@ -18,11 +18,18 @@ sessions with explicit private profile path do not assert an Android app active
 selection; they must independently pin context and never masquerade as app
 lifecycle leases.
 
-The closure guard is internal and synchronous; future prepare, actual transport
-initiation and receipt persistence must be bound at lifecycle serialization
-points. Never hold it across network awaits. Independently verify daemon context
+The closure guard is private and synchronous. The local reservation adapter now
+checks the pinned daemon context before reservation and retains the opaque epoch
+with the synced Unconfirmed intent. A one-shot handoff consumes the reservation;
+only a resulting in-flight token can reach the receipt seam, which requires a
+fresh context check and the same opaque epoch before persisting the receipt.
+A rejected handoff or receipt leaves the original intent available for explicit
+same-ID reconciliation. Actual transport initiation must still be connected at
+the lifecycle serialization point. Never hold it across network awaits. Independently verify daemon context
 before transport and on response; reject a changed boot/root/roster or stale
-lease; return Unconfirmed rather than fabricate success. This module intentionally
-has no callers, no native dispatch, no UI/wire changes. Real app owner hook and
+lease; return Unconfirmed rather than fabricate success. This module intentionally has no callers, no native dispatch, no UI/wire
+changes. The handoff callback is a trusted internal contract, not a sandbox;
+it must not queue a delayed send, and the daemon must atomically verify the
+pinned context with the eventual Owner V2 operation. Real app owner hook and
 transport/receipt adapter plus Android actual lifecycle acceptance are still
 needed. Same-euid native code is trusted, not sandboxed by this mechanism.
