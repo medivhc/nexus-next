@@ -484,3 +484,68 @@ async fn tun_flow_distinguishes_dns_failure_from_unattributed_application() {
     assert!(!records[1].target.contains(requested));
     assert!(records.iter().all(|f| f.path_kind.is_none()));
 }
+
+/// R102 出口去重集成：同一条 ExitDatagram 流内背靠背的双份同载荷，假出口
+/// socket 只收到一份；不同载荷照常发；回程方向有意不去重（后续项），
+/// 外部服务器回的双份同载荷原样送回。
+#[tokio::test]
+async fn exit_datagram_dedup_sends_duplicate_payload_once() {
+    // covers: R102
+    let exit = Node::new(TestTransport::default(), TestSystem(Rc::default()), "exit").unwrap();
+    let public_addr = SocketAddr::from(([192, 0, 2, 10], 443));
+    let (public, public_peer) = datagram_pair();
+    exit.system
+        .0
+        .udp_targets
+        .borrow_mut()
+        .insert(public_addr, public_peer);
+    let target = Target::parse("192.0.2.10:443").unwrap();
+    let (mut client, stream) = tokio::io::duplex(8192);
+
+    async fn write_frame(client: &mut DuplexStream, payload: &[u8]) {
+        client
+            .write_all(&(payload.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(payload).await.unwrap();
+    }
+    async fn read_frame(client: &mut DuplexStream) -> Vec<u8> {
+        let mut len = [0; 2];
+        client.read_exact(&mut len).await.unwrap();
+        let mut payload = vec![0; u16::from_be_bytes(len) as usize];
+        client.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    let serve = exit.serve_exit_datagram(stream, target);
+    let drive = async {
+        assert!(matches!(
+            read_response(&mut client).await.unwrap(),
+            Response::Ok
+        ));
+        // 双份同载荷背靠背（pcap 观测形态）+ 一份不同载荷。
+        write_frame(&mut client, &[7; 200]).await;
+        write_frame(&mut client, &[7; 200]).await;
+        write_frame(&mut client, b"different").await;
+        // 假出口 socket 只收到一份双份载荷，不同载荷照常到达。
+        let mut packet = vec![0; 1500];
+        let n = public.recv(&mut packet).await.unwrap();
+        assert_eq!(&packet[..n], &[7; 200]);
+        let n = public.recv(&mut packet).await.unwrap();
+        assert_eq!(&packet[..n], b"different");
+        // 回程不去重：外部服务器回双份同载荷，两份都送回应用。
+        public.send(b"reply").await.unwrap();
+        public.send(b"reply").await.unwrap();
+        assert_eq!(read_frame(&mut client).await, b"reply");
+        assert_eq!(read_frame(&mut client).await, b"reply");
+        client.shutdown().await.unwrap();
+        // 流结束后出口 socket 被释放：再收只会得到关闭错误，证明没有第三份
+        // 载荷被发往外部服务器。
+        assert!(public.recv(&mut packet).await.is_err());
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, drive);
+    })
+    .await
+    .unwrap();
+}
