@@ -241,27 +241,54 @@ public final class ScopeProbe extends Instrumentation {
                         require(dir.list() != null && dir.list().length == 1, "HTTP temporary files leaked");
                     }
                     // Independent TLS trust store contains only the disposable fixture CA.
-                    // The negative servers present either the wrong hostname or an untrusted leaf.
+                    // The negative servers present the wrong hostname, an untrusted leaf,
+                    // or a second CA-valid leaf for the exact same hostname.
                     SSLContext tls = fixtureTls();
+                    byte[] leafPin = android.util.Base64.decode(args.getString("tlsLeafSha256"), android.util.Base64.NO_WRAP);
+                    require(leafPin.length == 32, "invalid fixture leaf pin");
                     int tlsPort = Integer.parseInt(args.getString("tlsPort"));
                     for (String option : new String[]{"wrongHostPort", "untrustedPort"}) {
                         int badPort = Integer.parseInt(args.getString(option));
                         File rejected = new File(dir, option + ".bin");
                         try {
                             PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, badPort, badPort,
-                                    rejected, bytes.length, digest, 'P', null, tls);
+                                    rejected, bytes.length, digest, 'P', null, tls, leafPin);
                             throw new AssertionError("invalid TLS identity accepted: " + option);
                         } catch (SSLHandshakeException expected) { /* authenticated handshake rejected */ }
                         require(!rejected.exists(), "invalid TLS identity published");
                     }
+                    int alternatePort = Integer.parseInt(args.getString("alternateLeafPort"));
+                    File alternate = new File(dir, "tls-alternate-leaf.bin");
+                    try {
+                        PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, alternatePort, alternatePort,
+                                alternate, bytes.length, digest, 'P', null, tls, leafPin);
+                        throw new AssertionError("CA-valid same-host alternate leaf accepted");
+                    } catch (IOException expected) {
+                        require("fixture TLS leaf fingerprint mismatch".equals(expected.getMessage()),
+                                "alternate leaf did not reach post-handshake pin check: " + expected);
+                    }
+                    require(!alternate.exists(), "alternate TLS leaf published");
+                    require(dir.list() != null && dir.list().length == 1, "alternate leaf temporary leaked");
+                    result.putString("pinned_leaf", "PASS: CA-valid same-host alternate leaf denied before HTTP or publication");
+                    for (byte[] badPin : new byte[][]{null, new byte[31]}) {
+                        File rejected = new File(dir, "tls-invalid-pin.bin");
+                        try {
+                            PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, tlsPort, tlsPort,
+                                    rejected, bytes.length, digest, 'P', null, tls, badPin);
+                            throw new AssertionError("missing or malformed TLS pin accepted");
+                        } catch (IOException expected) {
+                            require("fixture admission denied".equals(expected.getMessage()), "wrong pin admission failure");
+                        }
+                        require(!rejected.exists(), "malformed pin published");
+                    }
                     File secureGood = new File(dir, "tls-good.bin");
                     PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, tlsPort, tlsPort,
-                            secureGood, bytes.length, digest, 'P', null, tls);
+                            secureGood, bytes.length, digest, 'P', null, tls, leafPin);
                     require(Arrays.equals(Files.readAllBytes(secureGood.toPath()), bytes), "TLS pinned bytes mismatch");
                     Files.delete(secureGood.toPath());
                     try {
                         PinnedFixtureDelivery.deliver(scope, selected, "fixture", hostname, tlsPort, tlsPort,
-                                corrupt, bytes.length, digest, 'C', null, tls);
+                                corrupt, bytes.length, digest, 'C', null, tls, leafPin);
                         throw new AssertionError("TLS corrupt body published");
                     } catch (IOException expected) { require("fixture hash mismatch".equals(expected.getMessage()), "unexpected TLS corrupt result: " + expected); }
                     require(!corrupt.exists(), "TLS corrupt file visible");
@@ -277,7 +304,7 @@ public final class ScopeProbe extends Instrumentation {
                                     while (in.read() != -1) {}
                                 }
                             }
-                        }, tls);
+                        }, tls, leafPin);
                         throw new AssertionError("interrupted fixture published");
                     } catch (IOException expected) {
                         require(partialReceived[0], "loss fixture never received bytes: " + expected);

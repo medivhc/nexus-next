@@ -52,10 +52,13 @@ class TCP(socketserver.BaseRequestHandler):
             print("TLS_ATTEMPT_" + mode, flush=True)
             try:
                 self.request = self.server.tls_context.wrap_socket(self.request, server_side=True)
+                print("TLS_HANDSHAKE_" + mode, flush=True)
             except (ssl.SSLError, OSError):
                 print("TLS_REJECT_" + mode, flush=True)
                 return
         operation = self.request.recv(1)
+        if mode:
+            print(("TLS_APP_BYTES_" if operation else "TLS_NO_APP_BYTES_") + mode, flush=True)
         if operation == b"G":
             # Android NetworkMonitor must really reach this endpoint. A bounded
             # request parser serves only this test path; no public DNS forwarding.
@@ -127,7 +130,7 @@ with socketserver.ThreadingUDPServer((args.host, 53), DNS) as dns, \
     threading.Thread(target=dns.serve_forever, daemon=True).start()
     # Host process runs with elevated bind privilege; keep the ready file readable.
     tls_servers = []
-    for mode in ("GOOD", "WRONG_HOST", "UNTRUSTED"):
+    for mode in ("GOOD", "WRONG_HOST", "UNTRUSTED", "ALTERNATE_LEAF"):
         server = socketserver.ThreadingTCPServer((args.host, 0), TCP)
         server.tls_mode = mode
         server.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
