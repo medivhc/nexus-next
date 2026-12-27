@@ -53,9 +53,11 @@ public final class RegisteredLifecycleProbe extends Instrumentation {
         throw new IOException("lifecycle deadline");
     }
     private void startRuntime(final String profile) throws Exception {
+        // MainActivity is singleTop; only initial creation auto-starts Automation.
+        // NEW_TASK|CLEAR_TASK recreates the Activity, not the process or instrumentation.
         try (java.io.InputStream stream = new ParcelFileDescriptor.AutoCloseInputStream(
                 getUiAutomation().executeShellCommand(
-                    "am start -n link.bewith.nexus/.Automation --es name lifecycle-fixture --es relay disabled --ez discovery false --es rendezvous disabled"))) {
+                    "am start -W -f 0x10008000 -n link.bewith.nexus/.Automation --es name lifecycle-fixture --es relay disabled --ez discovery false --es rendezvous disabled"))) {
             while (stream.read() != -1) { }
         }
         waitFor(new Condition() {
@@ -112,23 +114,29 @@ public final class RegisteredLifecycleProbe extends Instrumentation {
             require(first!=null && OWNER.isCurrent(e1));
             b.putString("actual_runtime_owner","PASS");
 
-            stage="stop-restart";
+            stage="restart-stop";
             stopRuntime(ctx,e1);
+            stage="restart-start";
             startRuntime(a.profile.id);
             NexusVpnService second=service();
             RegisteredWorkspaceLifecycle.Epoch e2=epoch();
             require(second!=first && e2!=e1 && !OWNER.isCurrent(e1) && OWNER.isCurrent(e2));
             b.putString("restart_epoch","PASS");
 
-            stage="switch-away-back";
+            stage="away-stop";
             stopRuntime(ctx,e2);
+            stage="away-select";
             select(ctx,profiles,a.profile.id,other.id);
+            stage="away-start";
             startRuntime(other.id);
             NexusVpnService third=service();
             RegisteredWorkspaceLifecycle.Epoch e3=epoch();
             require(third!=second && e3!=e2 && OWNER.isCurrent(e3) && !OWNER.isCurrent(e2));
+            stage="back-stop";
             stopRuntime(ctx,e3);
+            stage="back-select";
             select(ctx,profiles,other.id,a.profile.id);
+            stage="back-start";
             startRuntime(a.profile.id);
             NexusVpnService fourth=service();
             RegisteredWorkspaceLifecycle.Epoch e4=epoch();
@@ -142,12 +150,19 @@ public final class RegisteredLifecycleProbe extends Instrumentation {
             require(profiles.bindRegisteredRuntime(first,a)==null
                     && profiles.bindRegisteredRuntime(third,a)==null && OWNER.isCurrent(e4));
             b.putString("stale_owner_denial","PASS");
+            stage="final-stop";
             stopRuntime(ctx,e4);
             b.putString("lifecycle_probe","PASS");
             code=Activity.RESULT_OK;
         } catch(Throwable t) {
             b.putString("lifecycle_probe","FAIL");
             b.putString("failure_step",stage);
+            // Fixed booleans only, never exception text, profile names or logs.
+            try { b.putString("state_service", service()!=null ? "YES":"NO"); } catch(Throwable ignored) { }
+            try { b.putString("state_native", alive() ? "YES":"NO"); } catch(Throwable ignored) { }
+            try { b.putString("state_stopped", NexusVpnService.backupRuntimeStopped() ? "YES":"NO"); } catch(Throwable ignored) { }
+            try { b.putString("state_owner", ownerService()!=null ? "YES":"NO"); } catch(Throwable ignored) { }
+            try { b.putString("state_epoch", OWNER.isCurrent(epoch()) ? "YES":"NO"); } catch(Throwable ignored) { }
         } finally { finish(code,b); }
     }
 }

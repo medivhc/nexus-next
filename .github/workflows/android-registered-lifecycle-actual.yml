@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD:tools/android-lifecycle-probe/RegisteredLifecycleProbe.java)" = bce7d5dd207d127ce8ca49d8128283527a64eb7e
+          test "$(git rev-parse HEAD:tools/android-lifecycle-probe/RegisteredLifecycleProbe.java)" = 69d3f4366d399770e7a5f3e442460250cff2bc8c
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 4b1b7eab84578b67ec4cf76a74994442de62f2ad
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusVpnService.java)" = 3a2634b62bdbc1afaa8f543132eefe316cdc47d0
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NetworkProfiles.java)" = b6ddf09682063d96365ac8b78fa53edc787ea19c
@@ -92,6 +92,14 @@ jobs:
           from pathlib import Path
           import sys
           lines=Path(sys.argv[1]).read_text().splitlines()
+          # Print only exact allowlisted state/stage values, even if later assertions fail.
+          for stage in ("initial","restart-stop","restart-start","away-stop","away-select","away-start","back-stop","back-select","back-start","stale-callback","final-stop"):
+              marker="INSTRUMENTATION_RESULT: failure_step="+stage
+              if lines.count(marker)==1: print(marker)
+          for key in ("state_service","state_native","state_stopped","state_owner","state_epoch"):
+              for value in ("YES","NO"):
+                  marker="INSTRUMENTATION_RESULT: "+key+"="+value
+                  if lines.count(marker)==1: print(marker)
           for key in ("actual_runtime_owner","restart_epoch","profile_aba","stale_owner_denial","lifecycle_probe"):
               marker="INSTRUMENTATION_RESULT: "+key+"=PASS"
               assert lines.count(marker)==1, key
