@@ -206,6 +206,8 @@ class Net:
         if self.args.r57_diagnostic:
             env["NEXUS_R57_DIAG"] = "1"
             env["NEXUS_LOG"] = "noq::connection=debug,nexus_r57=trace"
+        if self.args.r86_diagnostic:
+            env["NEXUS_LOG"] = "iroh::socket::remote_map::remote_state=debug,iroh::_events::qnt=debug,iroh::_events::path=debug"
         return env
 
     def start(self, node):
@@ -301,6 +303,54 @@ class Net:
                     trace = r57_pto_trace([], conn, cut_us, ended_us)
                 print(f"{label} {node} bounded PTO trace: " + json.dumps(trace))
 
+    def r86_recovery_evidence(self):
+        """Diagnostic-only, after the original recovery assertion has already failed."""
+        for node in ("laptop", "home"):
+            rules = sh("ip", "netns", "exec", self.ns[node], "iptables", "-S", check=False)
+            print(f"R86 {node} fixture filter exit={rules.returncode}: " + json.dumps(rules.stdout.splitlines()[:32]))
+            # Only fixed NAT/path diagnostic messages from synthetic fixture nodes.
+            needles = ("triggering holepunching", "not holepunching", "failed to initiate NAT traversal",
+                       "failed to get nat candidate addresses", "_events::qnt::init",
+                       "_events::path::abandoned", "_events::path::open")
+            try:
+                with open(os.path.join(self.tmp, node, "daemon.log"), encoding="utf-8", errors="replace") as log:
+                    rows = []
+                    for line in log:
+                        if any(n in line for n in needles):
+                            rows.append(line.strip()[:1000])
+                            rows = rows[-64:]
+                print(f"R86 {node} bounded traversal trace: " + json.dumps(rows))
+            except OSError:
+                print(f"R86 {node} traversal trace NOT_CAPTURED")
+        # Verify actual kernel UDP round-trip per veth, independent of overlay.
+        # Separate ephemeral ports, fixed synthetic marker, bounded lifetime.
+        for link, (net, _, _) in self.links.items():
+            server = subprocess.Popen(["ip", "netns", "exec", self.ns["home"], "python3", "-u", "-c",
+                "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3); "
+                "s.bind(('" + net + ".2',0)); print(s.getsockname()[1],flush=True); "
+                "d,a=s.recvfrom(64); s.sendto(d,a)"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            status = "NOT_CAPTURED"
+            try:
+                # Startup is isolated Python; poll stdout with explicit deadline.
+                import select
+                if select.select([server.stdout], [], [], 3)[0]:
+                    port = int(server.stdout.readline().strip())
+                    client = subprocess.run(["ip", "netns", "exec", self.ns["laptop"], "python3", "-c",
+                        "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+                        "s.bind(('" + net + ".1',0)); s.settimeout(2); "
+                        "s.sendto(b'R86-fixture',('" + net + ".2'," + str(port) + ")); "
+                        "assert s.recvfrom(64)==(b'R86-fixture',('" + net + ".2'," + str(port) + "))"],
+                        capture_output=True, timeout=4)
+                    status = "PASS" if client.returncode == 0 and server.wait(timeout=4)==0 else "FAIL"
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                status = "FAIL"
+            finally:
+                if server.poll() is None:
+                    server.kill()
+                    server.wait(timeout=5)
+                server.stdout.close()
+            print(f"R86 kernel UDP {link}: {status}")
+
     def bytes(self, link):
         _, va, _ = self.links[link]
         st = sh("ip", "netns", "exec", self.ns["laptop"], "cat", f"/sys/class/net/{va}/statistics/rx_bytes",
@@ -380,6 +430,7 @@ def main():
     ap.add_argument("--bulk-ratio", type=float, default=1.7, help="两条链路时批量吞吐至少是只有一条时的几倍（R85）")
     ap.add_argument("--bulk-mb", type=float, default=16, help="批量检查取的文件大小（MB）")
     ap.add_argument("--only", default="failover,redundancy,relay,metered,bulk", help="只做这些检查（逗号分隔）")
+    ap.add_argument("--r86-diagnostic", action="store_true", help="opt-in traversal and kernel UDP evidence after relay recovery failure")
     ap.add_argument("--r57-diagnostic", action="store_true", help="opt-in bounded exec/PTO evidence on failure; enables fixture relay")
     ap.add_argument("--r57-first-cut", choices=["link1", "link2"], help="explicit first cut in diagnostic runs only")
     ap.add_argument("--delay-ms", type=float, default=0, help="两条链路的往返延迟（毫秒，需要 netem；没有时跳过）")
@@ -621,6 +672,8 @@ def main():
             if links != ["link1", "link2"]:
                 failures.append(f"UDP 恢复 20 秒后直连路径只经过 {links}")
                 n.report_recovery_paths(restored_paths)
+                if args.r86_diagnostic:
+                    n.r86_recovery_evidence()
             time.sleep(2)
             mbit2, via_relay2 = fetch_relay("after-relay.bin")
             share = via_relay2 / size
