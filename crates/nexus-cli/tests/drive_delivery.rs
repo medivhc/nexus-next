@@ -390,11 +390,11 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
     }
     struct Source<'a> {
         job: &'a str, pin: &'a str, mode: &'a str, opens: Cell<usize>, checks: Cell<usize>,
-        revoked: Mutex<bool>, identity: PrivateSourceIdentity,
+        revoked: Mutex<bool>, identity: PrivateSourceIdentity, deadline: std::time::Instant,
     }
     impl<'a> Source<'a> {
         fn new(job: &'a str, pin: &'a str, mode: &'a str) -> Self {
-            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), revoked: Mutex::new(false), identity: PrivateSourceIdentity::new("fixture-source", 1).unwrap() }
+            Self { job, pin, mode, opens: Cell::new(0), checks: Cell::new(0), revoked: Mutex::new(false), identity: PrivateSourceIdentity::new("fixture-source", 1).unwrap(), deadline: std::time::Instant::now() + std::time::Duration::from_secs(300) }
         }
         fn check_request(&self, req: &PrivateSourceRequest<'_>) {
             assert_eq!(req.job, self.job);
@@ -406,6 +406,7 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
     }
     impl PrivateStreamSource for Source<'_> {
         fn identity(&self) -> &PrivateSourceIdentity { &self.identity }
+        fn publication_deadline(&self) -> std::time::Instant { self.deadline }
         type Reader = io::Cursor<Vec<u8>>;
         type PublicationGuard<'a> = MutexGuard<'a, bool> where Self: 'a;
         fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
