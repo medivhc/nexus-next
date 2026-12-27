@@ -1,0 +1,97 @@
+name: UDP egress frame identity differential diagnostic
+on:
+  push:
+    branches: [test/udp-egress-identity-differential]
+    paths: ['.github/workflows/udp-egress-identity-differential.yml']
+permissions:
+  contents: read
+jobs:
+  differential:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/test/udp-egress-identity-differential' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact candidate ancestry and fixture scope
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 89915911f67957b8dab7deb2c829f9a2555b036c
+          test "$(git rev-parse HEAD^^)" = 457b9e32a01145e3d9cd9b124e79a9e912a2cd7a
+          test "$(git rev-list --parents -n1 HEAD | wc -w)" = 2
+          test "$(git rev-list --parents -n1 HEAD^ | wc -w)" = 2
+          expected=$(printf '%s\n' .github/workflows/udp-egress-identity-differential.yml docs/design/udp-egress-frame-identity-differential.md tools/udp_egress_identity_netns.py)
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          sudo test -c /dev/net/tun
+          command -v ip
+          command -v tc
+          python3 -B -c "import ast; ast.parse(open('tools/udp_egress_identity_netns.py').read())"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile exact baseline and candidate (same runner)
+        run: |
+          set -euo pipefail
+          baseline_target="$RUNNER_TEMP/udp-baseline-target"
+          candidate_target="$RUNNER_TEMP/udp-candidate-target"
+          for path in "$baseline_target" "$candidate_target" "$RUNNER_TEMP/nexus-baseline" "$RUNNER_TEMP/nexus-candidate" "$RUNNER_TEMP/relay-baseline"; do
+            test ! -e "$path" && test ! -L "$path" || exit 1
+          done
+          git checkout --detach 457b9e32a01145e3d9cd9b124e79a9e912a2cd7a
+          test "$(git rev-parse HEAD)" = 457b9e32a01145e3d9cd9b124e79a9e912a2cd7a
+          CARGO_TARGET_DIR="$baseline_target" cargo build --release --locked -p nexus-cli --bin nexus
+          CARGO_TARGET_DIR="$baseline_target" cargo build --release --locked -p nexus-fabric-iroh --example local_relay
+          install -m 700 "$baseline_target/release/nexus" "$RUNNER_TEMP/nexus-baseline"
+          install -m 700 "$baseline_target/release/examples/local_relay" "$RUNNER_TEMP/relay-baseline"
+          CARGO_TARGET_DIR="$baseline_target" cargo clean
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          CARGO_TARGET_DIR="$candidate_target" cargo build --release --locked -p nexus-cli --bin nexus
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          install -m 700 "$candidate_target/release/nexus" "$RUNNER_TEMP/nexus-candidate"
+          sha256sum "$RUNNER_TEMP/nexus-baseline" "$RUNNER_TEMP/nexus-candidate" "$RUNNER_TEMP/relay-baseline"
+          test "$(sha256sum "$RUNNER_TEMP/nexus-baseline" | cut -d ' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/nexus-candidate" | cut -d ' ' -f1)"
+          CARGO_TARGET_DIR="$candidate_target" cargo clean
+      - name: Exact runtime frame regression
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/udp-candidate-test-target" && test ! -L "$RUNNER_TEMP/udp-candidate-test-target" || exit 1
+          CARGO_TARGET_DIR="$RUNNER_TEMP/udp-candidate-test-target" cargo test --locked -p nexus-runtime exit_datagram_preserves_distinct_equal_frames -- --nocapture 2>&1 | tee "$RUNNER_TEMP/udp-frame-test.log"
+          test "$(grep -Ec '^test .*exit_datagram_preserves_distinct_equal_frames \.\.\. ok$' "$RUNNER_TEMP/udp-frame-test.log")" = 1
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/udp-frame-test.log")" = 1
+      - name: Same fixture controls for old/new and both mixed roles
+        run: |
+          set -euo pipefail
+          for pair in baseline:baseline candidate:candidate baseline:candidate candidate:baseline; do
+            exit_name=${pair%:*}
+            client_name=${pair#*:}
+            sudo timeout -k 15s 360s python3 -B tools/udp_egress_identity_netns.py --bin "$RUNNER_TEMP/nexus-$exit_name" --client-bin "$RUNNER_TEMP/nexus-$client_name" --relay-bin "$RUNNER_TEMP/relay-baseline" --inject-duplicate | tee "$RUNNER_TEMP/udp-$exit_name-$client_name.jsonl"
+          done
+      - name: Verify complete differential receipts
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          names=['distinct_payload_control','same_payload_after_ack_control','distinct_equal_two_paths','single_ingress_link_duplicate_configured']
+          for exit_name,client_name in [('baseline','baseline'),('candidate','candidate'),('baseline','candidate'),('candidate','baseline')]:
+              rows=[json.loads(line) for line in (root/f'udp-{exit_name}-{client_name}.jsonl').read_text().splitlines()]
+              assert len(rows)==5 and rows[-1]=={'cleanup_verified':True}
+              cases=rows[:4]
+              assert [x['case'] for x in cases]==names
+              assert all(x['status']=='OBSERVED' and x['authorized_exit'] and x['extra_egress']==0 for x in cases)
+              distinct,slow,fast,netem=cases
+              assert distinct['egress_counts']['distinct1']==distinct['egress_counts']['distinct2']==1 and distinct['source_replies']['distinct']==2
+              assert slow['egress_counts']['equal']==slow['source_replies']['equal']==2 and slow['source_send_gap_ns'][0]>=200_000_000
+              assert 0<=fast['source_send_gap_ns'][0]<100_000_000
+              expected=1 if exit_name=='baseline' else 2
+              assert fast['egress_counts']['equal']==fast['source_replies']['equal']==expected
+              assert fast['exit_dedup']['max_observed_suppressed']==2-expected
+              assert netem['egress_counts']['equal']==netem['source_replies']['equal']==1 and netem['exit_dedup']['max_observed_suppressed']==0
+              print('DIFFERENTIAL_RECEIPT',exit_name,client_name,'independent_equal',expected,'configured_netem_single',1)
+          print('DIFFERENTIAL_CONTROLS_COMPLETE (not physical packet replay proof)')
+          PY
