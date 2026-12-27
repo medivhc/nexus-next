@@ -89,6 +89,7 @@ jobs:
           bash -n tools/ci_compile_evidence.sh
           python3 -B tools/test_ci_cargo_evidence.py
           python3 -B tools/test_ci_compile_evidence.py
+          python3 -B tools/test_ci_metadata_correlation.py
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
           python3 tools/budget_check.py --self-test
           python3 tools/budget_check.py --config-only
@@ -129,6 +130,8 @@ jobs:
     env:
       NEXUS_CI_PR_MODE: ${{ needs.plan.outputs.selection_mode != 'full_backstop' && '1' || '0' }}
       NEXUS_CI_GROUP: l0
+      # Groups are independently recomputed by the required semantic gate.
+      NEXUS_CI_SELECTED_GROUPS: ${{ needs.plan.outputs.groups }}
       NEXUS_CI_LOG: /tmp/nexus-ci-l0.log
       NEXUS_CI_TIMINGS: target/ci/timings-l0.jsonl
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -342,6 +345,13 @@ jobs:
                   print(name, "diagnostic unavailable; no reuse")
           PY
 
+      - name: Correlate optional offline Cargo metadata
+        if: ${{ success() && steps.compile.outputs.evidence_dir != '' }}
+        continue-on-error: true
+        env:
+          EVIDENCE_DIR: ${{ steps.compile.outputs.evidence_dir }}
+        run: python3 -B tools/ci_metadata_correlation.py "$EVIDENCE_DIR"
+
       - name: Upload optional compile evidence
         if: ${{ always() && steps.compile.outputs.evidence_dir != '' }}
         continue-on-error: true
@@ -351,6 +361,7 @@ jobs:
           path: |
             ${{ steps.compile.outputs.evidence_dir }}/helper.json
             ${{ steps.compile.outputs.evidence_dir }}/tests.json
+            ${{ steps.compile.outputs.evidence_dir }}/metadata-correlation.json
           retention-days: 7
           if-no-files-found: warn
 

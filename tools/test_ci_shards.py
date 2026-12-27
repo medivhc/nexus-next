@@ -77,6 +77,22 @@ class ShardMapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci_shards.should_run("build", "不存在的步骤")
 
+    def test_vendor_noq_scope_is_conservative(self):
+        all_groups = [g for g in ci_shards.SHARD_NAMES if g not in ("build", "l0")]
+        self.assertTrue(ci_shards.vendor_noq_required(json.dumps(all_groups)))
+        for bad in ("", "not-json", "{}", '[["l1-core"]]', '["unknown"]', '["l1-core","l1-core"]'):
+            self.assertTrue(ci_shards.vendor_noq_required(bad), bad)
+        for partial in ([], ["l1-core"], ["l3-infra"], all_groups[:-1]):
+            self.assertFalse(ci_shards.vendor_noq_required(json.dumps(partial)), partial)
+
+    def test_vendor_and_wire_paths_cannot_select_partial(self):
+        import ci_impact
+        for path in ("vendor/noq-proto/src/connection/streams/state.rs", "crates/nexus-wire/src/lib.rs",
+                     "Cargo.lock", "tools/ci_shards.py"):
+            with self.subTest(path=path):
+                groups = ci_impact.groups_for_paths([path], "pull_request")
+                self.assertTrue(ci_shards.vendor_noq_required(json.dumps(groups)))
+
     def test_record_appends_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "nested" / "timings.jsonl"
