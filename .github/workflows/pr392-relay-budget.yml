@@ -1,0 +1,110 @@
+name: Relay local budget and throughput diagnostic
+on:
+  push:
+    branches: [diagnostic/pr392-relay-budget]
+    paths: [.github/workflows/pr392-relay-budget.yml]
+permissions:
+  contents: read
+concurrency:
+  group: pr392-relay-budget
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/pr392-relay-budget' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Verify candidate and exact detached baseline
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = ac417ad7926dd628bb31955a84976ec51454f778
+          test "$(git rev-parse HEAD:crates/nexus-mesh/src/relay.rs)" = ee99cb1dbb706576a3dd62fe7b0cdf7c2d7fb0f3
+          test "$(git rev-parse HEAD:crates/nexus-mesh/tests/relay_budget_bench.rs)" = 8af5cfbb8e700e04c375f13c875b503470c48ec8
+          git worktree add --detach "$RUNNER_TEMP/relay-baseline" ec42b9fad85dabbdfaa388f491940ae821df113b
+          test "$(git -C "$RUNNER_TEMP/relay-baseline" rev-parse HEAD^{tree})" = 813388880fa52563958618c28798ff1b4a1996b4
+          cp crates/nexus-mesh/tests/relay_budget_bench.rs "$RUNNER_TEMP/relay-baseline/crates/nexus-mesh/tests/"
+          test "$(git hash-object "$RUNNER_TEMP/relay-baseline/crates/nexus-mesh/tests/relay_budget_bench.rs")" = 8af5cfbb8e700e04c375f13c875b503470c48ec8
+          mkdir "$RUNNER_TEMP/relay-receipts"
+      - name: Actual formatting and lint checks
+        run: |
+          set -uo pipefail
+          receipts="$RUNNER_TEMP/relay-receipts"
+          cargo fmt -p nexus-mesh -p nexus-mesh-core -- --check >"$receipts/candidate-fmt.log" 2>&1
+          echo "$?" >"$receipts/candidate-fmt.status"
+          (cd "$RUNNER_TEMP/relay-baseline"; cargo fmt -p nexus-mesh -p nexus-mesh-core -- --check) >"$receipts/base-fmt.log" 2>&1
+          echo "$?" >"$receipts/base-fmt.status"
+          cargo clippy --locked -p nexus-mesh -p nexus-mesh-core --all-targets -- -D warnings >"$receipts/clippy.log" 2>&1
+          echo "$?" >"$receipts/clippy.status"
+          cat "$receipts/"*.status
+      - name: Actual mesh unit and transport tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p nexus-mesh-core -p nexus-mesh --lib -- --test-threads=1 | tee "$RUNNER_TEMP/relay-receipts/unit.log"
+          grep -Fx 'test relay::tests::admitted_socket_buckets_are_bounded_and_shared_addresses_refresh ... ok' "$RUNNER_TEMP/relay-receipts/unit.log"
+          grep -Fx 'test relay::tests::stream_replaces_own_slot_at_capacity_without_eviction ... ok' "$RUNNER_TEMP/relay-receipts/unit.log"
+          grep -Fx 'test relay::tests::token_bucket_triggers_and_recovers ... ok' "$RUNNER_TEMP/relay-receipts/unit.log"
+          cargo test --locked -p nexus-mesh --test transport_e2e -- --test-threads=1 | tee "$RUNNER_TEMP/relay-receipts/transport.log"
+      - name: Measure paced localhost traffic on two exact trees
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/relay-target"
+          (cd "$RUNNER_TEMP/relay-baseline"; cargo test --locked -p nexus-mesh --test relay_budget_bench -- --nocapture --test-threads=1) | tee "$RUNNER_TEMP/relay-receipts/base.log"
+          cargo test --locked -p nexus-mesh --test relay_budget_bench -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/relay-receipts/candidate.log"
+      - name: Compare actual repeated paced observations, fail closed
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"relay-receipts"
+          arms={}
+          for arm in ("base","candidate"):
+              rows=[json.loads(l.split("RELAY_BUDGET_RESULT ",1)[1]) for l in (root/(arm+".log")).read_text().splitlines() if "RELAY_BUDGET_RESULT " in l]
+              assert len(rows)==4 and {(r["target_mbps"],r["repetition"]) for r in rows}=={(10,0),(10,1),(50,0),(50,1)}
+              for r in rows:
+                  assert r["payload_bytes"]==1200 and r["total"]==int(r["target_mbps"]*1_000_000*2/(1200*8))
+                  assert r["duplicates"]==0 and 0<=r["received"]<=r["total"] and r["send_secs"]>0 and r["receive_secs"]>=0
+                  r["send_mbps"]=r["total"]*1200*8/1_000_000/r["send_secs"]
+                  r["loss"]=1-r["received"]/r["total"]
+                  r["delivered_mbps"]=r["received"]*1200*8/1_000_000/max(r["send_secs"],r["receive_secs"])
+              arms[arm]=rows
+          status={k:int((root/(k+".status")).read_text()) for k in ("base-fmt","candidate-fmt","clippy")}
+          pairs=[]
+          for b in arms["base"]:
+              c=next(r for r in arms["candidate"] if (r["target_mbps"],r["repetition"])==(b["target_mbps"],b["repetition"]))
+              valid=all(0.8*r["target_mbps"]<=r["send_mbps"]<=1.2*r["target_mbps"] and r["loss"]<=0.10 for r in (b,c))
+              no_regression=c["loss"]<=b["loss"]+0.01 and c["delivered_mbps"]>=b["delivered_mbps"]*0.9
+              pairs.append({"rate":b["target_mbps"],"rep":b["repetition"],"valid":valid,"no_regression":no_regression})
+          passed=all(p["valid"] and p["no_regression"] for p in pairs)
+          report={"diagnostic_only":True,"production_eligible":False,"scope":"same runner loopback UDP relay, four paced trials/arm; no WAN, public or multi-source throughput claim","format_and_lint":status,"observations":arms,"pairs":pairs,"traffic_pass":passed}
+          (root/"summary.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report))
+          assert passed,"localhost traffic invalid or regressed"
+          assert status["candidate-fmt"]==0 and status["clippy"]==0,"format or lint failed"
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: relay-budget-diagnostic
+          path: ${{ runner.temp }}/relay-receipts/
+          retention-days: 7
+          if-no-files-found: error
