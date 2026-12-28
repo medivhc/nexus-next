@@ -2398,3 +2398,27 @@ fn nexus_interactive_duplicate_delivered_once_and_datagram_priority_not_duplicat
     }
     Ok(())
 }
+
+// Isolated state-machine witness only. Keep outside the normal acceptance
+// gate until the hypothesis and fixture have been compiled and reviewed.
+#[test]
+#[ignore = "diagnostic-only witness for R57 late alternate ACK"]
+fn r57_late_healthy_alternate_witness() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().disable_mtud_discovery().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let alternate = pair.open_path(Client, FourTuple::from_remote(server_addr), PathStatus::Backup)?;
+    pair.drive();
+
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).write(b"held ordinary stream bytes").unwrap();
+    // Produce the actual primary STREAM packet, then blackhole it before
+    // the server can ACK it. No wall-clock sleeps or actual network.
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty());
+    pair.server.inbound.clear();
+
+    let now = pair.time;
+    pair.conn_mut(Client).r57_late_healthy_alternate_witness(PathId::ZERO, alternate, now);
+    Ok(())
+}

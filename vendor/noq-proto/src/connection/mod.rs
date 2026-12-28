@@ -7010,6 +7010,88 @@ impl Connection {
             .saturating_sub(path.in_flight.bytes)
     }
 
+
+    /// Diagnostic witness for delayed failover when the alternate becomes
+    /// healthy after the first data PTO. This is a protocol-state fixture:
+    /// force B's suspect flag and inject the ACK for its real emitted ping.
+    /// It does not claim reproduction of the real netns failure.
+    #[cfg(test)]
+    pub(crate) fn r57_late_healthy_alternate_witness(
+        &mut self,
+        primary: PathId,
+        alternate: PathId,
+        now: Instant,
+    ) {
+        assert!(self.state.is_established());
+        assert!(self.path_data(primary).validated && self.path_data(alternate).validated);
+        assert_eq!(self.path_data(primary).pto_count, 0);
+        assert_eq!(self.path_data(alternate).pto_count, 0);
+        assert!(self.nexus_has_healthy_path_besides(primary));
+        assert_eq!(self.path_data(alternate).in_flight.ack_eliciting, 0);
+        let old_pn = self.spaces[SpaceId::Data]
+            .path_space(primary)
+            .unwrap()
+            .sent_packets
+            .iter()
+            .find(|(_, info)| !info.stream_frames.is_empty())
+            .map(|(pn, _)| pn)
+            .expect("precondition: a real emitted STREAM packet on primary");
+        assert!(self.loss_time_and_space(primary).is_none());
+        let (first_pto, space) = self.pto_time_and_space(now, primary).unwrap();
+        assert_eq!(space, SpaceId::Data);
+        assert!(first_pto >= now);
+
+        // Simulate B being suspected at the first PTO on A. No other
+        // validated, CID-bearing, zero-PTO alternate may satisfy the branch.
+        self.path_data_mut(alternate).pto_count = 1;
+        assert!(!self.nexus_has_healthy_path_besides(primary));
+        self.on_loss_detection_timeout(first_pto, primary);
+        assert_eq!(self.path_data(primary).pto_count, 1);
+        assert!(self.spaces[SpaceId::Data]
+            .path_space(primary).unwrap().sent_packets.get(old_pn).is_some());
+
+        // Emit a real ping packet on B; no network delivery is simulated
+        // here, and A's packets are discarded. The exact emitted B packet
+        // number supplies the ACK input to the existing production handler.
+        self.ping_path(alternate).unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        let mut ack_pn = None;
+        for _ in 0..16 {
+            buf.clear();
+            if self.poll_transmit(first_pto, NonZeroUsize::MIN, &mut buf).is_none() {
+                break;
+            }
+            ack_pn = self.spaces[SpaceId::Data]
+                .path_space(alternate).unwrap().sent_packets.iter()
+                .find(|(_, info)| info.ack_eliciting)
+                .map(|(pn, _)| pn);
+            if ack_pn.is_some() {
+                break;
+            }
+        }
+        let ack_pn = ack_pn.expect("precondition: emitted ACK-eliciting alternate ping");
+        let ack_time = first_pto + Duration::from_millis(1);
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert_one(ack_pn);
+        self.inner_on_ack_received(
+            ack_time, SpaceId::Data, alternate,
+            frame::Ack { largest: ack_pn, delay: 0, ranges, ecn: None },
+        ).unwrap();
+        assert_eq!(self.path_data(alternate).pto_count, 0);
+        assert!(self.nexus_has_healthy_path_besides(primary));
+
+        // Deliberately assert the observed current hazard, not desired
+        // production behavior. If this fails, the hypothesis was not proved.
+        assert!(self.spaces[SpaceId::Data]
+            .path_space(primary).unwrap().sent_packets.get(old_pn).is_some(),
+            "alternate ACK already removed/requeued the old packet; witness absent");
+        let (next_pto, space) = self.pto_time_and_space(ack_time, primary).unwrap();
+        assert_eq!(space, SpaceId::Data);
+        assert!(next_pto > ack_time, "primary next PTO has already elapsed");
+        std::eprintln!("R57_LATE_ALTERNATE_WITNESS next_primary_pto_remaining_ms={}",
+            (next_pto - ack_time).as_millis());
+    }
+
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
