@@ -42,7 +42,7 @@ public final class WorkspaceDownloadActivity extends Activity {
     private RegisteredWorkspaceDispatch pendingConfirmation;
     private android.app.AlertDialog confirmationDialog;
     private int preparationGeneration;
-    private boolean resumed;
+    private boolean resumed, preparing;
     private TextView state;
     private TextView detail;
     private TextView jobId;
@@ -182,6 +182,7 @@ public final class WorkspaceDownloadActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        preparing = false;
         preparationGeneration++;
         if (confirmationDialog != null) confirmationDialog.dismiss();
         if (pendingConfirmation != null) { pendingConfirmation.close(); pendingConfirmation = null; }
@@ -207,6 +208,7 @@ public final class WorkspaceDownloadActivity extends Activity {
     }
 
     private void submit() {
+        if (preparing || pendingConfirmation != null) return;
         try {
             NetworkProfiles.Selection current = activeSelection();
             if (!sameSelection(current)) {
@@ -225,6 +227,7 @@ public final class WorkspaceDownloadActivity extends Activity {
     }
 
     private void resumeDownload() {
+        if (preparing || pendingConfirmation != null) return;
         try {
             NetworkProfiles.Selection current = activeSelection();
             if (!sameSelection(current)) {
@@ -275,7 +278,7 @@ public final class WorkspaceDownloadActivity extends Activity {
     }
 
     private void prepareRegistered() {
-        if (!resumed || pendingConfirmation != null) return;
+        if (!resumed || preparing || pendingConfirmation != null) return;
         final NetworkProfiles.Selection current;
         final WorkspaceDownloadJob.Request request;
         try {
@@ -291,7 +294,9 @@ public final class WorkspaceDownloadActivity extends Activity {
             return;
         }
         final int generation = ++preparationGeneration;
-        registeredStart.setEnabled(false);
+        preparing = true;
+        rendered = false;
+        render();
         new Thread(new Runnable() {
             @Override public void run() {
                 RegisteredWorkspaceDispatch prepared = null;
@@ -304,12 +309,15 @@ public final class WorkspaceDownloadActivity extends Activity {
                             if (result != null) result.close();
                             return;
                         }
+                        preparing = false;
+                        rendered = false;
                         if (result == null) {
-                            registeredStart.setEnabled(true);
+                            render();
                             Toast.makeText(WorkspaceDownloadActivity.this, "来源或网络路径尚未确认", Toast.LENGTH_LONG).show();
                             return;
                         }
                         pendingConfirmation = result;
+                        render();
                         showRegisteredConfirmation(result);
                     }
                 });
@@ -347,6 +355,8 @@ public final class WorkspaceDownloadActivity extends Activity {
         group.setOnCheckedChangeListener(new android.widget.RadioGroup.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(android.widget.RadioGroup g, int checkedId) {
                 selected[0] = checkedId - 1;
+                if (confirmationDialog != null)
+                    confirmationDialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(selected[0] >= 0);
             }
         });
         panel.addView(group);
@@ -377,6 +387,7 @@ public final class WorkspaceDownloadActivity extends Activity {
             }
         });
         confirmationDialog.show();
+        confirmationDialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(false);
     }
 
     /** Explicit local owner UI. Does not download or accept remote source descriptors. */
@@ -508,15 +519,16 @@ public final class WorkspaceDownloadActivity extends Activity {
         renderedJob = job;
         boolean running = job != null && job.result.phase == WorkspaceDownloadJob.Phase.RUNNING;
         boolean own = job != null && job.request.belongsTo(selection.profile.id, selection.dataDir);
-        path.setEnabled(!running);
-        commit.setEnabled(!running);
-        start.setEnabled(!running);
+        boolean editable = !running && !preparing && pendingConfirmation == null;
+        path.setEnabled(editable);
+        commit.setEnabled(editable);
+        start.setEnabled(editable);
         boolean registered = own && job.request.mode == WorkspaceDownloadJob.Mode.REGISTERED_SOURCE;
-        sourceId.setEnabled(!running);
-        registeredStart.setEnabled(!running && pendingConfirmation == null);
+        sourceId.setEnabled(editable);
+        registeredStart.setEnabled(editable);
         cancelRegistered.setVisibility(running && registered ? View.VISIBLE : View.GONE);
         boolean canResume = own && !registered && job.result.phase == WorkspaceDownloadJob.Phase.FAILED;
-        resume.setEnabled(canResume);
+        resume.setEnabled(canResume && editable);
         resume.setVisibility(canResume ? View.VISIBLE : View.GONE);
         progress.setVisibility(running && own ? View.VISIBLE : View.GONE);
         if (!own) {
@@ -538,7 +550,7 @@ public final class WorkspaceDownloadActivity extends Activity {
                     + job.result.bytes + " 字节。已写入应用私有存储。" + job.result.payloadSummary());
             break;
         default:
-            state.setText(job.result.error.startsWith("上次任务状态待确认") ? "上次任务状态待确认" : "下载失败");
+            state.setText(registered && job.result.error.startsWith("上次任务状态待确认") ? "上次任务状态待确认" : "下载失败");
             detail.setText(pinned + "\n" + job.result.error + (registered ? "\n需要重新确认来源和连接；不会自动重试。" : "\n可以继续原任务，或重新提交一个新任务。"));
         }
     }

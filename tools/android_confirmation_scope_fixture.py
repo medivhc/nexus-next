@@ -5,6 +5,8 @@ import socket
 import socketserver
 import ssl
 import struct
+import subprocess
+import re
 import threading
 from pathlib import Path
 
@@ -12,6 +14,8 @@ p = argparse.ArgumentParser()
 p.add_argument("--host", required=True)
 p.add_argument("--ready", required=True, type=Path)
 p.add_argument("--tls-dir", required=True, type=Path)
+p.add_argument("--adb", required=True, type=Path)
+p.add_argument("--ui-marker", required=True, type=Path)
 args = p.parse_args()
 address = socket.inet_aton(args.host)
 
@@ -52,6 +56,21 @@ class TCP(socketserver.BaseRequestHandler):
         self.request.settimeout(35)
         mode = getattr(self.server, "tls_mode", None)
         if mode:
+            if args.ui_marker.is_file():
+                try:
+                    pin = args.ui_marker.read_text().strip()
+                    assert mode == "GOOD" and re.fullmatch(r"[0-9a-f]{64}", pin)
+                    result = subprocess.run([str(args.adb), "-s", "emulator-5554", "shell", "cat",
+                        "/data/data/link.bewith.nexus/files/workspace-download.request"],
+                        capture_output=True, text=True, timeout=10, check=True)
+                    lines = result.stdout.splitlines()
+                    assert all(value in lines for value in ("mode=registered-source", "source_id=fixture-ui",
+                        "source_revision=1", "commit=" + pin, "path=registered-fixture\\:/ui.bin"))
+                    assert sum(bool(re.fullmatch(r"job=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", line)) for line in lines) == 1
+                    print("UI_PERSISTED_BEFORE_TLS", flush=True)
+                except Exception:
+                    print("UI_PERSISTENCE_DENIED", flush=True)
+                    return
             print("TLS_ATTEMPT_" + mode, flush=True)
             try:
                 self.request = self.server.tls_context.wrap_socket(self.request, server_side=True)
@@ -76,7 +95,7 @@ class TCP(socketserver.BaseRequestHandler):
                 print("VALIDATION_FIXTURE_HTTP_204", flush=True)
             else:
                 # Only exact fixed test HTTP routes and the expected Host are served.
-                for route in b"PCLRDTES":
+                for route in b"PCLRDTESU":
                     op = bytes([route])
                     expected = (b"GET /pinned/" + op + b" HTTP/1.1\r\nHost: scope-fixture.test:"
                                 + str(self.server.server_address[1]).encode("ascii")
@@ -97,7 +116,9 @@ class TCP(socketserver.BaseRequestHandler):
         print(("TLS_FIXTURE_" + mode + "_" if mode else "HTTP_FIXTURE_") + operation.decode("ascii"), flush=True)
         body = bytes((i * 31 + 7) & 255 for i in range(32768))
         header = b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n"
-        if operation == b"R":
+        if operation == b"U":
+            body = bytes((i * 13 + 11) & 255 for i in range(32768))
+        elif operation == b"R":
             # No external destination: a redirect must not be followed even to the same source.
             header = b"HTTP/1.1 302 Found\r\nLocation: /pinned/P\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             body = b""

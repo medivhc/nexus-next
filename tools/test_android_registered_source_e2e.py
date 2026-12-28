@@ -21,6 +21,11 @@ class RegisteredFixtureEvidenceTests(unittest.TestCase):
                 +["TLS_FIXTURE_GOOD_P","TLS_FIXTURE_GOOD_C","TLS_FIXTURE_GOOD_L",
                   "TLS_ATTEMPT_ALTERNATE_LEAF","TLS_HANDSHAKE_ALTERNATE_LEAF","TLS_NO_APP_BYTES_ALTERNATE_LEAF"])
         self.assertEqual(fixture_counts("\n".join(lines))["TLS_ATTEMPT_GOOD"],3)
+        ui = lines + ["UI_PERSISTED_BEFORE_TLS","TLS_ATTEMPT_GOOD","TLS_HANDSHAKE_GOOD","TLS_APP_BYTES_GOOD","TLS_FIXTURE_GOOD_U"]
+        self.assertEqual(fixture_counts("\n".join(ui), ui=True)["UI_PERSISTED_BEFORE_TLS"], 1)
+        for missing in ("UI_PERSISTED_BEFORE_TLS","TLS_FIXTURE_GOOD_U"):
+            with self.assertRaises(AssertionError): fixture_counts("\n".join(x for x in ui if x != missing), ui=True)
+        with self.assertRaises(AssertionError): fixture_counts("\n".join(ui + ["UI_PERSISTENCE_DENIED"]), ui=True)
         for extra in ("TLS_ATTEMPT_GOOD","TLS_APP_BYTES_ALTERNATE_LEAF","TLS_FIXTURE_ALTERNATE_LEAF_P"):
             with self.assertRaises(AssertionError): fixture_counts("\n".join(lines+[extra]))
 

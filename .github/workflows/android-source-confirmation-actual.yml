@@ -31,7 +31,11 @@ jobs:
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceHttps.java)" = f396e25f3af428575b705835d041ac360b598f34
           test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = d4a548f86d8ccfcb743587098eec51d0a8e480ef
           test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceNetworkScope.java)" = d1941246c5b2c1dd342153aadfeeb06234c20e6c
-          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 33714694467337c23bd8c2abd24de16d0ca5d02d
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java)" = 405ec461cc9cb6e893221abc6f10b359080e79da
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceDownloadActivity.java)" = e1becdb3a431df992e4031fe40b50d29e8a6db5b
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/WorkspaceDownloadJob.java)" = 8867031f61e778846ee9d5cb91c6e64903a61543
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/RegisteredWorkspaceDispatch.java)" = f26e5d642d26d254aec5750f7908f6e7de1f6187
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusVpnService.java)" = 17bf3e73026c637cb239af6c0e0e450f1ddc6404
       - name: Verify fixture regression helpers
         run: |
           python3 -m unittest discover -s tools -p test_prepare_android_registered_fixture.py -v
@@ -89,7 +93,7 @@ jobs:
           test -n "$host"
           if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
           adb="$ANDROID_HOME/platform-tools/adb"
-          sudo python3 -u tools/android_confirmation_scope_fixture.py --host "$host" --tls-dir "$tlsdir" --ready "$private/ready" > "$private/fixture.log" 2>&1 &
+          sudo python3 -u tools/android_confirmation_scope_fixture.py --host "$host" --tls-dir "$tlsdir" --ready "$private/ready" --adb "$adb" --ui-marker "$private/ui-before-tls" > "$private/fixture.log" 2>&1 &
           fixture_pid=$!
           emulator_pid=
           cleanup() {
