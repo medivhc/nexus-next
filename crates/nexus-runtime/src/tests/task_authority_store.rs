@@ -354,3 +354,219 @@ fn node_target_rpc_only_authenticated_device_can_claim_and_settle() {
     assert_eq!(done.job.result,Some(b"payload".to_vec()));
     assert_eq!(done.job.attempts,1);
 }
+
+// covers: R261
+#[test]
+fn owner_v2_rpc_pins_root_authority_and_device_before_admission() {
+    use crate::task_authority::{AuthorityPolicy, StartupConfig, OpenMode, OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([31;32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A,S,T,X].into_iter().enumerate().map(|(i,node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    save(&sys, KEY_ROOT_PUB, &root.public()).unwrap();
+    save(&sys, KEY_ROSTER, &signed).unwrap();
+    let node = Node::new_with_task_authority(TestTransport { id: 1, network: None }, sys, "authority", false,
+        Some(StartupConfig { mode: OpenMode::Initialize, policy: AuthorityPolicy {
+            root: root.public(), authority: A, revision: 1, grants: BTreeSet::from([grant()]),
+        }})).unwrap();
+    let submit = |target, capability: &str, input: &[u8]| OwnerRequest::Submit {
+        target, capability: capability.into(), input: input.to_vec(), key: "v2-key".into(), ttl_ms: 0 };
+    let rpc = |peer, principal, body: Request| node.handle_rpc(peer, RequestHeader::new(1, principal, &body), body);
+    let v2 = |network, authority, request| Request::TaskAuthorityOwnerV2 { root: network, authority, request };
+    // These all share the eventual key; an accidentally accepted wrong payload
+    // would make the valid submit conflict, rather than secretly leave a task.
+    for body in [
+        v2(PublicKey([9;32]), A, submit(T,"echo",b"wrong")),
+        v2(root.public(), X, submit(T,"echo",b"wrong")),
+        v2(root.public(), A, submit(X,"echo",b"wrong")),
+        v2(root.public(), A, submit(T,"shell",b"wrong")),
+    ] {
+        assert!(matches!(rpc(S, Principal::Device, body), Dispatch::Reply(Response::Error(_))));
+    }
+    assert!(matches!(rpc(X, Principal::Device, v2(root.public(),A,submit(T,"echo",b"wrong"))),
+        Dispatch::Reply(Response::Error(_))));
+    let web = Principal::Web { session: WebSession { credential_id: vec![1], browser: S, label: "browser".into(),
+        issuer: A, issued_at: Timestamp(0), not_after: Timestamp(1000) }.sign(&root) };
+    assert!(matches!(rpc(S,web,v2(root.public(),A,submit(T,"echo",b"wrong"))),Dispatch::Reply(Response::Error(_))));
+    let agent = SecretKey::from_seed([41;32]);
+    let cert = AgentCert { agent: agent.public(), label: "agent".into(), not_before: Timestamp(0),
+        not_after: Timestamp(1000), grants: vec![] }.issue(&root);
+    let assertion = Assertion { target: A, action: Action {
+        capability: Capability::parse("node.info").unwrap(), resource: ResourcePath::parse("node-0").unwrap(),
+    }, issued_at: Timestamp(0), nonce: [1;16] };
+    let signature = assertion.sign(&agent);
+    assert!(matches!(rpc(S,Principal::Agent { cert, assertion, signature },
+        v2(root.public(),A,submit(T,"echo",b"wrong"))),Dispatch::Reply(Response::Error(_))));
+    let Dispatch::Reply(Response::TaskAuthorityOwnerV2 { root: returned_root, authority, reply: OwnerReply::Receipt(queued) }) =
+        rpc(S,Principal::Device,v2(root.public(),A,submit(T,"echo",b"payload"))) else { panic!("queued V2 receipt") };
+    assert_eq!(returned_root, root.public());
+    assert_eq!(authority,A);
+    assert_eq!(queued.job.status, JobStatus::Queued);
+    assert_eq!(queued.job.attempts,0);
+    // V1 is unchanged and shares the same durable owner key namespace.
+    let Dispatch::Reply(Response::TaskAuthorityOwner(OwnerReply::Receipt(same))) =
+        rpc(S,Principal::Device,Request::TaskAuthorityOwner(submit(T,"echo",b"payload"))) else { panic!("queued V1 receipt") };
+    assert_eq!(same,queued);
+    let status = || OwnerRequest::Status { id: queued.job.id.clone() };
+    assert!(matches!(rpc(X,Principal::Device,v2(root.public(),A,status())),Dispatch::Reply(Response::Error(_))));
+    let Dispatch::Reply(Response::TaskAuthorityOwnerV2 { reply: OwnerReply::Receipt(again), .. }) =
+        rpc(S,Principal::Device,v2(root.public(),A,status())) else { panic!("V2 status") };
+    assert_eq!(again,queued);
+}
+
+#[tokio::test]
+async fn owner_v2_native_client_rejects_legacy_and_mismatched_reply_no_fallback() {
+    use crate::task_authority::{OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([32;32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A,S,T].into_iter().enumerate().map(|(i,node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    save(&sys, KEY_ROOT_PUB, &root.public()).unwrap();
+    save(&sys, KEY_ROSTER, &signed).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let node = Node::new(TestTransport { id: 2, network: Some((A,tx)) }, sys, "owner").unwrap();
+    let request = || OwnerRequest::Status { id: "original".into() };
+    assert!(node.ctl_authority_owner_v2(PublicKey([9;32]),A,request()).await.is_err());
+    assert!(node.ctl_authority_owner_v2(root.public(),X,request()).await.is_err());
+    assert!(rx.try_recv().is_err()); // invalid pin must not dial
+    for (response, expected) in [
+        (Response::Error(err(ErrorCode::UnsupportedVersion,"old peer")), ErrorCode::UnsupportedVersion),
+        (Response::TaskAuthorityOwner(OwnerReply::Canceled), ErrorCode::UnsupportedVersion),
+        (Response::TaskAuthorityOwnerV2 { root: PublicKey([9;32]), authority:A, reply: OwnerReply::Canceled }, ErrorCode::Denied),
+        (Response::TaskAuthorityOwnerV2 { root: root.public(), authority:X, reply: OwnerReply::Canceled }, ErrorCode::Denied),
+        (Response::TaskAuthorityOwnerV2 { root: root.public(), authority:A, reply: OwnerReply::Canceled }, ErrorCode::Denied),
+    ] {
+        let server = async {
+            let mut stream = rx.recv().await.unwrap();
+            let header = read_msg::<_, RequestHeader>(&mut stream).await.unwrap();
+            assert_eq!(header.principal,Principal::Device);
+            assert_eq!(header.request("fixture").unwrap(),Request::TaskAuthorityOwnerV2 {
+                root: root.public(), authority:A, request:request(),
+            });
+            write_response(&mut stream,&response).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(node.ctl_authority_owner_v2(root.public(),A,request()),server);
+        assert_eq!(result.unwrap_err().code,expected);
+        assert!(rx.try_recv().is_err()); // no retry to a legacy endpoint
+    }
+    // A transport loss after the exact request was received is not acceptance.
+    let dropped = async {
+        let mut stream = rx.recv().await.unwrap();
+        let header = read_msg::<_, RequestHeader>(&mut stream).await.unwrap();
+        assert!(matches!(header.request("fixture").unwrap(), Request::TaskAuthorityOwnerV2 { .. }));
+        drop(stream);
+    };
+    let (result, ()) = tokio::join!(node.ctl_authority_owner_v2(root.public(),A,request()),dropped);
+    assert_eq!(result.unwrap_err().code,ErrorCode::Unreachable);
+    assert!(rx.try_recv().is_err());
+    // Model an in-flight trust change, not a validated root-rotation ceremony.
+    let switched = async {
+        let mut stream = rx.recv().await.unwrap();
+        let _ = read_msg::<_, RequestHeader>(&mut stream).await.unwrap();
+        node.trust.borrow_mut().root = Some(PublicKey([9;32]));
+        write_response(&mut stream,&Response::TaskAuthorityOwnerV2 {
+            root: root.public(), authority:A, reply: OwnerReply::Canceled,
+        }).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(node.ctl_authority_owner_v2(root.public(),A,request()),switched);
+    assert_eq!(result.unwrap_err().code,ErrorCode::Denied);
+
+}
+
+#[tokio::test]
+async fn owner_context_is_native_only_and_tracks_verified_roster() {
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([32;32]);
+    let mut node = Node::new(TestTransport { id: 2, network: None }, sys, "owner").unwrap();
+    let context = |node: &Node<TestTransport,TestSystem>| node.ctl_authority_owner_context();
+    assert!(context(&node).is_err());
+    let roster = Roster { root: root.public(), version: 1,
+        devices: [A,S,T].into_iter().enumerate().map(|(i,node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    };
+    node.trust.borrow_mut().root = Some(root.public());
+    node.adopt_roster(&roster.clone().sign(&root)).unwrap();
+    let ((req, agent, server), mut client) = ctl_session(CtlRequest::TaskAuthorityOwnerContext, None);
+    node.handle_ctl(req, agent, server).await;
+    let first = client.rx.recv().await.unwrap();
+    let CtlResponse::TaskAuthorityOwnerContext { root: actual, owner, boot, roster_generation } = first else { panic!("native context") };
+    assert_eq!(actual,root.public()); assert_eq!(owner,S); assert_ne!(boot,[0;16]);
+    assert_eq!(roster_generation,1);
+    let agent = SecretKey::from_seed([41;32]);
+    let cert = AgentCert { agent: agent.public(), label: "agent".into(), not_before: Timestamp(0),
+        not_after: Timestamp(1000), grants: vec![] }.issue(&root);
+    let ((req, agent, server), mut client) = ctl_session(CtlRequest::TaskAuthorityOwnerContext,
+        Some(AgentCredential { cert, secret: [41;32] }));
+    node.handle_ctl(req, agent, server).await;
+    assert!(matches!(client.rx.recv().await, Some(CtlResponse::Error(e)) if e.code == ErrorCode::Denied));
+    let mut next = roster.clone(); next.version = 2;
+    node.adopt_roster(&next.sign(&root)).unwrap();
+    assert!(matches!(context(&node), Ok(CtlResponse::TaskAuthorityOwnerContext { roster_generation:2, .. })));
+    // TestSystem RNG is deterministic; inject a different boot to test the identity seam,
+    // not to assert a real daemon restart here.
+    node.policy_epoch = [9;16];
+    assert!(matches!(context(&node), Ok(CtlResponse::TaskAuthorityOwnerContext { boot, .. }) if boot == [9;16]));
+    node.policy_epoch = [0;16]; assert!(context(&node).is_err());
+    node.policy_epoch = [9;16];
+    node.trust.borrow_mut().root = Some(PublicKey([9;32])); assert!(context(&node).is_err());
+    node.trust.borrow_mut().root = Some(root.public());
+    let mut removed = roster; removed.version = 3; removed.devices.retain(|d| d.node_id != S);
+    node.adopt_roster(&removed.sign(&root)).unwrap(); assert!(context(&node).is_err());
+}
+
+#[tokio::test]
+async fn bound_owner_v2_rejects_stale_context_before_dial_and_after_response() {
+    use crate::task_authority::{OwnerReply, OwnerRequest};
+    use nexus_core_proto::roster::{Device, DeviceRole, Roster};
+    let sys = TestSystem(Rc::new(TestState::default()));
+    let root = SecretKey::from_seed([52;32]);
+    let signed = Roster { root: root.public(), version: 1,
+        devices: [A,S,T].into_iter().enumerate().map(|(i,node_id)| Device {
+            node_id, name: format!("node-{i}"), role: DeviceRole::Admin, added_at: Timestamp(0),
+        }).collect(), revoked_agents: vec![], web_keys: vec![], anchor: None,
+    }.sign(&root);
+    save(&sys, KEY_ROOT_PUB, &root.public()).unwrap();
+    save(&sys, KEY_ROSTER, &signed).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let node = Node::new(TestTransport { id: 2, network: Some((A,tx)) }, sys, "owner").unwrap();
+    let CtlResponse::TaskAuthorityOwnerContext { root: r, owner, boot, roster_generation: g } =
+        node.ctl_authority_owner_context().unwrap() else { panic!("context") };
+    let req = || OwnerRequest::Cancel { id:"fixed-id".into() };
+    for (rr,oo,bb,gg) in [(PublicKey([9;32]),owner,boot,g),(r,X,boot,g),(r,owner,[0;16],g),(r,owner,boot,g+1)] {
+        assert!(node.ctl_authority_owner_bound_v2(rr,oo,bb,gg,A,req()).await.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+    let response = Response::TaskAuthorityOwnerV2 { root:r, authority:A, reply:OwnerReply::Canceled };
+    let server = async {
+        let mut stream = rx.recv().await.unwrap();
+        let header = read_msg::<_,RequestHeader>(&mut stream).await.unwrap();
+        assert_eq!(header.principal,Principal::Device);
+        assert_eq!(header.request("fixture").unwrap(),Request::TaskAuthorityOwnerV2 { root:r,authority:A,request:req() });
+        write_response(&mut stream,&response).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+    let (ok,()) = tokio::join!(node.ctl_authority_owner_bound_v2(r,owner,boot,g,A,req()),server);
+    assert!(matches!(ok,Ok(CtlResponse::TaskAuthorityOwnerV2 { reply:OwnerReply::Canceled,.. })));
+    let switched = async {
+        let mut stream = rx.recv().await.unwrap();
+        let _ = read_msg::<_,RequestHeader>(&mut stream).await.unwrap();
+        node.roster_epoch.send_modify(|generation| *generation += 1);
+        write_response(&mut stream,&response).await.unwrap();
+        stream.shutdown().await.unwrap();
+    };
+    let (stale,()) = tokio::join!(node.ctl_authority_owner_bound_v2(r,owner,boot,g,A,req()),switched);
+    assert_eq!(stale.unwrap_err().code,ErrorCode::Denied);
+    assert!(rx.try_recv().is_err());
+}

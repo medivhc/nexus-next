@@ -3,14 +3,16 @@ use nexus_core_proto::NodeId;
 use nexus_wire::{CtlRequest, CtlResponse, LocalServiceRegistrationV2, WIRE_MINOR};
 
 #[test]
-fn wire_minor_is_36_and_v2_ctl_variants_roundtrip() {
-    assert_eq!(WIRE_MINOR, 36);
+fn wire_minor_is_37_and_v2_ctl_variants_roundtrip() {
+    assert_eq!(WIRE_MINOR, 37);
     let req = CtlRequest::LocalServiceRegistrationsV2;
     let bytes = postcard::to_allocvec(&req).unwrap();
+    assert_eq!(bytes, [0xb0, 0x01]); // stable 19.36 control variant index
     assert_eq!(postcard::from_bytes::<CtlRequest>(&bytes).unwrap(), req);
     // 旧请求/回应仍可编码解码
     let old_req = CtlRequest::LocalServiceRegistrations;
     let old_bytes = postcard::to_allocvec(&old_req).unwrap();
+    assert_eq!(old_bytes, [0x79]);
     assert_eq!(postcard::from_bytes::<CtlRequest>(&old_bytes).unwrap(), old_req);
     let row = LocalServiceRegistrationV2 {
         name: "adb-pair".into(),
@@ -21,9 +23,11 @@ fn wire_minor_is_36_and_v2_ctl_variants_roundtrip() {
     };
     let resp = CtlResponse::LocalServiceRegistrationsV2(vec![row.clone()]);
     let bytes = postcard::to_allocvec(&resp).unwrap();
+    assert_eq!(bytes[0], 0x6d); // stable 19.36 control variant index
     assert_eq!(postcard::from_bytes::<CtlResponse>(&bytes).unwrap(), resp);
     let old_resp = CtlResponse::LocalServiceRegistrations(vec![]);
     let old_bytes = postcard::to_allocvec(&old_resp).unwrap();
+    assert_eq!(old_bytes, [0x52, 0x00]);
     assert_eq!(postcard::from_bytes::<CtlResponse>(&old_bytes).unwrap(), old_resp);
 }
 
@@ -80,4 +84,39 @@ fn authority_target_wire_and_ctl_roundtrip_redacts_tokens() {
     assert!(!format!("{rpc:?}").contains("token"));
     let reply = CtlResponse::TaskAuthorityTarget(TargetReply::Accepted);
     assert_eq!(postcard::from_bytes::<CtlResponse>(&postcard::to_allocvec(&reply).unwrap()).unwrap(), reply);
+}
+
+#[test]
+fn task_authority_owner_bound_v2_context_and_status_roundtrip() {
+    use nexus_core_proto::{
+        task_authority::{OwnerReply, OwnerRequest},
+        PublicKey,
+    };
+
+    let root = PublicKey([1; 32]);
+    let owner = NodeId([2; 32]);
+    let boot = [3; 16];
+    let roster_generation = 4;
+    let authority = NodeId([5; 32]);
+    let request = OwnerRequest::Status { id: "0102".into() };
+    let cases = [
+        (CtlRequest::TaskAuthorityOwnerV2 { root, authority, request: request.clone() }, [0xb3, 0x01]),
+        (CtlRequest::TaskAuthorityOwnerContext, [0xb4, 0x01]),
+        (CtlRequest::TaskAuthorityOwnerBoundV2 { root, owner, boot, roster_generation, authority, request }, [0xb5, 0x01]),
+    ];
+    for (req, prefix) in cases {
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(&bytes[..2], &prefix);
+        assert_eq!(postcard::from_bytes::<CtlRequest>(&bytes).unwrap(), req);
+    }
+
+    let replies = [
+        (CtlResponse::TaskAuthorityOwnerV2 { root, authority, reply: OwnerReply::Canceled }, 0x70),
+        (CtlResponse::TaskAuthorityOwnerContext { root, owner, boot, roster_generation }, 0x71),
+    ];
+    for (reply, prefix) in replies {
+        let bytes = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(bytes[0], prefix);
+        assert_eq!(postcard::from_bytes::<CtlResponse>(&bytes).unwrap(), reply);
+    }
 }

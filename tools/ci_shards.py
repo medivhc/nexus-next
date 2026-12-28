@@ -73,6 +73,7 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
     ),
     "l3-real-b": (
         "准备 l3-real-b 完整节点二进制",
+        "R261 bound owner test helper",
         "L3 真实场景 B",
         "Workspace 目录增量交付",
         "L3 real worker 二进制校验",
