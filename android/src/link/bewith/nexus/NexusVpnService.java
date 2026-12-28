@@ -277,6 +277,14 @@ public class NexusVpnService extends VpnService {
             .put("lockdown", lockdown == null ? JSONObject.NULL : lockdown));
     }
 
+    static NexusVpnService registeredDownloadService(NetworkProfiles.Selection selected) {
+        NexusVpnService service = runningCaptureService;
+        NetworkProfiles.Selection current = runningProfile;
+        return sRunning && service != null && current != null && selected != null
+            && current.profile.id.equals(selected.profile.id)
+            && current.dataDir.equals(selected.dataDir) ? service : null;
+    }
+
     static File runningProfileDirectory(String profileId) {
         NetworkProfiles.Selection current = runningProfile;
         return current != null && current.profile.id.equals(profileId)
@@ -764,6 +772,7 @@ public class NexusVpnService extends VpnService {
         Set<String> appliedBypass = applyDisallowedApps(b, bypass);
         // Android's seamless handover leaves the previous interface in place
         // if establish fails, and switches routing directly to the replacement otherwise.
+        RegisteredWorkspaceOwner.PROCESS.runtimeDetached(this);
         ParcelFileDescriptor fd = b.establish();
         ShellDiag.event(this, "vpn.establish", "ok", fd != null, "full_capture", fullCapture);
         if (fd == null) {
@@ -782,6 +791,7 @@ public class NexusVpnService extends VpnService {
     }
 
     private void startCaptureRuntime(String powerMode) throws IOException {
+        RegisteredWorkspaceOwner.PROCESS.runtimeDetached(this);
         // Keep one Java descriptor open. Packets on a replacement are held or dropped
         // while the native runtime validates the pending configuration or restores it.
         int ownedFd = tun.dup().detachFd();
@@ -796,6 +806,17 @@ public class NexusVpnService extends VpnService {
             relayState.rendezvousOverride(), lastConnectionJson, lastDiscovery,
             powerMode, capture.full, capture.strictApps, false, capture.activating ? captureGeneration : 0, nativeLibDir);
         sRunning = true;
+        // Owner marker only; no registered-source admission or transport enabled.
+        // Pending managed capture never mints a task epoch. Native owner remains
+        // separately authenticated when a future dispatch is introduced.
+        if (!capture.activating) {
+            try {
+                new NetworkProfiles(getFilesDir().toPath()).bindRegisteredRuntime(this, profile);
+            } catch (IOException e) {
+                RegisteredWorkspaceOwner.PROCESS.runtimeDetached(this);
+                Log.w(TAG, "未绑定 Workspace 来源运行时身份", e);
+            }
+        }
         setVpnState(STATE_CONNECTED);
     }
 
@@ -1103,6 +1124,7 @@ public class NexusVpnService extends VpnService {
     @Override
     public void onCreate() {
         super.onCreate();
+        RegisteredWorkspaceOwner.PROCESS.serviceCreated(this, getFilesDir().toPath());
         ShellDiag.event(this, "service.create", "pid", android.os.Process.myPid());
         ShellDiag.recordExitReasons(this);
     }
@@ -1141,6 +1163,7 @@ public class NexusVpnService extends VpnService {
     public void onDestroy() {
         ShellDiag.event(this, "service.destroy", "user_enabled", settings(this).getBoolean(VPN_ENABLED, true));
         shutdown();
+        RegisteredWorkspaceOwner.PROCESS.serviceDestroyed(this);
         synchronized (this) {
             if (statusThread != null) {
                 statusThread.quitSafely();
@@ -1423,6 +1446,7 @@ public class NexusVpnService extends VpnService {
     }
 
     private synchronized void shutdown() {
+        RegisteredWorkspaceOwner.PROCESS.runtimeDetached(this);
         cancelPendingStart();
         stopStatus();
         runningCaptureService = null;
@@ -1771,6 +1795,9 @@ public class NexusVpnService extends VpnService {
     }
 
     private void scheduleRestart(long delayMs) {
+        // Native exit observation is not a healthy active owner. A stale
+        // status can only retire an epoch, never create a replacement.
+        RegisteredWorkspaceOwner.PROCESS.runtimeDetached(this);
         if (pendingRestart != null) {
             return;
         }
