@@ -1984,6 +1984,9 @@ pub enum CtlRequest {
     LocalServiceRegistrationsV2,
     TaskAuthorityOwner { authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
     TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
+    /// Local owner-only, disposable HTTP download tunnel. Unlike generic Connect, dropping or Cancel aborts this one stream.
+    /// Appended for local-daemon capability negotiation; no remote Request variant changes.
+    WorkspaceHttpConnect { node: String, name: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2860,6 +2863,20 @@ impl FrameDecoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_http_local_request_is_append_only() {
+        let old=super::CtlRequest::Connect { node:"home".into(),name:"web".into() };
+        let old_bytes=postcard::to_allocvec(&old).unwrap();
+        // Exact historical Connect discriminant; preserve ordinary clients.
+        assert_eq!(old_bytes[0],39);
+        let new=super::CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into()};
+        let bytes=postcard::to_allocvec(&new).unwrap();
+        // Appended after all 179 historical variants, no remote protocol change.
+        assert_eq!(&bytes[..2],&[0xb3,0x01]);
+        assert!(matches!(postcard::from_bytes::<super::CtlRequest>(&bytes).unwrap(),
+            super::CtlRequest::WorkspaceHttpConnect {node,name} if node=="home" && name=="web"));
+    }
+
     use super::*;
     use nexus_core_proto::{NodeId, Timestamp};
 

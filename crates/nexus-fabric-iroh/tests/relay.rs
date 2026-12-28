@@ -145,3 +145,99 @@ async fn web_node_dials_own_relay_when_hint_has_no_relay() {
     };
     tokio::join!(server, client);
 }
+
+// Explicit per-stream reset must close a real producer connection before its
+// delayed body gate; ordinary FIN must retain TCP's half-close behavior.
+#[tokio::test]
+async fn workspace_http_abort_closes_gated_tcp_producer_but_fin_keeps_reply() {
+    use tokio::sync::oneshot;
+    use std::time::Duration;
+    let (_relay,url)=local_relay().await;
+    let cfg=|relay:String| Config { relay:Relay::Custom(relay), discovery:false, bind:None, direct:false, scheduling:true,
+        rendezvous:None, allow_virtual_direct:false, keepalive:None, public_relay_fallback:false,
+        public_relay_urls:None, allow_loopback_relays:true, egress_proxy:nexus_fabric_iroh::EgressProxy::Off };
+    let receiving=IrohTransport::bind([17;32],cfg(url.clone())).await.unwrap();
+    let downloading=IrohTransport::bind([18;32],cfg(url)).await.unwrap();
+    downloading.add_hint(receiving.node_id(), &receiving.local_hint());
+    assert!(<nexus_fabric_iroh::IrohConn as Connection>::supports_stream_abort());
+    let exercise=async {
+        let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let (server_closed_tx,server_closed_rx)=oneshot::channel();
+        let (producer_closed_tx,producer_closed_rx)=oneshot::channel();
+        let (release_tx,release_rx)=oneshot::channel();
+        let header=b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        let req=b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+        let serve=async {
+            let (conn,proto)=receiving.accept().await.unwrap();
+            assert_eq!(proto,Proto::Rpc);
+            let mut stream=conn.accept_bi().await.unwrap().unwrap();
+            let mut local=tokio::net::TcpStream::connect(addr).await.unwrap();
+            let e=tokio::io::copy_bidirectional(&mut stream,&mut local).await.unwrap_err();
+            assert_eq!(e.kind(),std::io::ErrorKind::ConnectionReset);
+            drop(local);
+            server_closed_tx.send(()).unwrap();
+            // A second stream on the same connection verifies normal FIN and
+            // guards against an implementation closing all peer streams.
+            let mut ordinary=conn.accept_bi().await.unwrap().unwrap();
+            let mut local=tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::io::copy_bidirectional(&mut ordinary,&mut local).await.unwrap();
+        };
+        let producer=async {
+            let (mut local,_)=listener.accept().await.unwrap();
+            let mut got=vec![0u8;req.len()];
+            local.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got,req);
+            local.write_all(header).await.unwrap();
+            // The body is deliberately not emitted until a separate gate.
+            // Observe connection closure before that gate; count no body write.
+            let mut extra=[0u8;1];
+            let mut release_rx=release_rx;
+            let written=tokio::select! {
+                read=local.read(&mut extra)=> {
+                    assert!(matches!(read,Ok(0)|Err(_)));
+                    producer_closed_tx.send(()).unwrap();
+                    0usize
+                }
+                _=&mut release_rx=> {
+                    local.write_all(b"body").await.unwrap();
+                    4usize
+                }
+            };
+            assert_eq!(written,0,"producer body gate opened before cancellation");
+            release_rx.await.unwrap();
+            drop(local);
+            let (mut local,_)=listener.accept().await.unwrap();
+            let mut got=vec![0u8;req.len()];
+            local.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got,req);
+            assert_eq!(local.read(&mut extra).await.unwrap(),0);
+            // Graceful FIN is a half-close: a legitimate response still works.
+            local.write_all(b"body").await.unwrap();
+            local.shutdown().await.unwrap();
+        };
+        let client=async {
+            let conn=downloading.connect(receiving.node_id(),Proto::Rpc).await.unwrap();
+            let mut losing=conn.open_bi().await.unwrap();
+            losing.write_all(req).await.unwrap();
+            let mut got=vec![0u8;header.len()];
+            losing.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got,header);
+            <nexus_fabric_iroh::IrohConn as Connection>::abort_stream(&mut losing);
+            drop(losing);
+            server_closed_rx.await.unwrap();
+            producer_closed_rx.await.unwrap();
+            release_tx.send(()).unwrap();
+            let mut ordinary=conn.open_bi().await.unwrap();
+            ordinary.write_all(req).await.unwrap();
+            ordinary.shutdown().await.unwrap();
+            let mut reply=Vec::new();
+            ordinary.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(&reply,b"body");
+        };
+        tokio::join!(serve,producer,client);
+    };
+    tokio::time::timeout(Duration::from_secs(25),exercise).await.unwrap();
+    println!("WORKSPACE_HTTP_ABORT_LOCAL_RELAY_PASS");
+}
