@@ -8,6 +8,7 @@ permissions:
   contents: read
 jobs:
   evidence:
+    if: ${{ github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/management-readiness' && github.run_attempt == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -18,18 +19,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact fixture and base
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = c4115c1403cf5c50ac9315e72cb59aa4a08153ca
-          test "$(git rev-parse HEAD^^)" = ec42b9fad85dabbdfaa388f491940ae821df113b
+          test "$(git rev-parse HEAD^)" = dbbdfbe5c8631261faaa9c7f1ff3930a25e8c3b4
+          test "$(git rev-parse HEAD^^)" = c4115c1403cf5c50ac9315e72cb59aa4a08153ca
+          test "$(git rev-parse HEAD^^^)" = ec42b9fad85dabbdfaa388f491940ae821df113b
           test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/diagnose-management-readiness.yml
-          git rev-parse HEAD HEAD^ HEAD^^
-          git diff --stat HEAD^^ HEAD
+          git rev-parse HEAD HEAD^ HEAD^^ HEAD^^^
+          git diff --stat HEAD^^^ HEAD
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Restore Cargo registry and git
@@ -59,12 +61,17 @@ jobs:
           # and no test-thread override, no ignored tests enabled.
           rustc -vV | tee "$logs/toolchain.log"
           cargo -V | tee -a "$logs/toolchain.log"
-          printf 'checkout=%s\nfixture=%s\nbase=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^)" "$(git rev-parse HEAD^^)" | tee "$logs/commits.log"
+          printf 'checkout=%s\nprevious-diagnostic=%s\nfixture=%s\nbase=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^)" "$(git rev-parse HEAD^^)" "$(git rev-parse HEAD^^^)" | tee "$logs/commits.log"
           status=0
           for n in 1 2 3 4 5; do
             echo "::group::Fresh real scenario $n"
             rc=0
             cargo test --locked --quiet -p nexus-cli --test management -- native_http_fault_changes_are_confirmed_scoped_and_atomic::real --exact --nocapture 2>&1 | tee "$logs/target-$n.log" || rc=$?
+            # Cargo can return success for an exact filter that matches zero tests.
+            if [ "$rc" -eq 0 ] && ! grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$logs/target-$n.log"; then
+              echo "Exact target did not report one passing test" | tee -a "$logs/target-$n.log"
+              rc=1
+            fi
             printf 'target-%s=%s\n' "$n" "$rc" | tee -a "$logs/status.log"
             echo "::endgroup::"
             if [ "$rc" -ne 0 ]; then status=1; fi
