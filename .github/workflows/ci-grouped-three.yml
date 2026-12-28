@@ -1,4 +1,4 @@
-name: Bounded three-target integration harness grouping diagnostic
+name: Independent repeat — bounded three-target grouping diagnostic
 on:
   push:
     branches: [diagnostic/ci-grouped-three]
@@ -32,7 +32,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 2f761821f781da71b4503b244a62a83c0a16cfd8
+          test "$(git rev-parse HEAD^)" = ae070ae58cf353024e4a9314196cfead19a2f342
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/ci-grouped-three.yml
+          git checkout --detach HEAD^
+          test "$(git rev-parse HEAD)" = ae070ae58cf353024e4a9314196cfead19a2f342
+          test "$(git rev-parse HEAD^{tree})" = d0396f0a40985290919224e536add4ae5a5d13b7
           test "$(git rev-parse HEAD:tools/ci_grouped_three.py)" = 2e8e8ce2d5aaf8636ce5ef0e2d3360e1f86d95ae
           test "$(git rev-parse HEAD:crates/nexus-cli/Cargo.toml)" = ebb031820e60f67942b8692c0f322370e9119754
           test "$(git rev-parse HEAD:crates/nexus-cli/ci/grouped_three.rs)" = e1e9f7440e8c2b1cb36c6600c50ec1236d0f948c
@@ -80,7 +84,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 2f761821f781da71b4503b244a62a83c0a16cfd8
+          test "$(git rev-parse HEAD^)" = ae070ae58cf353024e4a9314196cfead19a2f342
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/ci-grouped-three.yml
+          git checkout --detach HEAD^
+          test "$(git rev-parse HEAD)" = ae070ae58cf353024e4a9314196cfead19a2f342
+          test "$(git rev-parse HEAD^{tree})" = d0396f0a40985290919224e536add4ae5a5d13b7
           test "$(git rev-parse HEAD:tools/ci_grouped_three.py)" = 2e8e8ce2d5aaf8636ce5ef0e2d3360e1f86d95ae
           curl -fsS --max-time 60 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/medivhc/nexus-next/actions/runs/$GITHUB_RUN_ID/artifacts" -o "$RUNNER_TEMP/artifacts.json"
           python3 -B - <<'PY'
@@ -101,6 +109,47 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/ci_grouped_three.py compare "$RUNNER_TEMP/receipts/grouped-three-traditional/traditional.json" "$RUNNER_TEMP/receipts/grouped-three-grouped/grouped.json" "$RUNNER_TEMP/grouped-summary.json"
+      - name: Verify repeated source identity and compare independent cohort evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 60 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/medivhc/nexus-next/actions/artifacts/18041622668" -o "$RUNNER_TEMP/prior-meta.json"
+          curl -fsSL --max-time 60 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/medivhc/nexus-next/actions/artifacts/18041622668/zip" -o "$RUNNER_TEMP/prior.zip"
+          python3 -B - <<'PY'
+          import json,hashlib,os,zipfile
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])
+          meta=json.loads((root/"prior-meta.json").read_text())
+          digest="ed88771a45182cc8900a6d7b2d7af3a245fd9658e2279c8064043b678cce0ea0"
+          assert meta["id"]==18041622668 and meta["name"]=="grouped-three-summary" and not meta["expired"]
+          assert meta["workflow_run"]["id"]==52273350261 and meta["workflow_run"]["head_sha"]=="ae070ae58cf353024e4a9314196cfead19a2f342"
+          assert meta["digest"]=="sha256:"+digest and hashlib.sha256((root/"prior.zip").read_bytes()).hexdigest()==digest
+          with zipfile.ZipFile(root/"prior.zip") as z:
+              assert z.namelist()==["grouped-summary.json"]
+              prior=json.loads(z.read("grouped-summary.json"))
+          fresh=json.loads((root/"grouped-summary.json").read_text())
+          for s in (prior,fresh):
+              assert s["status"]=="PASS" and s["diagnostic_only"] is True and s["reuse_authorized"] is False
+              assert s["fresh_per_arm"]==18 and s["selected_binaries"]=={"traditional":3,"grouped":1}
+          for arm in ("traditional","grouped"):
+              r=json.loads((root/"receipts"/("grouped-three-"+arm)/(arm+".json")).read_text())
+              assert r["identity"]["head"]=="ae070ae58cf353024e4a9314196cfead19a2f342"
+              assert r["identity"]["tree"]=="d0396f0a40985290919224e536add4ae5a5d13b7"
+              assert r["identity"]["run_id"]==os.environ["GITHUB_RUN_ID"]
+          report={"diagnostic_only":True,"reuse_authorized":False,"production_eligible":False,
+              "scope":"two independent paired cohorts, same exact source, 18 fresh tests per arm; not global CI speed",
+              "cohorts":[{"run_id":"52273350261","summary":prior},{"run_id":os.environ["GITHUB_RUN_ID"],"summary":fresh}],
+              "within_cohort_reductions":[{"compile":1-s["compile_s"]["grouped"]/s["compile_s"]["traditional"],"wall":1-s["wall_s"]["grouped"]/s["wall_s"]["traditional"]} for s in (prior,fresh)]}
+          (root/"grouped-repeat.json").write_text(json.dumps(report,sort_keys=True))
+          print(json.dumps(report,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grouped-three-repeat
+          path: ${{ runner.temp }}/grouped-repeat.json
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: grouped-three-summary
