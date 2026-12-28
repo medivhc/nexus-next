@@ -143,7 +143,15 @@ if [ -n "$SUDO" ] && { [ "$CI_GROUP" = "l3-real-b" ] || [ "$CI_GROUP" = "all" ];
   test -x target/debug/nexus || { echo "Required fullnode helper missing" >&2; exit 1; }
   $SUDO setcap cap_net_admin+ep target/debug/nexus
 fi
+# The bound-owner helper is test-only. Run it through the existing real B
+# scenario using exactly the Cargo-selected library test executable.
+if [ "$(uname -s)" = Linux ] && shard_includes "L3 真实场景 B"; then
+  step "R261 bound owner test helper" cargo test --locked -p nexus-cli --lib --no-run --message-format=json
+  NEXUS_OWNER_DISPATCH_TEST_BIN=$(python3 -c 'import json,pathlib,sys; rows=[json.loads(x) for x in sys.stdin if x.startswith("{")]; hits=[r for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test") and pathlib.Path(r["manifest_path"]).resolve()==pathlib.Path("crates/nexus-cli/Cargo.toml").resolve()]; assert len(hits)==1; exe=pathlib.Path(hits[0]["executable"]); assert exe.is_absolute() and exe.resolve()==exe and exe.is_file() and exe.is_relative_to(pathlib.Path("target").resolve()); print(exe)' <"$CI_LOG")
+  export NEXUS_OWNER_DISPATCH_TEST_BIN
+fi
 step "L3 真实场景 B"           cargo test --quiet "${L3_REAL_B[@]}" -- real
+unset NEXUS_OWNER_DISPATCH_TEST_BIN
 if [ "$(uname -s)" = Linux ]; then
   step "Workspace 目录增量交付" cargo test --locked --quiet -p nexus-cli --test drive_delivery
   if [ "$CI_GROUP" = "l3-real-b" ]; then
