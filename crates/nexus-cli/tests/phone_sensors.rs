@@ -202,8 +202,8 @@ scenario! {
         assert!(w.cli_ok("phone", &["approval", "ls"]).await["approvals"].as_array().unwrap().is_empty());
 
         // MCP 拍照：照片作为 image 内容交回。
-        // 仿真与真实用例可在同一进程并行运行，每次场景都需要独立文件目录。
-        let fixture_dir = tempfile::Builder::new().prefix("nexus-r141-").tempdir().unwrap();
+        // 测试线程隔离仿真与真实用例，同一种子的两次仿真还必须使用相同路径。
+        let fixture_dir = nexus_testkit::local_dir("r141-sensors");
         let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
         let photo = temp_file(fixture_dir.path(), "photo.jpg", &jpeg);
         let input = format!(
