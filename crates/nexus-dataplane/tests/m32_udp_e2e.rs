@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nexus_dataplane::fib::{FibSnapshot, FibStore, SessionKeyEntry};
 use nexus_dataplane::udp_server::DataPlaneUdpServer;
@@ -14,6 +14,30 @@ use nexus_mesh_core::frame::{
 };
 use nexus_mesh_core::types::{CipherSuite, NodeShortId, SessionId};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+
+// A UDP receiver may observe a sent datagram before the sending worker
+// publishes its post-send statistics. Wait for that publication, not for
+// another packet/retransmission; all packet and nonce assertions remain exact.
+fn assert_eventual_stats(server: &DataPlaneUdpServer, forwarded: u64, dropped: u64) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let stats = server.stats();
+        assert!(
+            stats.forwarded <= forwarded,
+            "unexpected forwarding: {stats:?}"
+        );
+        assert!(stats.dropped <= dropped, "unexpected drops: {stats:?}");
+        if stats.forwarded == forwarded && stats.dropped == dropped {
+            assert_eq!(stats.local_delivered, 0);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "statistics did not converge: {stats:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 fn make_nonce(counter: u64) -> Nonce {
     let mut n = [0u8; 12];
@@ -152,6 +176,7 @@ fn f412_2_udp_server_forwards_unreliable_encrypted_datagrams() {
 
     let out_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_out).unwrap());
     let mut seen_nonces = std::collections::HashSet::new();
+    let mut seen_payloads = std::collections::HashSet::new();
     let mut buf = [0u8; 2048];
     for _ in 0..20 {
         let (n, _) = receiver.recv_from(&mut buf).unwrap();
@@ -167,22 +192,23 @@ fn f412_2_udp_server_forwards_unreliable_encrypted_datagrams() {
         let plain = out_key
             .open_in_place(make_nonce(hdr.counter), Aad::from(&h[..]), rest)
             .unwrap();
-        assert!(plain.starts_with(b"pkt-"));
+        assert!(seen_payloads.insert(String::from_utf8(plain.to_vec()).unwrap()));
     }
     assert_eq!(seen_nonces.len(), 20);
-    assert_eq!(server.stats().forwarded, 20);
+    assert_eq!(
+        seen_payloads,
+        (1..=20)
+            .map(|seq| format!("pkt-{seq}"))
+            .collect::<std::collections::HashSet<_>>()
+    );
+    assert_eventual_stats(&server, 20, 0);
 
     // 负向验证：跨 4 个 worker 重放同一帧 10 次，必须全部被防重放窗口拦截
     for _ in 0..10 {
         sender.send_to(&first_pkt, server_addr).unwrap();
     }
-    std::thread::sleep(Duration::from_millis(80));
-    let stats = server.stats();
-    assert_eq!(
-        stats.forwarded, 20,
-        "replayed packets must never be forwarded"
-    );
-    assert_eq!(stats.dropped, 10, "all 10 replayed packets must be dropped");
+    // Every replay must be accounted for, with no extra forwarded datagram.
+    assert_eventual_stats(&server, 20, 10);
     server.shutdown();
 }
 
@@ -250,10 +276,15 @@ fn f412_2_batch_mmsg_forwards_128_burst_and_reports_offload_caps() {
         let plain = out_key
             .open_in_place(make_nonce(hdr.counter), Aad::from(&h[..]), rest)
             .unwrap();
-        seen_payloads.insert(String::from_utf8(plain.to_vec()).unwrap());
+        assert!(seen_payloads.insert(String::from_utf8(plain.to_vec()).unwrap()));
     }
     assert_eq!(seen_nonces.len(), BURST as usize);
-    assert_eq!(seen_payloads.len(), BURST as usize);
-    assert_eq!(server.stats().forwarded, BURST);
+    assert_eq!(
+        seen_payloads,
+        (1..=BURST)
+            .map(|seq| format!("burst-{seq:04}"))
+            .collect::<std::collections::HashSet<_>>()
+    );
+    assert_eventual_stats(&server, BURST, 0);
     server.shutdown();
 }
