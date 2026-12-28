@@ -1,4 +1,4 @@
-name: Exact Linux remote FD diagnostic
+name: Exact Linux remote FD subtype diagnostic
 on:
   push:
     branches: [diagnostic/task-authority-integrated-main]
@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 35
     env:
       SOURCE: 0907587731db80bfbef20720115b8d35b7ca8bd1
-      RETAINED: 9201e68e69d3cadc60ca7ff6f4fe950046a32d6a
+      RETAINED: 4ffcc578ad75933341a1db4b82a0e402667d92ac
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,13 +32,23 @@ jobs:
         with:
           save-if: false
       - name: Build exact formal release targets
+        id: build
         run: |
           cargo build --locked --release -p nexus-cli --bin nexus
           cargo build --locked --release -p nexus-fabric-iroh --example local_relay
           rustc --version
           printf 'source=%s\n' "$(git rev-parse HEAD)"
+      - name: Verify owned socket classifier and closure
+        run: PYTHONPATH="$PWD/tools" python3 -B "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" --self-test
       - name: Exact private Linux fixture with owned FD telemetry
         run: |
           set -euo pipefail
           sudo env PYTHONPATH="$PWD/tools" python3 -u "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" \
+            --bin target/release/nexus --relay-bin target/release/examples/local_relay
+      - name: Independent idle startup control (no enrolled peer or policy calls)
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          parent=$(readlink /proc/self/ns/net)
+          sudo env PYTHONPATH="$PWD/tools" NX_FD_PARENT_NETNS="$parent" unshare --net -- python3 -u "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" --idle-control \
             --bin target/release/nexus --relay-bin target/release/examples/local_relay
