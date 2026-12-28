@@ -5533,7 +5533,12 @@ async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str,
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let mut session = open_workspace_http(ctl, node, name).await.map_err(|(code,kind,_)| (code,kind))?;
+                    let started=std::time::Instant::now();
+                    let opened=open_workspace_http(ctl, node, name).await;
+                    if std::env::var_os("NEXUS_DIAG_HTTP_FORWARD_OPEN").as_deref()==Some(std::ffi::OsStr::new("1")) {
+                        eprintln!("NX_HTTP_FORWARD_OPEN {} {}",started.elapsed().as_micros(),u8::from(opened.is_ok()));
+                    }
+                    let mut session = opened.map_err(|(code,kind,_)| (code,kind))?;
                     let (mut rd, mut wr) = socket.into_split();
                     workspace_http_pipe(&mut session, &mut rd, &mut wr).await;
                     Ok::<(), (i32, &'static str)>(())
@@ -5677,7 +5682,12 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_connect(ctl, node, name, port).await else { return };
+                    let started=std::time::Instant::now();
+                    let opened=open_connect(ctl, node, name, port).await;
+                    if std::env::var_os("NEXUS_DIAG_HTTP_FORWARD_OPEN").as_deref()==Some(std::ffi::OsStr::new("1")) {
+                        eprintln!("NX_HTTP_FORWARD_OPEN {} {}",started.elapsed().as_micros(),u8::from(opened.is_ok()));
+                    }
+                    let Ok(mut session) = opened else { return };
                     let (mut rd, mut wr) = socket.into_split();
                     pipe(&mut session, &mut rd, &mut wr).await;
                 });
