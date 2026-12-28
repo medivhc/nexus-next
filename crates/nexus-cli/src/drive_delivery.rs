@@ -999,13 +999,20 @@ struct VerifiedPrivatePublication<'a> {
     requests: Vec<PrivateSourceRequest<'a>>,
 }
 
+struct PrivatePublicationPaths<'a> {
+    owner: &'a Path,
+    stage: &'a Path,
+    result: &'a Path,
+}
+
 impl<'a> VerifiedPrivatePublication<'a> {
     fn prepare(
-        lock: nix::fcntl::Flock<fs::File>, owner: &'a Path,
-        stage: &'a Path, result: &'a Path, desired: &Snapshot,
+        lock: nix::fcntl::Flock<fs::File>, paths: PrivatePublicationPaths<'a>,
+        desired: &Snapshot,
         identity: Option<PrivateSourceIdentity>, deadline: Option<Instant>,
         requests: Vec<PrivateSourceRequest<'a>>,
     ) -> Result<Self, Failure> {
+        let PrivatePublicationPaths { owner, stage, result } = paths;
         // All potentially lengthy file reads happen before platform monitor.
         private_tree_state(stage, desired, true)?;
         Ok(Self { _lock: lock, owner, stage, result, identity, deadline, requests })
@@ -1165,7 +1172,8 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     let requests: Vec<_> = fresh.iter().map(|(path, file)| PrivateSourceRequest {
         job, path, commit: at, content: file.content, size: file.size,
     }).collect();
-    let prepared = VerifiedPrivatePublication::prepare(lock, &owner, &stage, &result, &desired,
+    let prepared = VerifiedPrivatePublication::prepare(lock,
+        PrivatePublicationPaths { owner: &owner, stage: &stage, result: &result }, &desired,
         identity, deadline, requests)?;
     // A fully staged source still needs fresh owner/authority verification.
     // Do it after tree verification and before acquiring native publication guards.
@@ -1243,7 +1251,8 @@ mod tests {
             };
             let request = PrivateSourceRequest { job: "fixture", path: "work:/a", commit: "pinned",
                 content: file.content, size: file.size };
-            let prepared = VerifiedPrivatePublication::prepare(lock, &owner, &stage, &result, &desired,
+            let prepared = VerifiedPrivatePublication::prepare(lock,
+                PrivatePublicationPaths { owner: &owner, stage: &stage, result: &result }, &desired,
                 Some(PrivateSourceIdentity::new("fixture", 1).unwrap()), Some(expiry), vec![request]);
             if case == "corrupt" {
                 assert!(prepared.is_err());

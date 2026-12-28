@@ -313,6 +313,7 @@ public final class WorkspaceDownloadActivity extends Activity {
                         rendered = false;
                         if (result == null) {
                             render();
+                            detail.setText(detail.getText() + "\n来源或网络路径尚未确认；不会回退到 Workspace。");
                             Toast.makeText(WorkspaceDownloadActivity.this, "来源或网络路径尚未确认", Toast.LENGTH_LONG).show();
                             return;
                         }
