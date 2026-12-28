@@ -620,55 +620,175 @@ mod topology_update_tests {
     use nexus_mesh_core::ospf::{Ipv4Cidr, SubnetRouteDecision};
     use std::collections::BTreeSet;
 
-    fn id(n: u8) -> NodeId { NodeId([n; 32]) }
+    fn id(n: u8) -> NodeId {
+        NodeId([n; 32])
+    }
 
     fn plane() -> OspfControlPlane {
-        OspfControlPlane::new(id(1), NodeRole::Router, false, NetworkId([9; 32]), vec![id(1), id(2)]).unwrap()
+        OspfControlPlane::new(
+            id(1),
+            NodeRole::Router,
+            false,
+            NetworkId([9; 32]),
+            vec![id(1), id(2)],
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn identical_new_sequence_does_not_rebuild_but_acl_is_immediate() {
         let cp = plane();
         let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
-        let allowed = SubnetAnnouncement { cidr, allowed_sources: None };
-        let denied = SubnetAnnouncement { cidr, allowed_sources: Some(BTreeSet::new()) };
-        cp.publish_local_state(vec![], vec![allowed.clone()]).await.unwrap();
+        let allowed = SubnetAnnouncement {
+            cidr,
+            allowed_sources: None,
+        };
+        let denied = SubnetAnnouncement {
+            cidr,
+            allowed_sources: Some(BTreeSet::new()),
+        };
+        cp.publish_local_state(vec![], vec![allowed.clone()])
+            .await
+            .unwrap();
         let first = cp.snapshot().await;
-        cp.publish_local_state(vec![], vec![allowed]).await.unwrap();
-        let second = cp.snapshot().await;
-        assert!(Arc::ptr_eq(&first.routing, &second.routing));
-        assert!(matches!(second.routing.lookup_subnet([10, 21, 0, 1], &id(2)), SubnetRouteDecision::Forward { .. }));
+        for _ in 0..32 {
+            cp.publish_local_state(vec![], vec![allowed.clone()])
+                .await
+                .unwrap();
+            let same = cp.snapshot().await;
+            assert!(Arc::ptr_eq(&first.routing, &same.routing));
+            assert!(Arc::ptr_eq(&first.ipam, &same.ipam));
+            assert!(Arc::ptr_eq(&first.dns, &same.dns));
+        }
+        assert_eq!(cp.current_lsa_seq().await, 33);
+        assert!(matches!(
+            first.routing.lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::Forward { .. }
+        ));
         cp.publish_local_state(vec![], vec![denied]).await.unwrap();
-        let third = cp.snapshot().await;
-        assert!(!Arc::ptr_eq(&second.routing, &third.routing));
-        assert!(matches!(third.routing.lookup_subnet([10, 21, 0, 1], &id(2)), SubnetRouteDecision::DeniedByAcl { .. }));
+        let denied = cp.snapshot().await;
+        assert!(!Arc::ptr_eq(&first.routing, &denied.routing));
+        assert!(matches!(
+            denied.routing.lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::DeniedByAcl { .. }
+        ));
+    }
+
+    async fn wait_for_dirty(cp: &OspfControlPlane) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !cp.topology_dirty.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn concurrent_newer_version_cannot_be_overwritten_by_old() {
-        let cp = plane();
+        let cp = Arc::new(plane());
         let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
-        let lsa = |seq, allowed_sources| ControlEnvelope::Lsa(LinkStateAdvertisement {
-            origin: id(2), seq, role: NodeRole::Router, public_backbone: false, neighbors: vec![],
-            proxy_subnets: vec![SubnetAnnouncement { cidr, allowed_sources }],
-        }).encode().unwrap();
+        let lsa = |seq, allowed_sources| {
+            ControlEnvelope::Lsa(LinkStateAdvertisement {
+                origin: id(2),
+                seq,
+                role: NodeRole::Router,
+                public_backbone: false,
+                neighbors: vec![],
+                proxy_subnets: vec![SubnetAnnouncement {
+                    cidr,
+                    allowed_sources,
+                }],
+            })
+            .encode()
+            .unwrap()
+        };
         let older = lsa(1, None);
         let newer = lsa(2, Some(BTreeSet::new()));
-        let (a,b) = tokio::join!(cp.on_control_payload(id(2), &newer), cp.on_control_payload(id(2), &older));
-        assert!(a.unwrap());
-        assert!(!b.unwrap());
+        // Stall the older rebuild before publication, then submit the newer
+        // version concurrently. It must not publish before the older one.
+        let blocked = cp.snapshot.write().await;
+        let a = Arc::clone(&cp);
+        let old_for_task = older.clone();
+        let first = tokio::spawn(async move {
+            a.on_control_payload(id(2), &old_for_task).await.unwrap()
+        });
+        wait_for_dirty(&cp).await;
+        let b = Arc::clone(&cp);
+        let second =
+            tokio::spawn(async move { b.on_control_payload(id(2), &newer).await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "newer update must wait for older publication"
+        );
+        drop(blocked);
+        assert!(first.await.unwrap());
+        assert!(second.await.unwrap());
+        assert!(!cp.on_control_payload(id(2), &older).await.unwrap());
         assert_eq!(cp.last_lsa_seq.read().await.get(&id(2)), Some(&2));
         let snapshot = cp.snapshot().await;
         assert_eq!(snapshot.routing.subnet_gateways.len(), 1);
-        assert_eq!(snapshot.routing.subnet_gateways[0].1.allowed_sources, Some(BTreeSet::new()));
+        assert_eq!(
+            snapshot.routing.subnet_gateways[0].1.allowed_sources,
+            Some(BTreeSet::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_publication_rebuilds_before_next_read() {
+        let cp = Arc::new(plane());
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        cp.publish_local_state(
+            vec![],
+            vec![SubnetAnnouncement {
+                cidr,
+                allowed_sources: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let blocked = cp.snapshot.write().await;
+        let worker = Arc::clone(&cp);
+        let task = tokio::spawn(async move {
+            worker
+                .publish_local_state(
+                    vec![],
+                    vec![SubnetAnnouncement {
+                        cidr,
+                        allowed_sources: Some(BTreeSet::new()),
+                    }],
+                )
+                .await
+                .unwrap();
+        });
+        wait_for_dirty(&cp).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(blocked);
+        assert!(matches!(
+            cp.snapshot()
+                .await
+                .routing
+                .lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::DeniedByAcl { .. }
+        ));
+        assert!(!cp.topology_dirty.load(Ordering::Acquire));
     }
 
     #[tokio::test]
     async fn leaf_updates_advance_replay_protection_without_flooding() {
         let cp = plane();
         let raw = ControlEnvelope::Lsa(LinkStateAdvertisement {
-            origin: id(2), seq: 1, role: NodeRole::Leaf, public_backbone: false, neighbors: vec![], proxy_subnets: vec![],
-        }).encode().unwrap();
+            origin: id(2),
+            seq: 1,
+            role: NodeRole::Leaf,
+            public_backbone: false,
+            neighbors: vec![],
+            proxy_subnets: vec![],
+        })
+        .encode()
+        .unwrap();
         assert!(!cp.on_control_payload(id(2), &raw).await.unwrap());
         assert_eq!(cp.last_lsa_seq.read().await.get(&id(2)), Some(&1));
         let first = cp.snapshot().await;
