@@ -48,11 +48,12 @@ public final class TaskAuthorityActivity extends Activity {
         target=field(col,"执行节点 ID（64 位十六进制）","");
         input=field(col,"Echo 内容（UTF-8）","");
         ttl=field(col,"TTL（毫秒）","60000");
+        authority.setContentDescription("task_authority_id"); target.setContentDescription("task_authority_target"); input.setContentDescription("task_authority_input"); ttl.setContentDescription("task_authority_ttl");
         button(col,"创建本地草稿并预览",()->{
             try { request("",authority.getText().toString(),target.getText().toString(),input.getText().toString(),Long.parseLong(ttl.getText().toString())); }
             catch(NumberFormatException e) { notice.setText("TTL 无效"); }
-        });
-        button(col,"刷新本地草稿与回执",this::refresh);
+        }).setContentDescription("task_authority_draft");
+        button(col,"刷新本地草稿与回执",this::refresh).setContentDescription("task_authority_refresh");
         notice=text(col,"");
         details=text(col,""); details.setTypeface(Typeface.MONOSPACE); details.setTextIsSelectable(true);
         confirm=button(col,"确认发送此精确任务",()->{
@@ -65,6 +66,7 @@ public final class TaskAuthorityActivity extends Activity {
         });
         confirm.setContentDescription("task_authority_confirm");
         dismiss=button(col,"取消预览（保留草稿）",()->{clearPreview();refresh();});
+        dismiss.setContentDescription("task_authority_dismiss");
         text(col,"本地任务记录");
         records=new LinearLayout(this); records.setOrientation(LinearLayout.VERTICAL); col.addView(records);
         clearPreview();
@@ -116,7 +118,7 @@ public final class TaskAuthorityActivity extends Activity {
                     for(int i=0;i<rows.length();i++){
                         JSONObject item=rows.getJSONObject(i);
                         final String id=item.getString("intent_id");
-                        button(records,id+"\n"+item.getString("state"),()->request(id,"","","",0));
+                        button(records,id+"\n"+item.getString("state"),()->request(id,"","","",0)).setContentDescription("task_authority_record_"+id);
                     }
                 }catch(Exception e){text(records,"当前节点未就绪，无法读取本地记录；稍后刷新。");}
             });
