@@ -27,7 +27,8 @@ pub const WIRE_VERSION: u16 = 19;
 /// 19.34 (R261): append-only metadata task pagination.
 /// 19.35: experimental Task Authority owner operations (native only).
 /// 19.36: native typed Task Authority target operations.
-pub const WIRE_MINOR: u16 = 36;
+/// 19.37: native typed HTTP service connect, atomic publisher-side protocol validation.
+pub const WIRE_MINOR: u16 = 37;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -407,6 +408,9 @@ pub enum Request {
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest),
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
+    /// Owner-device-only HTTP tunnel: validate current published protocol on the serving node before opening the stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    WorkspaceHttpConnect { name: String },
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -932,6 +936,8 @@ impl Request {
     pub fn class(&self) -> TrafficClass {
         match self {
             Request::Exec(_) => TrafficClass::Normal,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::WorkspaceHttpConnect { .. } => TrafficClass::Bulk,
             Request::SvcConnect { .. }
             | Request::ExitConnect { .. }
             | Request::DriveGet { .. }
@@ -2880,6 +2886,21 @@ mod tests {
         let cap=super::CtlRequest::WorkspaceHttpCapability {node:"home".into(),name:"web".into()};
         let cap_bytes=postcard::to_allocvec(&cap).unwrap();
         assert_eq!(&cap_bytes[..2],&[0xb4,0x01]);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn workspace_http_remote_request_is_append_only() {
+        let old=super::Request::SvcConnect { name:"web".into() };
+        assert_eq!(postcard::to_allocvec(&old).unwrap(),vec![10,3,b'w',b'e',b'b']);
+        let typed=super::Request::WorkspaceHttpConnect { name:"web".into() };
+        let bytes=postcard::to_allocvec(&typed).unwrap();
+        assert_eq!(bytes,vec![79,3,b'w',b'e',b'b']);
+        assert_eq!(typed.class(),super::TrafficClass::Bulk);
+        assert_eq!(typed.class().priority(),old.class().priority());
+        let header=super::RequestHeader::new(0,nexus_core_proto::authz::Principal::Device,&typed);
+        assert_eq!(header.minor,37);
+        assert_eq!(header.request("test").unwrap(),typed);
     }
 
     use super::*;

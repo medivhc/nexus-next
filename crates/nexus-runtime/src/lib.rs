@@ -551,7 +551,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
             return Err(err(ErrorCode::Denied, "常驻设备不提供网页硬件能力"));
         }
         Request::SensorCapture { kind, .. } => return sensor::sensor_action(node, *kind).map(Some),
-        Request::SvcConnect { name } | Request::SvcDatagram { name } | Request::SvcHealth { name, .. } => {
+        Request::SvcConnect { name } | Request::WorkspaceHttpConnect { name } | Request::SvcDatagram { name } | Request::SvcHealth { name, .. } => {
             if !valid_segment(name) {
                 return Err(err(ErrorCode::InvalidInput, format!("服务名 {name:?} 不合法：只能用字母、数字、- 和 _")));
             }
@@ -1558,6 +1558,14 @@ impl<T: Transport, S: System> Node<T, S> {
             Ok(None) => return Dispatch::Reply(Response::Error(err(ErrorCode::InvalidInput, "这个请求不能在此协议上使用"))),
             Err(e) => return Dispatch::Reply(Response::Error(e)),
         };
+        // Scoped HTTP is a device-owner capability, not an Agent/Web raw transport.
+        // Audit an explicit denial before approval or service lookup.
+        if matches!(&body, Request::WorkspaceHttpConnect { .. }) && !matches!(&header.principal, Principal::Device) {
+            let mut verdict = authz::decide(&Context { roster: &roster, me: self.me(), now: self.system.now() }, peer, &header.principal, &action);
+            verdict.audit.outcome = Outcome::Deny(DenyReason::NoMatchingGrant);
+            self.audit(&roster, &verdict.audit);
+            return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "Workspace HTTP tunnel requires owner device identity")));
+        }
         match self.gate(&roster, peer, &header.principal, &action) {
             Err(e) => return Dispatch::Reply(Response::Error(e)),
             Ok(approval::Gate::Ask) => return Dispatch::Ask { peer, header: Box::new(header), body: Box::new(body), action },
@@ -1645,6 +1653,18 @@ impl<T: Transport, S: System> Node<T, S> {
                     Some(Ok(port_groups::GroupDispatch::Datagram { addr, name })) => return Dispatch::Datagram { addr, name },
                     Some(Err(resp)) => resp,
                     None => Response::Error(internal("端口组请求没有被处理")),
+                }
+            }
+            Request::WorkspaceHttpConnect { name } => {
+                // One borrow: validate and capture the CURRENT registered address.
+                // The stream opens only this captured HTTP endpoint, with no name re-lookup.
+                if !matches!(&header.principal, Principal::Device) {
+                    Response::Error(err(ErrorCode::Denied, "Workspace HTTP tunnel requires owner device identity"))
+                } else {
+                    match self.workspace_http_service_addr(&name) {
+                        Ok(addr) => return Dispatch::Pipe { addr, name },
+                        Err(e) => Response::Error(e),
+                    }
                 }
             }
             Request::SvcConnect { name } => match self.services.borrow().iter().find(|s| s.name == name).map(|s| (s.addr, s.proto == "udp")) {
@@ -3953,9 +3973,13 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await;
     }
 
-    /// Local-only negotiation and registration preflight; no upstream TCP
-    /// connection. Remote metadata is authenticated but may change later, so
-    /// each actual scoped connect rechecks it (not a remote atomic guarantee).
+    fn workspace_http_service_addr(&self, name: &str) -> Result<std::net::SocketAddr, WireError> {
+        self.services.borrow().iter().find(|s| s.name==name && s.proto=="http")
+            .map(|s|s.addr).ok_or_else(|| err(ErrorCode::Denied,"Workspace HTTP tunnel requires a current published HTTP service"))
+    }
+
+    /// Local control capability only: remote support and registration are
+    /// checked atomically by the real typed connect RPC, not at listener bind.
     async fn workspace_http_validate(&self, node: &str, name: &str, agent: Option<&AgentCredential>) -> Result<(), WireError> {
         if agent.is_some() {
             return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires local owner"));
@@ -3964,10 +3988,10 @@ impl<T: Transport, S: System> Node<T, S> {
         if device.node_id != self.me() && !<T::Conn as Connection>::supports_stream_abort() {
             return Err(err(ErrorCode::UnsupportedVersion, "Workspace HTTP tunnel requires explicit transport abort support"));
         }
-        let (_, services) = self.remote_services(node, None).await?;
-        if !services.iter().any(|service| service.name == name && service.proto == "http") {
-            return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires a published HTTP service"));
+        if !valid_segment(name) {
+            return Err(err(ErrorCode::InvalidInput,"invalid HTTP service name"));
         }
+        if device.node_id == self.me() { self.workspace_http_service_addr(name)?; }
         Ok(())
     }
 
@@ -3985,6 +4009,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         let body = match port {
+            None if abortable => Request::WorkspaceHttpConnect { name: name.to_string() },
             None => Request::SvcConnect { name: name.to_string() },
             Some(port) => Request::SvcGroupConnect { name: name.to_string(), port },
         };
@@ -4001,7 +4026,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(e) => Err(e),
             };
             let addr = check.and_then(|()| match port {
-                None if abortable => self.services.borrow().iter().find(|s| s.name==name && s.proto=="http").map(|s|s.addr).ok_or_else(|| err(ErrorCode::Denied,"Workspace HTTP registration changed")),
+                None if abortable => self.workspace_http_service_addr(name),
                 None => self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))),
                 Some(port) => self.group_target(&device.name, name, nexus_net_core::port_group::PortProto::Tcp, port),
             });
@@ -6256,6 +6281,91 @@ mod tests {
         node.connect("home","tcp",None,None,server,true).await;
         assert!(matches!(client.rx.recv().await,Some(CtlResponse::Error(_))));
         assert!(state.tcp_targets.borrow().contains_key(&addr),"typed denial opened non-HTTP upstream");
+    }
+
+    #[tokio::test]
+    async fn workspace_http_remote_rpc_valid_and_registration_change() {
+        let state=Rc::new(TestState::default());
+        let node=Node::new(TestTransport::default(),TestSystem(state.clone()),"home").unwrap();
+        node.init(None).unwrap();
+        let peer=NodeId([2;32]);
+        let mut roster=node.roster().unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        roster.devices.push(Device {node_id:peer,name:"peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let addr="127.0.0.1:19193".parse().unwrap();
+        let typed=Request::WorkspaceHttpConnect {name:"web".into()};
+        let generic=Request::SvcConnect {name:"web".into()};
+        assert_eq!(required_action(&typed,"home").unwrap(),required_action(&generic,"home").unwrap());
+        for (proto,body) in [("http",typed.clone()),("tcp",generic.clone())] {
+            node.publish("web".into(),addr,proto.into(),vec![]).unwrap();
+            let (local,mut producer)=tokio::io::duplex(4096);
+            state.tcp_targets.borrow_mut().insert(addr,local);
+            if proto=="tcp" {
+                let (mut client,server)=tokio::io::duplex(4096);
+                let conn=TestConnection::default();
+                let serve=node.serve_stream(&conn,peer,Proto::Rpc,server);
+                let call=async {
+                    write_msg(&mut client,&RequestHeader::new(node.roster_version(),Principal::Device,&typed)).await.unwrap();
+                    assert!(matches!(read_response(&mut client).await.unwrap(),Response::Error(e) if e.code==ErrorCode::Denied));
+                    client.shutdown().await.unwrap();
+                };
+                tokio::time::timeout(Duration::from_secs(3),async { tokio::join!(serve,call); }).await.unwrap();
+                assert!(state.tcp_targets.borrow().contains_key(&addr),"typed connect dialed republished TCP service");
+            }
+            let (mut client,server)=tokio::io::duplex(4096);
+            let conn=TestConnection::default();
+            let serve=node.serve_stream(&conn,peer,Proto::Rpc,server);
+            let call=async {
+                write_msg(&mut client,&RequestHeader::new(node.roster_version(),Principal::Device,&body)).await.unwrap();
+                assert!(matches!(read_response(&mut client).await.unwrap(),Response::Ok));
+                client.write_all(b"GET").await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut result=Vec::new();client.read_to_end(&mut result).await.unwrap();
+                assert_eq!(&result,b"body");
+            };
+            let producer_task=async {
+                let mut req=Vec::new();producer.read_to_end(&mut req).await.unwrap();
+                assert_eq!(&req,b"GET");
+                producer.write_all(b"body").await.unwrap();producer.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(3),async { tokio::join!(serve,call,producer_task); }).await.unwrap();
+            node.unpublish("web").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_http_remote_non_device_and_unknown_peer_denied() {
+        let state=Rc::new(TestState::default());
+        let node=Node::new(TestTransport::default(),TestSystem(state.clone()),"home").unwrap();
+        node.init(None).unwrap();
+        let peer=NodeId([2;32]);
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let addr="127.0.0.1:19194".parse().unwrap();
+        node.publish("web".into(),addr,"http".into(),vec![]).unwrap();
+        let (local,_producer)=tokio::io::duplex(4096);state.tcp_targets.borrow_mut().insert(addr,local);
+        let typed=Request::WorkspaceHttpConnect {name:"web".into()};
+        let secret=SecretKey::from_seed([9;32]);
+        let cert=AgentCert {agent:secret.public(),label:"agent".into(),not_before:Timestamp(0),not_after:Timestamp(10000),grants:vec![parse_grant("svc.connect@home/svc/web").unwrap()]}.issue(&root);
+        let assertion=Assertion {target:node.me(),action:required_action(&typed,"home").unwrap().unwrap(),issued_at:Timestamp(0),nonce:[1;16]};
+        let signature=assertion.sign(&secret);
+        let web=WebSession {credential_id:vec![9],browser:peer,label:"web".into(),issuer:node.me(),issued_at:Timestamp(0),not_after:Timestamp(10000)}.sign(&secret);
+        for (remote,principal) in [(peer,Principal::Agent {cert,assertion,signature}),(peer,Principal::Web {session:web}),(NodeId([3;32]),Principal::Device)] {
+            let (mut client,server)=tokio::io::duplex(4096);
+            let conn=TestConnection::default();
+            let serve=node.serve_stream(&conn,remote,Proto::Rpc,server);
+            let call=async {
+                write_msg(&mut client,&RequestHeader::new(node.roster_version(),principal,&typed)).await.unwrap();
+                assert!(matches!(read_response(&mut client).await.unwrap(),Response::Error(e) if e.code==ErrorCode::Denied));
+                client.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(3),async { tokio::join!(serve,call); }).await.unwrap();
+            assert!(state.tcp_targets.borrow().contains_key(&addr),"denied principal connected to producer");
+        }
     }
 
     #[tokio::test]

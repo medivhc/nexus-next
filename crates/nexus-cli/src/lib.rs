@@ -5510,8 +5510,8 @@ async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str,
         Ok(a) if a.ip().is_loopback() => a,
         _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel requires a loopback address"),
     };
-    // Side-effect-free local capability check; no producer TCP connection
-    // is opened until an actual downloader connects to this listener.
+    // Local capability check only. Actual remote protocol support and HTTP
+    // registration are established by the first typed connection; no probe.
     match call(ctl, CtlRequest::WorkspaceHttpCapability { node: node.to_string(), name: name.to_string() }).await {
         Ok(CtlResponse::Ok) => {}
         Ok(CtlResponse::Error(e)) => {
@@ -5533,12 +5533,20 @@ async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str,
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_workspace_http(ctl, node, name).await else { return };
+                    let mut session = open_workspace_http(ctl, node, name).await.map_err(|(code,kind,_)| (code,kind))?;
                     let (mut rd, mut wr) = socket.into_split();
                     workspace_http_pipe(&mut session, &mut rd, &mut wr).await;
+                    Ok::<(), (i32, &'static str)>(())
                 });
             }
-            Some(()) = futures_util::StreamExt::next(&mut conns), if !conns.is_empty() => {}
+            Some(result) = futures_util::StreamExt::next(&mut conns), if !conns.is_empty() => {
+                if let Err((code, kind)) = result {
+                    // No raw URLs or peer messages; explicit version failure
+                    // ends this opt-in listener, never silently opens generic.
+                    sink.err(format!("Workspace HTTP connection failed: {kind}\n").as_bytes());
+                    if code == EXIT_VERSION { return code; }
+                }
+            }
         }
     }
 }
