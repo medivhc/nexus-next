@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use nexus_mesh_core::types::NodeId;
@@ -35,6 +35,62 @@ const MAX_STREAMS: usize = 64;
 const REGISTER_SIGN_DOMAIN: &[u8] = b"nexus/relay-register/v1\0";
 /// 签名注册允许的墙上时钟偏差窗口（秒）。
 const REGISTER_MAX_SKEW_SECS: u64 = 120;
+
+/// 每源 Forward 包令牌桶持续速率（包/秒）。mesh-v2 数据面单节点典型转发节奏
+/// 远低于 20 pps（心跳 + 少量数据帧），50 pps 提供 2.5 倍余量，同时把单源
+/// 持续速率压到远低于 443 复用端口的 UDP 收包处理能力，防止单源挤占中继。
+const RELAY_FORWARD_RATE_PER_SEC: f64 = 50.0;
+/// 令牌桶容量（包），允许约 2 秒的瞬时突发后触发限速；突发上限同时也
+/// 限定了单源瞬间可占用的 recv 队列深度。
+const RELAY_FORWARD_BURST_CAPACITY: f64 = 100.0;
+/// UDP 表项空闲 TTL：超过该时长没有任何活跃包（签名注册刷新或 Forward）
+/// 即视为失活并驱逐。取值远大于常见 NAT UDP 映射超时（30-60 秒），保证
+/// NAT 后节点在 TTL 内正常续活，公网场景不会表满拒绝新节点。
+const PEER_ENTRY_TTL: Duration = Duration::from_secs(300);
+/// 视为“活跃 keep-alive”的窗口：last_seen 落在该窗口内的表项在满表驱逐
+/// 时受保护（不参与驱逐），防止活跃连接被新注册挤出。
+const KEEP_ALIVE_ACTIVE: Duration = Duration::from_secs(60);
+/// 老化清扫任务的运行周期。
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// 空闲限速桶的回收 TTL，防止按源限速映射随源数量无限增长。
+const RATE_BUCKET_TTL: Duration = Duration::from_secs(300);
+
+/// 每源 Forward 包令牌桶：按源 `SocketAddr` 维度限速（源 NodeId 不可信，
+/// UDP 包无法在盲转层验证身份，addr 是中继可观测且不可伪造的维度）。
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(now: Instant) -> Self {
+        Self { tokens: RELAY_FORWARD_BURST_CAPACITY, last_refill: now }
+    }
+
+    /// 按流逝时间补充令牌并尝试消耗一个；不足则拒绝（丢弃该包）。
+    fn try_take(&mut self, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * RELAY_FORWARD_RATE_PER_SEC)
+            .min(RELAY_FORWARD_BURST_CAPACITY);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+type RateBuckets = Arc<Mutex<HashMap<SocketAddr, TokenBucket>>>;
+
+/// 从源对应的令牌桶消耗一个 Forward 包令牌；返回 false 表示应限速丢弃。
+fn consume_forward_token(buckets: &RateBuckets, src: SocketAddr) -> bool {
+    let now = Instant::now();
+    let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = guard.entry(src).or_insert_with(|| TokenBucket::new(now));
+    bucket.try_take(now)
+}
 
 fn wall_time_secs() -> u64 {
     SystemTime::now()
@@ -164,6 +220,8 @@ pub fn decode_relay_packet(buf: &[u8]) -> Option<RelayPacket<'_>> {
 struct RegisteredEntry {
     owner_id: u64,
     sink: PeerSink,
+    /// 最近一次活跃时刻（注册/续注册/收发 UDP 包），用于 TTL 老化与满表驱逐。
+    last_seen: Instant,
 }
 
 #[derive(Clone)]
@@ -191,10 +249,28 @@ fn register_signed_peer(
     sink: PeerSink,
 ) -> bool {
     if !table.contains_key(&id) && table.len() >= MAX_PEERS {
-        return false;
+        // 表满：优先驱逐最久未活跃的 UDP 表项；有活跃 keep-alive 的表项
+        // （KEEP_ALIVE_ACTIVE 窗口内刷新过）以及 TCP 流表项（由连接生命周期
+        // 管理回收）均受保护；全部受保护时拒绝新注册。
+        let now = Instant::now();
+        let victim = table
+            .iter()
+            .filter(|(_, e)| {
+                matches!(e.sink, PeerSink::Udp(_))
+                    && now.duration_since(e.last_seen) > KEEP_ALIVE_ACTIVE
+            })
+            .min_by_key(|(_, e)| e.last_seen)
+            .map(|(k, _)| *k);
+        let Some(victim) = victim else {
+            return false;
+        };
+        table.remove(&victim);
     }
     // 经 Ed25519 签名认证后的合法节点可平滑覆盖自身旧连接注册。
-    table.insert(id, RegisteredEntry { owner_id, sink });
+    table.insert(
+        id,
+        RegisteredEntry { owner_id, sink, last_seen: Instant::now() },
+    );
     true
 }
 
@@ -240,6 +316,7 @@ impl RelayServer {
             .map_err(io::Error::other)?;
 
         let table: RelayTable = Arc::new(RwLock::new(HashMap::new()));
+        let rate_buckets: RateBuckets = Arc::new(Mutex::new(HashMap::new()));
         let next_owner = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -247,6 +324,7 @@ impl RelayServer {
         {
             let sock = Arc::clone(&udp_socket);
             let tbl = Arc::clone(&table);
+            let rate_buckets = Arc::clone(&rate_buckets);
             let owner_seq = Arc::clone(&next_owner);
             let mut rx = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -267,9 +345,21 @@ impl RelayServer {
                                     }
                                 }
                                 Some(RelayPacket::Forward { dst, payload }) => {
+                                    // 每源限速：超出发送速率预算的 Forward 包直接丢弃。
+                                    if !consume_forward_token(&rate_buckets, src) {
+                                        continue;
+                                    }
                                     let sink = {
-                                        let guard = tbl.read().await;
-                                        if !guard.values().any(|e| e.sink.same_connection(&PeerSink::Udp(src))) {
+                                        let mut guard = tbl.write().await;
+                                        let mut src_ok = false;
+                                        for e in guard.values_mut() {
+                                            if e.sink.same_connection(&PeerSink::Udp(src)) {
+                                                e.last_seen = Instant::now();
+                                                src_ok = true;
+                                                break;
+                                            }
+                                        }
+                                        if !src_ok {
                                             continue;
                                         }
                                         guard.get(&dst).map(|e| e.sink.clone())
@@ -322,6 +412,30 @@ impl RelayServer {
             });
         }
 
+        // UDP 表项 TTL 老化任务：周期性驱逐失活的 UDP 表项并回收空闲限速桶。
+        // TCP 流表项由连接断开时清理，不在此驱逐。
+        {
+            let tbl = Arc::clone(&table);
+            let buckets = Arc::clone(&rate_buckets);
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(PEER_SWEEP_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        _ = interval.tick() => {
+                            let now = Instant::now();
+                            sweep_expired_peers(&mut *tbl.write().await, now);
+                            buckets
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .retain(|_, b| now.duration_since(b.last_refill) < RATE_BUCKET_TTL);
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             udp_addr,
             tcp_addr: actual_addr,
@@ -348,6 +462,14 @@ impl Drop for RelayServer {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// 驱逐超过 TTL 无活跃的 UDP 表项（TCP 流表项由连接生命周期管理）。
+fn sweep_expired_peers(table: &mut HashMap<NodeId, RegisteredEntry>, now: Instant) {
+    table.retain(|_, e| match e.sink {
+        PeerSink::Stream(_) => true,
+        PeerSink::Udp(_) => now.duration_since(e.last_seen) < PEER_ENTRY_TTL,
+    });
 }
 
 async fn dispatch_to_sink(udp_socket: &UdpSocket, sink: PeerSink, opaque_payload: &[u8]) {
@@ -492,5 +614,118 @@ mod tests {
             999,
             PeerSink::Udp(other)
         ));
+    }
+
+    #[test]
+    fn token_bucket_triggers_and_recovers() {
+        let now = Instant::now();
+        let mut b = TokenBucket::new(now);
+        // 容量内的突发包全部放行。
+        for _ in 0..RELAY_FORWARD_BURST_CAPACITY as u32 {
+            assert!(b.try_take(now));
+        }
+        // 超出容量立即触发限速。
+        assert!(!b.try_take(now));
+        // 按速率补充一个令牌（1 / 50 秒 = 20ms）后恢复放行。
+        let later = now + Duration::from_millis(25);
+        assert!(b.try_take(later));
+        // 补充量不足一个令牌时仍限速。
+        assert!(!b.try_take(later + Duration::from_millis(5)));
+    }
+
+    /// 构造流式 sink 用于表项测试（接收端立即释放不影响表项字段语义）。
+    fn stream_sink() -> PeerSink {
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
+        PeerSink::Stream(tx)
+    }
+
+    #[test]
+    fn sweep_expires_idle_udp_entries_only() {
+        let now = Instant::now();
+        let mut table = HashMap::new();
+        let old_udp = NodeId([1; 32]);
+        let fresh_udp = NodeId([2; 32]);
+        let stream_peer = NodeId([3; 32]);
+        table.insert(old_udp, RegisteredEntry {
+            owner_id: 1,
+            sink: PeerSink::Udp("127.0.0.1:1000".parse().unwrap()),
+            last_seen: now - PEER_ENTRY_TTL - Duration::from_secs(1),
+        });
+        table.insert(fresh_udp, RegisteredEntry {
+            owner_id: 2,
+            sink: PeerSink::Udp("127.0.0.1:1001".parse().unwrap()),
+            last_seen: now,
+        });
+        table.insert(stream_peer, RegisteredEntry {
+            owner_id: 3,
+            sink: stream_sink(),
+            last_seen: now - PEER_ENTRY_TTL - Duration::from_secs(1),
+        });
+        sweep_expired_peers(&mut table, now);
+        // 失活 UDP 表项被驱逐，活跃 UDP 与流表项保留。
+        assert!(!table.contains_key(&old_udp));
+        assert!(table.contains_key(&fresh_udp));
+        assert!(table.contains_key(&stream_peer));
+    }
+
+    #[test]
+    fn full_table_evicts_stalest_udp_entry_and_protects_active_ones() {
+        let mut table = HashMap::new();
+        let stale = NodeId([9; 32]);
+        // 先放入一个最久未活跃的 UDP 表项。
+        assert!(register_signed_peer(
+            &mut table,
+            stale,
+            1,
+            PeerSink::Udp("127.0.0.1:3000".parse().unwrap()),
+        ));
+        // 回填其 last_seen 到活跃窗口之外。
+        table.get_mut(&stale).unwrap().last_seen = Instant::now() - KEEP_ALIVE_ACTIVE - Duration::from_secs(1);
+        for i in 1..MAX_PEERS {
+            let mut bytes = [0; 32];
+            bytes[0] = i as u8;
+            assert!(register_signed_peer(
+                &mut table,
+                NodeId(bytes),
+                (i + 10) as u64,
+                PeerSink::Udp(SocketAddr::from(([127, 0, 0, 1], 4000 + i as u16))),
+            ));
+        }
+        assert_eq!(table.len(), MAX_PEERS);
+        // 新注册驱逐最久未活跃的表项。
+        assert!(register_signed_peer(
+            &mut table,
+            NodeId([7; 32]),
+            777,
+            PeerSink::Udp("127.0.0.1:5000".parse().unwrap()),
+        ));
+        assert!(!table.contains_key(&stale));
+        assert!(table.contains_key(&NodeId([7; 32])));
+
+        // 全部表项都有活跃 keep-alive 时拒绝新注册，不驱逐。
+        for e in table.values_mut() {
+            e.last_seen = Instant::now();
+        }
+        assert!(!register_signed_peer(
+            &mut table,
+            NodeId([8; 32]),
+            888,
+            PeerSink::Udp("127.0.0.1:5001".parse().unwrap()),
+        ));
+        assert!(!table.contains_key(&NodeId([8; 32])));
+        assert_eq!(table.len(), MAX_PEERS);
+    }
+
+    #[test]
+    fn rate_buckets_pruned_after_idle_ttl() {
+        let now = Instant::now();
+        let mut buckets: HashMap<SocketAddr, TokenBucket> = HashMap::new();
+        buckets.insert("127.0.0.1:6000".parse().unwrap(), TokenBucket::new(now));
+        buckets.insert("127.0.0.1:6001".parse().unwrap(), TokenBucket::new(now));
+        buckets.get_mut(&"127.0.0.1:6001".parse().unwrap()).unwrap().last_refill =
+            now - RATE_BUCKET_TTL - Duration::from_secs(1);
+        buckets.retain(|_, b| now.duration_since(b.last_refill) < RATE_BUCKET_TTL);
+        assert_eq!(buckets.len(), 1);
+        assert!(buckets.contains_key(&"127.0.0.1:6000".parse().unwrap()));
     }
 }
