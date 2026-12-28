@@ -1,4 +1,4 @@
-name: Independent repeat — Local Workspace grouping with warm residual network
+name: Counterbalanced same-runner Workspace grouping diagnostic
 on:
   push:
     branches: [diagnostic/ci-grouped-three]
@@ -14,31 +14,31 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: never
 jobs:
-  compare-arms:
+  pairs:
     if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/ci-grouped-three' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        arm: [traditional, grouped]
+        order: [traditional-first, grouped-first]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
-      - name: Verify exact candidate
+      - name: Verify exact experiment source
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 27932b2f2e07a040b731ec52a4013623e032af82
-          test "$(git rev-parse HEAD~1^{tree})" = 54d4ad57e2b69d208907b1adb2060185c90bd4e3
+          test "$(git rev-parse HEAD^)" = f9f10911323d381e7783d1b63f2922ae7c45a859
+          test "$(git rev-parse HEAD~1^{tree})" = 50b22fac15dca62cf494e079527212e2f8c3947f
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci-grouped-workspace.yml
-          test "$(git rev-parse HEAD~1^2)" = a27a6c96ce92df300facc404928b78b6b15bb15f
-          test "$(git rev-parse HEAD~1^2^{tree})" = 91ea35f83ee2f3db50717c9c8b3568a0683bf073
-          test "$(git diff --name-only HEAD~1^2 HEAD)" = .github/workflows/ci-grouped-workspace.yml
-          git checkout --detach HEAD~1^2
+          test "$(git rev-parse HEAD~2^2)" = a27a6c96ce92df300facc404928b78b6b15bb15f
+          test "$(git rev-parse HEAD~2^2^{tree})" = 91ea35f83ee2f3db50717c9c8b3568a0683bf073
+          test "$(git diff --name-only HEAD~2^2 HEAD)" = .github/workflows/ci-grouped-workspace.yml
+          git checkout --detach HEAD~2^2
           test "$(git rev-parse HEAD)" = a27a6c96ce92df300facc404928b78b6b15bb15f
           test "$(git rev-parse HEAD^)" = 5831b378dcabbdac78aa5f0ebf4b07a693edefe1
           test "$(git diff-tree --no-commit-id --name-only -r HEAD | sort)" = "$(printf '%s\n' .github/workflows/ci-grouped-workspace.yml crates/nexus-cli/Cargo.toml crates/nexus-cli/ci/grouped_workspace.rs tools/ci_grouped_workspace.py | sort)"
@@ -55,21 +55,74 @@ jobs:
           cache-targets: false
           cache-all-crates: true
           save-if: false
-      - name: Build and execute three isolated sim modules plus fresh residual network
-        env:
-          GROUP_REGISTRY_HIT: ${{ steps.cache.outputs.cache-hit }}
-          ARM: ${{ matrix.arm }}
+      - name: Prime dependency registry only before either arm
         run: |
           set -euo pipefail
-          python3 -B tools/ci_grouped_workspace.py "$ARM" "$RUNNER_TEMP/$ARM.json"
+          test ! -e target
+          cargo fetch --locked
+          test ! -e target
+      - name: Run counterbalanced fresh pair on one isolated runner
+        env:
+          GROUP_REGISTRY_HIT: ${{ steps.cache.outputs.cache-hit }}
+          ORDER: ${{ matrix.order }}
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          test -z "${CARGO_TARGET_DIR:-}"
+          test -z "${CARGO_BUILD_BUILD_DIR:-}"
+          test -z "${RUSTC_WRAPPER:-}"
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          evidence="$RUNNER_TEMP/pair-$ORDER"
+          mkdir "$evidence"
+          case "$ORDER" in
+            traditional-first) arms=(traditional grouped);;
+            grouped-first) arms=(grouped traditional);;
+            *) exit 2;;
+          esac
+          printf '%s\n' "$ORDER" >"$evidence/order.txt"
+          # Same canonical build path is required for artifact digest equality.
+          # Each arm uses a fresh target directory; remove only the completed
+          # disposable runner target after its receipt, then cold-build the other.
+          snapshot() {
+            local label="$1"
+            {
+              date --iso-8601=ns
+              uname -a
+              lscpu
+              head -n 1 /proc/stat
+              cat /proc/loadavg
+              grep -E '^Mem(Total|Available):' /proc/meminfo
+              for f in /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory /sys/fs/cgroup/cpu.stat; do
+                if test -r "$f"; then printf '%s\n' "$f"; cat "$f"; fi
+              done
+            } >"$evidence/$label.txt"
+          }
+          for arm in "${arms[@]}"; do
+            test ! -e target
+            snapshot "$arm-before"
+            /usr/bin/time -v -o "$evidence/$arm-time.txt" python3 -B tools/ci_grouped_workspace.py "$arm" "$evidence/$arm.json"
+            snapshot "$arm-after"
+            python3 -B - <<'PY'
+          import os,shutil
+          from pathlib import Path
+          root=Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          p=root/"target"
+          assert Path.cwd().resolve()==root and p.is_dir() and not p.is_symlink() and p.resolve()==p
+          shutil.rmtree(p)  # disposable job's generated target only
+          assert not p.exists()
+          PY
+          done
+          python3 -B tools/ci_grouped_workspace.py compare "$evidence/traditional.json" "$evidence/grouped.json" "$evidence/summary.json"
+          test "$(git rev-parse HEAD)" = a27a6c96ce92df300facc404928b78b6b15bb15f
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: grouped-workspace-${{ matrix.arm }}
-          path: ${{ runner.temp }}/${{ matrix.arm }}.json
+          name: grouped-workspace-pair-${{ matrix.order }}
+          path: ${{ runner.temp }}/pair-${{ matrix.order }}
           retention-days: 7
           if-no-files-found: error
   compare:
-    needs: compare-arms
+    needs: pairs
     if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/ci-grouped-three' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -77,46 +130,66 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
-      - name: Verify candidate and authenticated receipt metadata
+      - name: Verify candidate and authenticate both pair receipts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 27932b2f2e07a040b731ec52a4013623e032af82
-          test "$(git rev-parse HEAD~1^{tree})" = 54d4ad57e2b69d208907b1adb2060185c90bd4e3
+          test "$(git rev-parse HEAD^)" = f9f10911323d381e7783d1b63f2922ae7c45a859
+          test "$(git rev-parse HEAD~1^{tree})" = 50b22fac15dca62cf494e079527212e2f8c3947f
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ci-grouped-workspace.yml
-          test "$(git rev-parse HEAD~1^2)" = a27a6c96ce92df300facc404928b78b6b15bb15f
-          test "$(git rev-parse HEAD~1^2^{tree})" = 91ea35f83ee2f3db50717c9c8b3568a0683bf073
-          test "$(git diff --name-only HEAD~1^2 HEAD)" = .github/workflows/ci-grouped-workspace.yml
-          git checkout --detach HEAD~1^2
+          test "$(git rev-parse HEAD~2^2)" = a27a6c96ce92df300facc404928b78b6b15bb15f
+          test "$(git rev-parse HEAD~2^2^{tree})" = 91ea35f83ee2f3db50717c9c8b3568a0683bf073
+          test "$(git diff --name-only HEAD~2^2 HEAD)" = .github/workflows/ci-grouped-workspace.yml
+          git checkout --detach HEAD~2^2
           test "$(git rev-parse HEAD)" = a27a6c96ce92df300facc404928b78b6b15bb15f
           test "$(git rev-parse HEAD^)" = 5831b378dcabbdac78aa5f0ebf4b07a693edefe1
           test "$(git diff-tree --no-commit-id --name-only -r HEAD | sort)" = "$(printf '%s\n' .github/workflows/ci-grouped-workspace.yml crates/nexus-cli/Cargo.toml crates/nexus-cli/ci/grouped_workspace.rs tools/ci_grouped_workspace.py | sort)"
           python3 -B tools/ci_grouped_workspace.py selftest
           curl -fsS --max-time 60 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/medivhc/nexus-next/actions/runs/$GITHUB_RUN_ID/artifacts" -o "$RUNNER_TEMP/artifacts.json"
           python3 -B - <<'PY'
-          import json,os,re
+          import hashlib,json,os,re,subprocess,zipfile
           from pathlib import Path
-          rows=json.loads((Path(os.environ["RUNNER_TEMP"])/"artifacts.json").read_text())["artifacts"]
-          assert len(rows)==2 and {a["name"] for a in rows}=={"grouped-workspace-traditional","grouped-workspace-grouped"}
+          root=Path(os.environ["RUNNER_TEMP"])
+          rows=json.loads((root/"artifacts.json").read_text())["artifacts"]
+          orders=("traditional-first","grouped-first")
+          prefix="grouped-workspace-pair-"
+          assert len(rows)==2 and {a["name"] for a in rows}=={prefix+x for x in orders}
           for a in rows:
               assert not a["expired"] and a["workflow_run"]["id"]==int(os.environ["GITHUB_RUN_ID"])
               assert a["workflow_run"]["head_sha"]==os.environ["GITHUB_SHA"] and re.fullmatch(r"sha256:[0-9a-f]{64}",a["digest"])
+              assert isinstance(a["id"],int) and 0<a["size_in_bytes"]<=2097152
+              name=a["name"]
+              order=name.removeprefix(prefix)
+              archive=root/(order+".zip")
+              subprocess.run(["curl","-fsSL","--max-time","60","--max-filesize","2097152","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],
+                  "https://api.github.com/repos/medivhc/nexus-next/actions/artifacts/"+str(a["id"])+"/zip","-o",str(archive)],check=True)
+              raw=archive.read_bytes()
+              assert len(raw)==a["size_in_bytes"] and "sha256:"+hashlib.sha256(raw).hexdigest()==a["digest"]
+              wanted={"order.txt","traditional.json","grouped.json","summary.json"}|{f"{arm}-{suffix}.txt" for arm in ("traditional","grouped") for suffix in ("before","after","time")}
+              dest=root/order
+              dest.mkdir()
+              with zipfile.ZipFile(archive) as z:
+                  assert len(z.namelist())==len(wanted) and set(z.namelist())==wanted
+                  for member in wanted:
+                      assert z.getinfo(member).file_size<=8388608
+                      (dest/member).write_bytes(z.read(member))
+              assert (dest/"order.txt").read_text().strip()==order
+              subprocess.run(["python3","-B","tools/ci_grouped_workspace.py","compare",str(dest/"traditional.json"),str(dest/"grouped.json"),str(dest/"recomputed.json")],check=True)
+              assert json.loads((dest/"summary.json").read_text())==json.loads((dest/"recomputed.json").read_text())
+          summaries={x:json.loads((root/x/"summary.json").read_text()) for x in orders}
+          report={"diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,"pairs":summaries,
+              "wall_ratio_grouped_to_traditional":{x:s["wall_s"]["grouped"]/s["wall_s"]["traditional"] for x,s in summaries.items()},
+              "note":"counterbalanced fresh same-runner pairs; report variance; no default or PASS replay"}
+          (root/"paired-summary.json").write_text(json.dumps(report,sort_keys=True))
+          print(json.dumps(report,sort_keys=True))
           PY
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: grouped-workspace-*
-          path: ${{ runner.temp }}/receipts
-      - name: Compare exact fresh inventories and total warm residual wall
-        run: |
-          set -euo pipefail
-          python3 -B tools/ci_grouped_workspace.py compare "$RUNNER_TEMP/receipts/grouped-workspace-traditional/traditional.json" "$RUNNER_TEMP/receipts/grouped-workspace-grouped/grouped.json" "$RUNNER_TEMP/grouped-summary.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: grouped-workspace-summary
-          path: ${{ runner.temp }}/grouped-summary.json
+          name: grouped-workspace-paired-summary
+          path: ${{ runner.temp }}/paired-summary.json
           retention-days: 7
           if-no-files-found: error
