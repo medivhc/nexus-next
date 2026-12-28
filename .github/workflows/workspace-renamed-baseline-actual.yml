@@ -1,4 +1,4 @@
-name: Workspace exact hedge telemetry native CLI artifact (inventory checked)
+name: Workspace exact scoped HTTP cancellation and telemetry native artifact
 on:
   push:
     branches: [test/workspace-renamed-baseline-actual]
@@ -9,10 +9,10 @@ jobs:
   build:
     if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/workspace-renamed-baseline-actual' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 75
     env:
-      SOURCE_SHA: e70fea6fd63100591169a95aeae28a3c16895215
-      EXPECTED_PARENT: 72d9524831084bdd68845d12fe2da21e00dc1c3b
+      SOURCE_SHA: 46a67c5c69b043c038a5f587f407ae09e6d545c7
+      EXPECTED_PARENT: 16b9766fc3aa65e4e3e8993bf823ec9ff7be26b6
       TOOLCHAIN: 1.101.0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_DEV_STRIP: symbols
@@ -41,7 +41,7 @@ jobs:
       - name: Install exact compiler
         run: |
           set -euo pipefail
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
           rustc +"$TOOLCHAIN" --version | grep -E '^rustc 1\.101\.0 '
           rustc +"$TOOLCHAIN" -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
       - uses: Swatinem/rust-cache@v2
@@ -58,39 +58,62 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/native-cli-target"
           test ! -e "$CARGO_TARGET_DIR"
           cargo +"$TOOLCHAIN" build --locked -p nexus-cli --bin nexus --target x86_64-unknown-linux-gnu
-          FILTER=drive::delivery::tests::
-          cargo +"$TOOLCHAIN" test --locked -p nexus-cli --lib --target x86_64-unknown-linux-gnu "$FILTER" -- --list 2>&1 | tee "$RUNNER_TEMP/delivery-tests.list"
-          NEXUS_DIAG_DELIVERY_ATTEMPTS=1 cargo +"$TOOLCHAIN" test --locked -p nexus-cli --lib --target x86_64-unknown-linux-gnu "$FILTER" -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/delivery-tests.log"
+          # Parse exact changed source files using the pinned rustfmt without
+          # rewriting the repository (legacy surrounding formatting is unchanged).
+          for src in crates/nexus-wire/src/lib.rs crates/nexus-fabric/src/lib.rs crates/nexus-fabric-iroh/src/lib.rs crates/nexus-fabric-iroh/tests/relay.rs crates/nexus-runtime/src/lib.rs crates/nexus-cli/src/lib.rs crates/nexus-cli/src/drive_delivery.rs; do
+            rustfmt +"$TOOLCHAIN" --edition 2021 --emit stdout --config skip_children=true "$src" >/dev/null
+          done
+          echo WORKSPACE_HTTP_CHANGED_RUST_PARSE_PASS
           python3 -B - <<'PY'
-          import os, pathlib, re
-          prefix = "drive::delivery::tests::"
-          names = {
-              "verified_private_publication_is_single_use_and_fail_closed",
-              "bound_http_namespace_fixture",
-              "bound_directory_delivery_fixture",
-              "racing_is_opt_in_small_http_only_and_deduplicated",
-              "race_requires_verified_success_and_drops_loser",
-              "steady_progress_avoids_duplicate_body",
-              "blocked_or_stalled_source_starts_one_bounded_hedge",
-              "first_failure_does_not_wait_for_hedge_timer",
-              "source_budget_scales_but_is_bounded",
-              "private_job_lock_is_exclusive_and_released",
-              "private_wire_retry_classification_is_fail_closed",
-              "private_retries_transport_but_not_integrity_and_respects_budget",
-              "checked_attempt_classifies_timeout_transport_and_integrity",
+          import os,pathlib,re,subprocess
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          delivery_names={
+            "verified_private_publication_is_single_use_and_fail_closed",
+            "bound_http_namespace_fixture","bound_directory_delivery_fixture",
+            "racing_is_opt_in_small_http_only_and_deduplicated",
+            "race_requires_verified_success_and_drops_loser","steady_progress_avoids_duplicate_body",
+            "blocked_or_stalled_source_starts_one_bounded_hedge","first_failure_does_not_wait_for_hedge_timer",
+            "source_budget_scales_but_is_bounded","private_job_lock_is_exclusive_and_released",
+            "private_wire_retry_classification_is_fail_closed","private_retries_transport_but_not_integrity_and_respects_budget",
+            "checked_attempt_classifies_timeout_transport_and_integrity",
           }
-          expected = {prefix+n for n in names}
-          ignored = {prefix+"bound_http_namespace_fixture", prefix+"bound_directory_delivery_fixture"}
-          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          listed = re.findall(r"^(drive::delivery::tests::[^\s:]+): test$", (temp/"delivery-tests.list").read_text(), re.M)
-          assert len(listed)==len(expected) and set(listed)==expected, (listed, sorted(expected))
-          log = (temp/"delivery-tests.log").read_text()
-          actual = re.findall(r"^test (drive::delivery::tests::[^\s:]+) \.\.\. (ok|ignored)(?:, .*)?$", log, re.M)
-          assert len(actual)==len(expected) and dict(actual)=={n:("ignored" if n in ignored else "ok") for n in expected}, actual
-          assert re.search(r"^test result: ok\. 11 passed; 0 failed; 2 ignored;", log, re.M)
-          print("HEDGE_TELEMETRY_TARGETED_INVENTORY_13_PASS_11_IGNORED_2")
+          prefix="drive::delivery::tests::"
+          suites=[
+              ("wire","nexus-wire",["--lib"],"tests::workspace_http_",{"tests::workspace_http_local_request_is_append_only"},set()),
+              ("runtime","nexus-runtime",["--lib"],"tests::workspace_http_",{"tests::workspace_http_local_cancel_and_generic_half_close_are_distinct",
+                 "tests::workspace_http_capability_rejects_non_http_without_open","tests::workspace_http_cancel_preempts_backpressured_response",
+                 "tests::workspace_http_remote_unsupported_transport_fails_before_open"},set()),
+              ("cli","nexus-cli",["--lib"],"tests::workspace_http_",{"tests::workspace_http_old_local_daemon_does_not_fallback",
+                 "tests::workspace_http_client_eof_emits_explicit_cancel"},set()),
+              ("relay","nexus-fabric-iroh",["--test","relay"],"workspace_http_abort_closes_gated_tcp_producer_but_fin_keeps_reply",
+                 {"workspace_http_abort_closes_gated_tcp_producer_but_fin_keeps_reply"},set()),
+              ("delivery","nexus-cli",["--lib"],prefix,{prefix+n for n in delivery_names},
+                 {prefix+"bound_http_namespace_fixture",prefix+"bound_directory_delivery_fixture"}),
+          ]
+          def invoke(cmd,env,path):
+              result=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,timeout=2400)
+              path.write_text(result.stdout)
+              print(result.stdout,flush=True)
+              assert result.returncode==0,cmd
+              return result.stdout
+          all_ok=all_ignored=0
+          for label,pkg,kind,filt,names,ignored in suites:
+              cmd=["cargo","+1.101.0","test","--locked","-p",pkg,*kind,"--target","x86_64-unknown-linux-gnu",filt]
+              env=dict(os.environ,NEXUS_DIAG_DELIVERY_ATTEMPTS="1")
+              listed=invoke(cmd+["--","--list"],env,p/(label+".list"))
+              rows=re.findall(r"^(\S+): test$",listed,re.M)
+              assert len(rows)==len(names) and set(rows)==names,(label,rows,sorted(names))
+              log=invoke(cmd+["--","--test-threads=1"],env,p/(label+".log"))
+              actual=re.findall(r"^test (\S+) \.\.\. (ok|ignored)(?:, .*)?$",log,re.M)
+              assert len(actual)==len(names) and dict(actual)=={n:("ignored" if n in ignored else "ok") for n in names},(label,actual)
+              ok=len(names)-len(ignored)
+              assert re.search(r"^test result: ok\. "+str(ok)+r" passed; 0 failed; "+str(len(ignored))+r" ignored;",log,re.M)
+              all_ok+=ok;all_ignored+=len(ignored)
+              print("WORKSPACE_HTTP_SUITE_INVENTORY_PASS",label,ok,len(ignored),flush=True)
+          assert (all_ok,all_ignored)==(19,2)
+          print("WORKSPACE_HTTP_CANCEL_TARGETED_19_PASS_2_IGNORED")
           PY
-          echo HEDGE_TELEMETRY_TARGETED_TESTS_PASS
+          echo WORKSPACE_HTTP_CANCEL_TARGETED_TESTS_PASS
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain)"
           sha256sum -c "$RUNNER_TEMP/lock-before"
@@ -116,7 +139,7 @@ jobs:
               return {"name":p.name,"size":p.stat().st_size,"sha256":h}
           parts=[describe(p) for p in sorted(folder.glob("nexus.gz.part-*"))]
           assert 1<=len(parts)<=8 and all(0<p["size"]<=12*1024*1024 for p in parts)
-          manifest={"schema":1,"diagnostic_only":True,"hedge_telemetry":True,"source_sha":os.environ["SOURCE_SHA"],
+          manifest={"schema":1,"diagnostic_only":True,"hedge_telemetry":True,"workspace_http_cancellation":True,"source_sha":os.environ["SOURCE_SHA"],
             "source_tree":(temp/"source-tree").read_text().strip(),
             "candidate_sha":os.environ["GITHUB_SHA"],"candidate_tree":(temp/"candidate-tree").read_text().strip(),
             "first_parent":os.environ["EXPECTED_PARENT"],"run_id":os.environ["GITHUB_RUN_ID"],

@@ -2172,6 +2172,15 @@ impl Connection for IrohConn {
         Ok(tokio::io::join(recv, send))
     }
 
+    fn supports_stream_abort() -> bool { true }
+
+    fn abort_stream(stream: &mut Self::Stream) {
+        // Send RESET_STREAM rather than graceful FIN; peer's copy_bidirectional
+        // receives a read error and drops its local TCP service pipe promptly.
+        let _ = stream.writer_mut().reset(0u32.into());
+        let _ = stream.reader_mut().stop(0u32.into());
+    }
+
     fn set_priority(&self, stream: &mut Self::Stream, priority: i32) {
         if self.scheduling {
             let _ = stream.writer().set_priority(priority);
