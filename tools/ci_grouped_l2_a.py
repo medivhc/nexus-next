@@ -166,7 +166,7 @@ def metadata():
 def identity():
     need(core.git("status","--porcelain","--untracked-files=no")=="","tracked source dirty")
     # Workflow uses exact historical source with only diagnostic files + local manifest overlay.
-    need(core.git("rev-parse","HEAD~5")==SOURCE and core.git("rev-parse","HEAD~4")=="c21ba967132374046e523394e9b8e15f7e7c120d" and core.git("rev-parse","HEAD~3")=="928e4959148209a6cfcfca471d7ca46707fa7d0a" and core.git("rev-parse","HEAD~2")=="f012a49c5aa03dacf84aa05029104c388ca53f31","historical source identity changed")
+    need(core.git("rev-parse","HEAD~6")==SOURCE and core.git("rev-parse","HEAD~5")=="c21ba967132374046e523394e9b8e15f7e7c120d" and core.git("rev-parse","HEAD~4")=="928e4959148209a6cfcfca471d7ca46707fa7d0a" and core.git("rev-parse","HEAD~3")=="f012a49c5aa03dacf84aa05029104c388ca53f31" and core.git("rev-parse","HEAD~2")=="4dd1e251f3bf50c745b6b9c8091dc789e94a3419","historical source identity changed")
     for n,sha in PINS.items():need(core.git("rev-parse","HEAD:crates/nexus-cli/tests/"+n+".rs")==sha,"source pin changed "+n)
     for p,sha in OTHER_PINS.items():need(core.git("rev-parse","HEAD:"+p)==sha,"source pin changed "+p)
     need(core.git("rev-parse","HEAD^:crates/nexus-cli/Cargo.toml")==MANIFEST_PIN,"base manifest changed")
@@ -262,12 +262,20 @@ def frozen_run(spec,full,expect,filters,cwd,context):
         sec=time.monotonic()-before
     need(core.digest(exe)==spec["sha"],"test artifact changed after run")
     return result,sec
-def run(arm,output):
+def run(arm,output,warm=False):
     i=identity()
     need(not (ROOT/"target").exists(),"cold target required")
     need(i["registry_cache_hit"] in ("true","false"),"cache observation missing")
     need(all(not i["env"][k] for k in ("NEXUS_SIM_SEED","NEXUS_SIM_SEEDS","RUST_TEST_THREADS","RUSTFLAGS","RUSTC_WRAPPER","LD_PRELOAD","LD_LIBRARY_PATH")),"ambient execution override")
     start=time.monotonic()
+    preamble=None
+    if warm:
+        argv_pre=["cargo","build","--quiet","-p","nexus-cli","--bin","nexus"]
+        before=time.monotonic()
+        capture(argv_pre,timeout=2700)
+        h=ROOT/"target/debug/nexus"
+        preamble={"argv":argv_pre,"wall_s":time.monotonic()-before,"helper":core.filespec(h),"libs":core.libs(h)}
+        need(identity()==i,"formal helper preamble changed tracked identity")
     cli,kit=i["cli_id"],i["kit_id"];group=arm=="grouped"
     names=[GROUP]+[n for n in ORIGINAL if n in KEEP] if group else ORIGINAL
     byname=i["package_ids"]
@@ -278,6 +286,10 @@ def run(arm,output):
     need(all(not v["fresh"] for v in built.values()),"test artifact stale")
     need(len(helpers)==1,"helper binary identity")
     helper=helpers[0]
+    if preamble is not None:
+        preamble["post_helper"]=helper
+        preamble["post_libs"]=core.libs(ROOT/helper["path"])
+        preamble["helper_changed"]=preamble["helper"]!=helper
     full_group=full_group_inventory()
     results={};runs=[]
     for n in ORIGINAL:
@@ -315,6 +327,7 @@ def run(arm,output):
          "runs":runs,"results":results,"residual_argv":residual_argv,
          "residual":{n:dict(v) for (_,n),v in residual.items()},"residual_compile_s":residual_compile,
          "residual_results":residual_results,"diagnostic_only":True,"reuse_authorized":False}
+    if preamble is not None: rec["formal_helper_preamble"]=preamble
     Path(output).write_text(json.dumps(rec,sort_keys=True))
 def validate_pair_results(t,g,wanted):
     need(t["results"]==g["results"]==wanted,"complete first lane results drift")
@@ -348,9 +361,108 @@ def verify(a,b,out):
       "wall_s":{r["arm"]:r["wall_s"] for r in(t,g)},"test_binaries_first":{r["arm"]:len(r["selected"]) for r in(t,g)}}
     Path(out).write_text(json.dumps(s,sort_keys=True))
     print(json.dumps(s,sort_keys=True))
+
+def verify_warm(a,b,out):
+    # Use all existing complete-result and artifact equality checks first.
+    verify(a,b,out)
+    t,g=[json.loads(Path(p).read_text()) for p in (a,b)]
+    expected=["cargo","build","--quiet","-p","nexus-cli","--bin","nexus"]
+    p,q=[r["formal_helper_preamble"] for r in (t,g)]
+    for r,w in ((t,p),(g,q)):
+        need(w["argv"]==expected and 0<w["wall_s"]<=2700,"formal helper preamble evidence")
+        need(w["post_helper"]==r["helper"] and w["helper_changed"]==(w["helper"]!=w["post_helper"]),"helper transition drift")
+        need(w["helper"]["path"]=="target/debug/nexus" and w["post_helper"]["path"]=="target/debug/nexus","helper path identity")
+    need({k:v for k,v in p.items() if k!="wall_s"}=={k:v for k,v in q.items() if k!="wall_s"},"warm helper transition differs")
+    summary=json.loads(Path(out).read_text())
+    summary.update(status="WARM_COMPATIBILITY_PASS",formal_helper_preamble=True,
+        helper_transition={k:v for k,v in p.items() if k!="wall_s"},
+        preamble_wall_s={r["arm"]:w["wall_s"] for r,w in ((t,p),(g,q))},
+        note="one same-runner warm compatibility pair; no cold/warm speed inference, no production promotion")
+    Path(out).write_text(json.dumps(summary,sort_keys=True))
+    print(json.dumps(summary,sort_keys=True))
+
+FAIL_CASE="node_reports_itself::sim"
+FAIL_MARKER="NEXUS_L2A_DELIBERATE_FAILURE"
+FAIL_SOURCE=ROOT/"crates/nexus-cli/tests/scenarios.rs"
+def parse_deliberate_failure(text,expected,full_count,failed):
+    rows=re.findall(r"(?m)^test ([A-Za-z0-9_:]+) \.\.\. (ok|FAILED|ignored(?:, [^\n]*)?)$",text)
+    actual={n:("ignored" if v.startswith("ignored") else v) for n,v in rows}
+    wanted=dict(expected); need(wanted.get(failed)=="ok","deliberate failure target not selected")
+    wanted[failed]="FAILED"
+    need(len(rows)==len(expected) and len(actual)==len(rows) and actual==wanted,"deliberate failure outcome drift")
+    summaries=re.findall(r"(?m)^test result: FAILED\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;",text)
+    ignore=len(ignored(expected))
+    need(len(summaries)==1 and tuple(map(int,summaries[0]))==(len(expected)-ignore-1,1,ignore,0,full_count-len(expected)),"deliberate failure counts drift")
+    need(FAIL_MARKER in text,"failure is not the deliberate assertion")
+    return actual
+
+def failure_probe(out):
+    # Real existing integration scenario executed against simulated Nexus
+    # World. The intentional assertion mutation is local to this job and
+    # never becomes a repository commit or weakens the healthy test.
+    i=identity()
+    need(not (ROOT/"target").exists(),"cold failure-probe target required")
+    old=FAIL_SOURCE.read_bytes()
+    marker=b'assert_eq!(v["schema"], 3);'
+    replacement=b'assert_eq!(v["schema"], 4, "NEXUS_L2A_DELIBERATE_FAILURE");'
+    need(old.count(marker)==1 and core.git("hash-object",str(FAIL_SOURCE))==PINS["scenarios"],"mutation source drift")
+    changed=old.replace(marker,replacement)
+    try:
+        FAIL_SOURCE.write_bytes(changed)
+        need(core.git("diff","--name-only")=="crates/nexus-cli/tests/scenarios.rs","deliberate mutation scope drift")
+        mutation_blob=core.git("hash-object",str(FAIL_SOURCE))
+        # One bounded compile of only the two actual test executables. No
+        # full-CI repetitions or fabricated success from failure artifacts.
+        argv=["cargo","test","--locked","-p","nexus-cli","--test","scenarios","--test",GROUP,"--no-run","--message-format=json","--timings"]
+        wanted={(i["cli_id"],n) for n in ("scenarios",GROUP)}
+        built,_,helpers,compile_s=compile_targets(argv,wanted,set())
+        need(len(helpers)==1 and all(not v["fresh"] for v in built.values()),"failure compile evidence")
+        helper=helpers[0];results={}
+        for name,target,full,expect,filters,failed in (
+            ("traditional","scenarios",FULL["scenarios"],selected(FULL["scenarios"]),["sim"],FAIL_CASE),
+            ("grouped",GROUP,full_group_inventory(),prefixed("scenarios",selected(FULL["scenarios"])),group_filters("scenarios"),"scenarios::"+FAIL_CASE)):
+            spec=built[(i["cli_id"],target)];exe=ROOT/spec["path"]
+            need(core.digest(exe)==spec["sha"] and core.digest(ROOT/helper["path"])==helper["sha"],"failure artifact drift")
+            context={"arm":name,"module":"scenarios","filters":filters}
+            with tempfile.TemporaryDirectory(prefix="nxl2-failure-",dir="/tmp") as d:
+                env=dict(os.environ,TMPDIR=d);cwd=ROOT/"crates/nexus-cli"
+                inspect_full(exe,full,env,cwd,context)
+                for kind,flag,want in (("selected",[],set(expect)),("selected-ignored",["--ignored"],ignored(expect))):
+                    checked_inventory(capture([str(exe),*filters,*flag,"--list","--format","terse"],env=env,cwd=cwd),want,kind,context)
+                p=subprocess.run([str(exe),*filters,"--format","pretty"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,cwd=cwd,timeout=300)
+                need(p.returncode==101,"actual libtest did not report failure")
+                result=parse_deliberate_failure(p.stdout,expect,len(full),failed)
+            need(core.digest(exe)==spec["sha"] and core.digest(ROOT/helper["path"])==helper["sha"],"failure artifact changed")
+            results[name]={"exit":p.returncode,"results":{k.removeprefix("scenarios::") if name=="grouped" else k:v for k,v in result.items()},
+                "failed":FAIL_CASE,"deliberate_marker":True,"artifact":spec,"filters":filters}
+        need(results["traditional"]["results"]==results["grouped"]["results"],"failure detection inequivalent")
+        need(core.git("diff","--name-only")=="crates/nexus-cli/tests/scenarios.rs" and core.git("hash-object",str(FAIL_SOURCE))==mutation_blob,"mutation changed")
+        report={"status":"DELIBERATE_FAILURE_DETECTED_BOTH","diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,
+            "identity":i,"mutation":{"path":"crates/nexus-cli/tests/scenarios.rs","original_blob":PINS["scenarios"],"modified_blob":mutation_blob,"marker":FAIL_MARKER},
+            "argv":argv,"compile_s":compile_s,"helper":helper,"arms":results}
+    finally:
+        FAIL_SOURCE.write_bytes(old)
+    need(identity()==i,"failure source restoration drift")
+    Path(out).write_text(json.dumps(report,sort_keys=True))
+    print(json.dumps(report,sort_keys=True))
+
+def failure_parser_selftest():
+    expect={"a::sim":"ok","b::sim":"ignored","c::sim":"ok"}
+    good="test a::sim ... FAILED\ntest b::sim ... ignored, reason\ntest c::sim ... ok\n"+FAIL_MARKER+"\ntest result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 2 filtered out;"
+    need(parse_deliberate_failure(good,expect,5,"a::sim")=={"a::sim":"FAILED","b::sim":"ignored","c::sim":"ok"},"deliberate parser selftest")
+    for bad in (good.replace(FAIL_MARKER,"other"),good.replace("a::sim ... FAILED","a::sim ... ok"),good.replace("1 failed","0 failed"),good.replace("c::sim ... ok","c::sim ... FAILED"),good+good):
+        try:parse_deliberate_failure(bad,expect,5,"a::sim")
+        except ValueError:continue
+        raise ValueError("bad deliberate failure evidence accepted")
+    print("DELIBERATE_FAILURE_PARSER_SELFTEST_PASS")
+
 if __name__=="__main__":
     if sys.argv[1:]==["selftest"]:selftest()
     elif sys.argv[1:]==["selector-selftest"]:selector_selftest()
     elif len(sys.argv)==3 and sys.argv[1] in ("traditional","grouped"):run(*sys.argv[1:])
     elif len(sys.argv)==5 and sys.argv[1]=="compare":verify(*sys.argv[2:])
+    elif len(sys.argv)==3 and sys.argv[1] in ("warm-traditional","warm-grouped"):run(sys.argv[1].removeprefix("warm-"),sys.argv[2],warm=True)
+    elif len(sys.argv)==5 and sys.argv[1]=="compare-warm":verify_warm(*sys.argv[2:])
+    elif len(sys.argv)==3 and sys.argv[1]=="failure-probe":failure_probe(sys.argv[2])
+    elif sys.argv[1:]==["failure-parser-selftest"]:failure_parser_selftest()
     else:raise SystemExit("invalid mode")

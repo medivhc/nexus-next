@@ -1,11 +1,10 @@
-name: Diagnostic full L2-A grouped shadow (non-gating)
+name: Diagnostic L2-A real failure detection and formal warm helper compatibility
 on:
   push:
     branches: [test/ci-full-l2-a-shadow]
     paths: [".github/workflows/ci-full-l2-a-shadow.yml"]
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: ci-full-l2-a-shadow
   cancel-in-progress: false
@@ -14,30 +13,35 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: never
 jobs:
-  pairs:
+  diagnostics:
     if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/ci-full-l2-a-shadow' && github.event_name == 'push' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        order: [traditional-first, grouped-first]
+        include:
+          - experiment: warm-pair
+            timeout: 85
+          - experiment: deliberate-failure
+            timeout: 45
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - name: Verify exact experiment source
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = f012a49c5aa03dacf84aa05029104c388ca53f31
-          test "$(git rev-parse HEAD~2)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
-          test "$(git rev-parse HEAD~3)" = c21ba967132374046e523394e9b8e15f7e7c120d
-          test "$(git rev-parse HEAD~4)" = 6f0f9f94cac18e127d494f8667cd892997908069
+          test "$(git rev-parse HEAD^)" = 4dd1e251f3bf50c745b6b9c8091dc789e94a3419
+          test "$(git rev-parse HEAD~2)" = f012a49c5aa03dacf84aa05029104c388ca53f31
+          test "$(git rev-parse HEAD~3)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
+          test "$(git rev-parse HEAD~4)" = c21ba967132374046e523394e9b8e15f7e7c120d
+          test "$(git rev-parse HEAD~5)" = 6f0f9f94cac18e127d494f8667cd892997908069
           test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-full-l2-a-shadow.yml tools/ci_grouped_l2_a.py | LC_ALL=C sort)"
-          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 76238d871949c6f34ee8cc1c25c2126a5ce3c691
+          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 3164cf74ce388e90905173cf24c61bb3e8609e52
           test "$(git rev-parse HEAD:crates/nexus-cli/ci/grouped_l2_a.rs)" = 9977798ee500e7ecb82911fb363f9c92572b24a7
           test "$(git rev-parse HEAD:crates/nexus-cli/Cargo.toml)" = 7551f756ea7ec3e8a21a43e5daae46e7b9355a72
           # Register the test only in the disposable manual job's local overlay.
@@ -65,6 +69,7 @@ jobs:
           test "$(git diff --name-only HEAD^ HEAD)" = crates/nexus-cli/Cargo.toml
           test -z "$(git status --porcelain --untracked-files=no)"
           python3 -B tools/ci_grouped_l2_a.py selftest
+          python3 -B tools/ci_grouped_l2_a.py failure-parser-selftest
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -85,10 +90,10 @@ jobs:
           test ! -e target
           cargo fetch --locked
           test ! -e target
-      - name: Run counterbalanced fresh pair on one isolated runner
+      - name: Run one formal warm helper compatibility pair or deliberate actual failure
         env:
           GROUP_REGISTRY_HIT: ${{ steps.cache.outputs.cache-hit }}
-          ORDER: ${{ matrix.order }}
+          EXPERIMENT: ${{ matrix.experiment }}
           CARGO_NET_OFFLINE: 'true'
         run: |
           set -euo pipefail
@@ -97,149 +102,37 @@ jobs:
           test -z "${CARGO_BUILD_BUILD_DIR:-}"
           test -z "${RUSTC_WRAPPER:-}"
           test "$(pwd -P)" = "$GITHUB_WORKSPACE"
-          evidence="$RUNNER_TEMP/pair-$ORDER"
+          evidence="$RUNNER_TEMP/compat-$EXPERIMENT"
           mkdir "$evidence"
-          case "$ORDER" in
-            traditional-first) arms=(traditional grouped);;
-            grouped-first) arms=(grouped traditional);;
-            *) exit 2;;
-          esac
-          printf '%s\n' "$ORDER" >"$evidence/order.txt"
-          # Same canonical build path is required for artifact digest equality.
-          # Each arm uses a fresh target directory; remove only the completed
-          # disposable runner target after its receipt, then cold-build the other.
-          snapshot() {
-            local label="$1"
-            {
-              date --iso-8601=ns
-              uname -a
-              lscpu
-              head -n 1 /proc/stat
-              cat /proc/loadavg
-              grep -E '^Mem(Total|Available):' /proc/meminfo
-              for f in /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory /sys/fs/cgroup/cpu.stat; do
-                if test -r "$f"; then printf '%s\n' "$f"; cat "$f"; fi
-              done
-            } >"$evidence/$label.txt"
-          }
-          for arm in "${arms[@]}"; do
-            test ! -e target
-            snapshot "$arm-before"
-            /usr/bin/time -v -o "$evidence/$arm-time.txt" python3 -B tools/ci_grouped_l2_a.py "$arm" "$evidence/$arm.json"
-            snapshot "$arm-after"
-            python3 -B - <<'PY'
+          case "$EXPERIMENT" in
+            warm-pair)
+              for arm in traditional grouped; do
+                test ! -e target
+                /usr/bin/time -v -o "$evidence/$arm-time.txt" python3 -B tools/ci_grouped_l2_a.py "warm-$arm" "$evidence/$arm.json"
+                python3 -B - <<'PY'
           import os,shutil
           from pathlib import Path
           root=Path(os.environ["GITHUB_WORKSPACE"]).resolve()
           p=root/"target"
           assert Path.cwd().resolve()==root and p.is_dir() and not p.is_symlink() and p.resolve()==p
-          shutil.rmtree(p)  # disposable job's generated target only
-          assert not p.exists()
+          shutil.rmtree(p)
           PY
-          done
-          python3 -B tools/ci_grouped_l2_a.py compare "$evidence/traditional.json" "$evidence/grouped.json" "$evidence/summary.json"
+              done
+              python3 -B tools/ci_grouped_l2_a.py compare-warm "$evidence/traditional.json" "$evidence/grouped.json" "$evidence/warm-summary.json"
+              ;;
+            deliberate-failure)
+              test ! -e target
+              /usr/bin/time -v -o "$evidence/failure-time.txt" python3 -B tools/ci_grouped_l2_a.py failure-probe "$evidence/failure-summary.json"
+              ;;
+            *) exit 2;;
+          esac
           test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
           test "$(git diff --name-only HEAD^ HEAD)" = crates/nexus-cli/Cargo.toml
+          test -z "$(git status --porcelain --untracked-files=no)"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: grouped-l2-a-pair-${{ matrix.order }}
-          path: ${{ runner.temp }}/pair-${{ matrix.order }}
-          retention-days: 7
-          if-no-files-found: error
-  compare:
-    needs: pairs
-    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/ci-full-l2-a-shadow' && github.event_name == 'push' && github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 5
-          persist-credentials: false
-      - name: Verify candidate and authenticate both pair receipts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = f012a49c5aa03dacf84aa05029104c388ca53f31
-          test "$(git rev-parse HEAD~2)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
-          test "$(git rev-parse HEAD~3)" = c21ba967132374046e523394e9b8e15f7e7c120d
-          test "$(git rev-parse HEAD~4)" = 6f0f9f94cac18e127d494f8667cd892997908069
-          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-full-l2-a-shadow.yml tools/ci_grouped_l2_a.py | LC_ALL=C sort)"
-          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 76238d871949c6f34ee8cc1c25c2126a5ce3c691
-          test "$(git rev-parse HEAD:crates/nexus-cli/ci/grouped_l2_a.rs)" = 9977798ee500e7ecb82911fb363f9c92572b24a7
-          test "$(git rev-parse HEAD:crates/nexus-cli/Cargo.toml)" = 7551f756ea7ec3e8a21a43e5daae46e7b9355a72
-          # Register the test only in the disposable manual job's local overlay.
-          # Fixed parent, tree, author, committer and timestamp yield identical
-          # detached local commits on all runners without moving any repository ref.
-          python3 -B - <<'PY'
-          from pathlib import Path
-          p=Path("crates/nexus-cli/Cargo.toml")
-          original=p.read_bytes()
-          marker=b"\n[dependencies]\n"
-          assert original.count(marker)==1 and b"ci_grouped_l2_a" not in original
-          stanza=b'\n[[test]]\nname = "ci_grouped_l2_a"\npath = "ci/grouped_l2_a.rs"\n'
-          p.write_bytes(original.replace(marker, stanza+marker))
-          PY
-          test "$(git hash-object crates/nexus-cli/Cargo.toml)" = 726a318933b39b441ad4fc20667d5146230a5bbc
-          test "$(git diff --name-only)" = crates/nexus-cli/Cargo.toml
-          git add -- crates/nexus-cli/Cargo.toml
-          test "$(git diff --cached --name-only)" = crates/nexus-cli/Cargo.toml
-          test "$(git rev-parse :crates/nexus-cli/Cargo.toml)" = 726a318933b39b441ad4fc20667d5146230a5bbc
-          tree="$(git write-tree)"
-          overlay="$(printf '%s\n' 'local diagnostic-only manifest overlay' | env GIT_AUTHOR_NAME='Nexus CI Shadow' GIT_AUTHOR_EMAIL='ci-shadow@example.invalid' GIT_AUTHOR_DATE='2026-12-28T00:00:00+0000' GIT_COMMITTER_NAME='Nexus CI Shadow' GIT_COMMITTER_EMAIL='ci-shadow@example.invalid' GIT_COMMITTER_DATE='2026-12-28T00:00:00+0000' git -c commit.gpgsign=false commit-tree "$tree" -p "$GITHUB_SHA")"
-          git checkout --detach "$overlay"
-          test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^{tree})" = "$tree"
-          test "$(git diff --name-only HEAD^ HEAD)" = crates/nexus-cli/Cargo.toml
-          test -z "$(git status --porcelain --untracked-files=no)"
-          python3 -B tools/ci_grouped_l2_a.py selftest
-          curl -fsS --max-time 60 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/medivhc/nexus-next/actions/runs/$GITHUB_RUN_ID/artifacts" -o "$RUNNER_TEMP/artifacts.json"
-          python3 -B - <<'PY'
-          import hashlib,json,os,re,subprocess,zipfile
-          from pathlib import Path
-          root=Path(os.environ["RUNNER_TEMP"])
-          rows=json.loads((root/"artifacts.json").read_text())["artifacts"]
-          orders=("traditional-first","grouped-first")
-          prefix="grouped-l2-a-pair-"
-          assert len(rows)==2 and {a["name"] for a in rows}=={prefix+x for x in orders}
-          for a in rows:
-              assert not a["expired"] and a["workflow_run"]["id"]==int(os.environ["GITHUB_RUN_ID"])
-              assert a["workflow_run"]["head_sha"]==os.environ["GITHUB_SHA"] and re.fullmatch(r"sha256:[0-9a-f]{64}",a["digest"])
-              assert isinstance(a["id"],int) and 0<a["size_in_bytes"]<=2097152
-              name=a["name"]
-              order=name.removeprefix(prefix)
-              archive=root/(order+".zip")
-              subprocess.run(["curl","-fsSL","--max-time","60","--max-filesize","2097152","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],
-                  "https://api.github.com/repos/medivhc/nexus-next/actions/artifacts/"+str(a["id"])+"/zip","-o",str(archive)],check=True)
-              raw=archive.read_bytes()
-              assert len(raw)==a["size_in_bytes"] and "sha256:"+hashlib.sha256(raw).hexdigest()==a["digest"]
-              wanted={"order.txt","traditional.json","grouped.json","summary.json"}|{f"{arm}-{suffix}.txt" for arm in ("traditional","grouped") for suffix in ("before","after","time")}
-              dest=root/order
-              dest.mkdir()
-              with zipfile.ZipFile(archive) as z:
-                  assert len(z.namelist())==len(wanted) and set(z.namelist())==wanted
-                  for member in wanted:
-                      assert z.getinfo(member).file_size<=8388608
-                      (dest/member).write_bytes(z.read(member))
-              assert (dest/"order.txt").read_text().strip()==order
-              subprocess.run(["python3","-B","tools/ci_grouped_l2_a.py","compare",str(dest/"traditional.json"),str(dest/"grouped.json"),str(dest/"recomputed.json")],check=True)
-              assert json.loads((dest/"summary.json").read_text())==json.loads((dest/"recomputed.json").read_text())
-          summaries={x:json.loads((root/x/"summary.json").read_text()) for x in orders}
-          report={"diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,"pairs":summaries,
-              "wall_ratio_grouped_to_traditional":{x:s["wall_s"]["grouped"]/s["wall_s"]["traditional"] for x,s in summaries.items()},
-              "historical_main_sha":"6f0f9f94cac18e127d494f8667cd892997908069","candidate_sha":os.environ["GITHUB_SHA"],
-              "local_overlay_sha":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
-              "note":"counterbalanced fresh same-runner pairs; report variance; manifest overlay local-only; no default or PASS replay"}
-          (root/"paired-summary.json").write_text(json.dumps(report,sort_keys=True))
-          print(json.dumps(report,sort_keys=True))
-          PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: grouped-l2-a-paired-summary
-          path: ${{ runner.temp }}/paired-summary.json
+          name: grouped-l2-a-compat-${{ matrix.experiment }}
+          path: ${{ runner.temp }}/compat-${{ matrix.experiment }}
           retention-days: 7
           if-no-files-found: error
