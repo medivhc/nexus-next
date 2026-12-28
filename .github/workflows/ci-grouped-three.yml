@@ -32,8 +32,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 0f508e489252e7678ce7b59d34fe84eaec478d72
-          test "$(git rev-parse HEAD:tools/ci_grouped_three.py)" = 9a3c73d1cf0ea3e18b30b5c073bfc82bb7f464a8
+          test "$(git rev-parse HEAD^)" = 2f761821f781da71b4503b244a62a83c0a16cfd8
+          test "$(git rev-parse HEAD:tools/ci_grouped_three.py)" = 2e8e8ce2d5aaf8636ce5ef0e2d3360e1f86d95ae
           test "$(git rev-parse HEAD:crates/nexus-cli/Cargo.toml)" = ebb031820e60f67942b8692c0f322370e9119754
           test "$(git rev-parse HEAD:crates/nexus-cli/ci/grouped_three.rs)" = e1e9f7440e8c2b1cb36c6600c50ec1236d0f948c
           test "$(git rev-parse HEAD:crates/nexus-testkit/src/lib.rs)" = e2b67515606a33e7d861af745f69225415db8aeb
@@ -80,8 +80,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 0f508e489252e7678ce7b59d34fe84eaec478d72
-          test "$(git rev-parse HEAD:tools/ci_grouped_three.py)" = 9a3c73d1cf0ea3e18b30b5c073bfc82bb7f464a8
+          test "$(git rev-parse HEAD^)" = 2f761821f781da71b4503b244a62a83c0a16cfd8
+          test "$(git rev-parse HEAD:tools/ci_grouped_three.py)" = 2e8e8ce2d5aaf8636ce5ef0e2d3360e1f86d95ae
           curl -fsS --max-time 60 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/medivhc/nexus-next/actions/runs/$GITHUB_RUN_ID/artifacts" -o "$RUNNER_TEMP/artifacts.json"
           python3 -B - <<'PY'
           import json,os,re

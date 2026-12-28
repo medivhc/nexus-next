@@ -38,6 +38,32 @@ def outcomes(text,names):
     summary=re.findall(r"(?m)^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;",text)
     need(len(summary)==1 and tuple(map(int,summary[0][:4]))==(len(names),0,0,0),"bad test summary")
     return {n:"ok" for n,_ in rows}
+def artifact_key(row):
+    # Cargo can compile a single package/target/profile/features tuple in
+    # separate host/target units. Actual output paths distinguish the units.
+    # Compare those paths relative to the checkout, not merely target names.
+    def relative(p):
+        p=Path(p)
+        need(p.is_absolute() and p.is_relative_to(ROOT/"target") and ".." not in p.parts,"unsafe Cargo output path")
+        return str(p.relative_to(ROOT))
+    paths=sorted(relative(p) for p in row["filenames"])
+    need(paths and len(paths)==len(set(paths)),"invalid Cargo output list")
+    ex=relative(row["executable"]) if row.get("executable") else None
+    need(ex is None or ex in paths,"executable outside Cargo output list")
+    return json.dumps([row["package_id"],row["target"],row["profile"],sorted(row["features"]),paths,ex],sort_keys=True)
+def record_artifact(row,seen,owners):
+    key=artifact_key(row)
+    if key in seen:
+        # Repeated shared notifications are not additional build units.
+        # Only identical complete notifications qualify; differing metadata
+        # fails closed, and selected executable uniqueness is checked separately.
+        need(seen[key]==row,"conflicting duplicate Cargo notification: "+key)
+        return key,False
+    for p in json.loads(key)[4]:
+        need(p not in owners,"multiple Cargo identities own output "+p)
+        owners[p]=key
+    seen[key]=row
+    return key,True
 def selftest():
     a=expected("recover","sim",True)
     need(inventory("\n".join(n+": test" for n in a))==a,"inventory")
@@ -50,6 +76,17 @@ def selftest():
     try:inventory("x: test\nx: test")
     except ValueError:pass
     else:raise ValueError("duplicate accepted")
+    # Same legacy identity, distinct host/target output evidence; no aliasing.
+    row={"package_id":"p","target":{"name":"lib","kind":["lib"]},"profile":{"test":False},"features":[],"filenames":[str(ROOT/"target"/"debug"/"deps"/"libp-aaa.rlib")],"executable":None,"fresh":False}
+    twin=dict(row,filenames=[str(ROOT/"target"/"debug"/"deps"/"libp-bbb.rlib")])
+    seen={};owners={}
+    a,first=record_artifact(row,seen,owners);b,second=record_artifact(twin,seen,owners)
+    need(first and second and a!=b and len(seen)==2,"distinct units collapsed")
+    need(record_artifact(row,seen,owners)==(a,False),"identical notification not deduplicated")
+    for bad in (dict(row,fresh=True),dict(row,features=["different"]),dict(row,filenames=[str(ROOT/"target"/".."/"escape")]),dict(row,filenames=row["filenames"]*2)):
+        try:record_artifact(bad,seen,owners)
+        except ValueError:continue
+        raise ValueError("conflicting or invalid artifact accepted")
     print("GROUPED_THREE_SELFTEST_PASS")
 def filespec(p):
     p=Path(p)
@@ -92,13 +129,15 @@ def execute(arm,output):
     for target in targets:argv+=["--test",target]
     argv+=["--no-run","--message-format=json","--timings"]
     begin=time.monotonic();raw=capture(argv,timeout=2700);compile_s=time.monotonic()-begin
-    artifacts={};helpers=[];selected={};all_shared={}
+    artifacts={};owners={};helpers=[];selected={};all_shared={}
     for line in raw.splitlines():
         row=json.loads(line)
         if row.get("reason")!="compiler-artifact":continue
-        t=row["target"];name=t["name"];kind=t["kind"];key=json.dumps([row["package_id"],name,kind,row["profile"],sorted(row["features"])],sort_keys=True)
-        need(key not in artifacts,"ambiguous Cargo identity")
-        artifacts[key]=True
+        t=row["target"];name=t["name"];kind=t["kind"]
+        key,first=record_artifact(row,artifacts,owners)
+        if not first:
+            need(not (row.get("executable") and ((kind==["bin"] and name=="nexus") or (kind==["test"] and name in targets))),"duplicate selected/helper notification: "+key)
+            continue
         if row.get("executable") and ((kind==["bin"] and name=="nexus") or (kind==["test"] and name in targets)):
             ex=filespec(row["executable"])
             ex["libs"]=libs(ROOT/ex["path"])
@@ -109,7 +148,7 @@ def execute(arm,output):
                 selected[name]=dict(ex,profile=row["profile"],features=row["features"])
         if not (kind==["test"] and name in targets):
             # Cargo filenames include ordinary compiled dependency outputs; compare digest/size for shared artifacts.
-            all_shared[key]=[filespec(p) for p in row["filenames"]]
+            all_shared[key]=[filespec(p) for p in sorted(row["filenames"])]
     need(len(helpers)==1 and set(selected)==set(targets),"missing helper/selected artifact")
     helper=helpers[0];h=ROOT/helper["path"]
     combined=set().union(*(expected(n,grouped=True) for n in NAMES))
