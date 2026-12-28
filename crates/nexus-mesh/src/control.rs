@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -19,17 +20,13 @@ use nexus_mesh_core::ospf::{
 };
 use nexus_mesh_core::types::{NetworkId, NodeId, NodeRole};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::engine::{now_ms, MultiTransportPeer};
+use crate::engine::MultiTransportPeer;
 
 const LSA_SIGN_DOMAIN: &[u8] = b"nexus/ospf-lsa/v1\0";
 /// 防止恶意节点通过极大 `seq`（如 `u64::MAX`）永久毒化路由表。
 pub const MAX_LSA_SEQ_JUMP: u64 = 1_024;
-
-/// 快照重建去抖窗口（issue #389）：到达事件在窗口内合并为一次全量重算，
-/// 避免每次 LSA 到达都触发 O(N·Dijkstra) 的 IPAM/DNS/路由全量重算导致控制面抖动。
-pub const REBUILD_DEBOUNCE_MS: u64 = 150;
 
 /// 计算待签名的规范化 LSA 字节串。
 fn lsa_signable_bytes(lsa: &LinkStateAdvertisement) -> Option<Vec<u8>> {
@@ -88,6 +85,52 @@ pub fn check_lsa_seq_safe(last_seq: Option<u64>, incoming_seq: u64) -> bool {
     }
 }
 
+/// LSA 序号冷启动恢复步进：重启后从「持久化值 + 该步进」恢复，避免恰好复用上次尾号。
+pub const LSA_SEQ_RESTART_STEP: u64 = 8;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LsaSeqPersist {
+    last_seq: u64,
+}
+
+/// LSA 序号持久化存储（R413+ 冷启动，issue #385）。
+///
+/// 将本机最后发布的 LSA 序号写入数据目录；重启后从「持久化值 + `LSA_SEQ_RESTART_STEP`」
+/// 恢复，避免序号从 1 重来而被全网 `check_lsa_seq_safe` 拒绝导致长时间不可达。
+pub struct LsaSeqStore {
+    path: PathBuf,
+}
+
+impl LsaSeqStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// 读取持久化的最后发布序号（无文件、损坏或为 0 时返回 `None`）。
+    pub fn load(&self) -> Option<u64> {
+        let raw = std::fs::read(&self.path).ok()?;
+        let persist: LsaSeqPersist = serde_json::from_slice(&raw).ok()?;
+        (persist.last_seq > 0).then_some(persist.last_seq)
+    }
+
+    /// 原子化保存（先写临时文件再 rename，避免崩溃留下半写文件）。
+    pub fn save(&self, seq: u64) {
+        let Ok(json) = serde_json::to_vec(&LsaSeqPersist { last_seq: seq }) else {
+            return;
+        };
+        let tmp = self.path.with_extension("lsaseq.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+
+    /// 重启恢复起点：持久化值 + 小步进（无持久化时返回 0，保持首次冷启动语义）。
+    pub fn restore(&self) -> u64 {
+        self.load()
+            .map_or(0, |seq| seq.saturating_add(LSA_SEQ_RESTART_STEP))
+    }
+}
+
 /// 控制面报文封装（走端到端加密 `FrameType::Control`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlEnvelope {
@@ -136,6 +179,7 @@ pub struct OspfControlPlane {
     public_backbone: bool,
     network_id: NetworkId,
     seq: RwLock<u64>,
+    seq_store: Option<LsaSeqStore>,
     lsdb: RwLock<LinkStateDb>,
     last_lsa_seq: RwLock<HashMap<NodeId, u64>>,
     local_neighbors: RwLock<Vec<NeighborLink>>,
@@ -144,10 +188,8 @@ pub struct OspfControlPlane {
     device_names: RwLock<BTreeMap<NodeId, String>>,
     static_overrides: RwLock<StaticOverrideMap>,
     snapshot: RwLock<TopologySnapshot>,
-    // 快照重建去抖状态（issue #389）：dirty 标记 + 窗口截止时间 + 已重建次数（观测用）。
-    rebuild_dirty: AtomicBool,
-    rebuild_due_at_ms: AtomicU64,
-    rebuild_count: AtomicU64,
+    topology_update: Mutex<()>,
+    topology_dirty: AtomicBool,
 }
 
 impl OspfControlPlane {
@@ -173,6 +215,7 @@ impl OspfControlPlane {
             public_backbone,
             network_id,
             seq: RwLock::new(0),
+            seq_store: None,
             lsdb: RwLock::new(lsdb),
             last_lsa_seq: RwLock::new(HashMap::new()),
             local_neighbors: RwLock::new(Vec::new()),
@@ -181,9 +224,8 @@ impl OspfControlPlane {
             device_names: RwLock::new(BTreeMap::new()),
             static_overrides: RwLock::new(BTreeMap::new()),
             snapshot: RwLock::new(snapshot),
-            rebuild_dirty: AtomicBool::new(false),
-            rebuild_due_at_ms: AtomicU64::new(0),
-            rebuild_count: AtomicU64::new(0),
+            topology_update: Mutex::new(()),
+            topology_dirty: AtomicBool::new(false),
         })
     }
 
@@ -191,6 +233,24 @@ impl OspfControlPlane {
     pub fn with_signing_seed(mut self, seed: [u8; 32]) -> Self {
         self.local_seed = Some(seed);
         self
+    }
+
+    /// 挂载 LSA 序号持久化文件并执行冷启动恢复（issue #385）：
+    /// 存在持久化值时，本机序号从「持久化值 + `LSA_SEQ_RESTART_STEP`」起步，
+    /// 保证重启后首个发布序号严格大于上次持久化值、不回退。
+    pub async fn with_lsa_seq_store(mut self, path: PathBuf) -> Self {
+        let store = LsaSeqStore::new(path);
+        let restored = store.restore();
+        if restored > 0 {
+            *self.seq.write().await = restored;
+        }
+        self.seq_store = Some(store);
+        self
+    }
+
+    /// 读取当前本机 LSA 序号（测试与诊断用）。
+    pub async fn current_lsa_seq(&self) -> u64 {
+        *self.seq.read().await
     }
 
     pub fn local_id(&self) -> NodeId {
@@ -202,44 +262,11 @@ impl OspfControlPlane {
     }
 
     pub async fn snapshot(&self) -> TopologySnapshot {
-        // 读路径兜底：去抖窗口已到期且仍有待处理变更时，先重算再返回（issue #389）。
-        if self.rebuild_dirty.load(Ordering::SeqCst)
-            && now_ms() >= self.rebuild_due_at_ms.load(Ordering::SeqCst)
-        {
-            self.flush_rebuild().await;
+        if self.topology_dirty.load(Ordering::Acquire) {
+            let _update = self.topology_update.lock().await;
+            self.rebuild_if_dirty().await;
         }
         self.snapshot.read().await.clone()
-    }
-
-    /// 已执行的全量快照重建次数（观测去抖效果用）。
-    pub async fn rebuild_count(&self) -> u64 {
-        self.rebuild_count.load(Ordering::SeqCst)
-    }
-
-    /// 标记快照待重建：150ms 窗口内的到达事件合并为一次重算（issue #389）。
-    ///
-    /// - 窗口由首个进入的到达事件设定，后续事件只合并、不推迟截止时间，保证延迟有界；
-    /// - 窗口到期后的新到达事件触发立即重算兜底（无读者时也能最终收敛）；
-    /// - 原子发布语义不变：重算完成后一次性写入 `snapshot`。
-    async fn schedule_rebuild(&self) {
-        let now = now_ms();
-        let first = self
-            .rebuild_dirty
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        if first {
-            self.rebuild_due_at_ms
-                .store(now.saturating_add(REBUILD_DEBOUNCE_MS), Ordering::SeqCst);
-        } else if now >= self.rebuild_due_at_ms.load(Ordering::SeqCst) {
-            self.flush_rebuild().await;
-        }
-    }
-
-    /// 立即重建（关闭 / flush / 窗口到期场景）：不丢尾，确保最终一致（issue #389）。
-    pub async fn flush_rebuild(&self) {
-        if self.rebuild_dirty.swap(false, Ordering::SeqCst) {
-            self.rebuild_snapshot().await;
-        }
     }
 
     pub async fn register_peer_transport(&self, peer_id: NodeId, peer: Arc<MultiTransportPeer>) {
@@ -247,8 +274,15 @@ impl OspfControlPlane {
     }
 
     pub async fn register_device_name(&self, node_id: NodeId, name: String) {
-        self.device_names.write().await.insert(node_id, name);
-        self.schedule_rebuild().await;
+        let _update = self.topology_update.lock().await;
+        let mut names = self.device_names.write().await;
+        if names.get(&node_id) == Some(&name) {
+            return;
+        }
+        self.topology_dirty.store(true, Ordering::Release);
+        names.insert(node_id, name);
+        drop(names);
+        self.rebuild_if_dirty().await;
     }
 
     /// 更新本机邻接链路或子网宣告，递增 LSA 序号并广播给所有直连邻居。
@@ -257,14 +291,19 @@ impl OspfControlPlane {
         neighbors: Vec<NeighborLink>,
         proxy_subnets: Vec<SubnetAnnouncement>,
     ) -> io::Result<LinkStateAdvertisement> {
-        *self.local_neighbors.write().await = neighbors.clone();
-        *self.local_subnets.write().await = proxy_subnets.clone();
-
-        let next_seq = {
-            let mut s = self.seq.write().await;
-            *s += 1;
-            *s
-        };
+        let update = self.topology_update.lock().await;
+        let mut local_neighbors = self.local_neighbors.write().await;
+        let mut local_subnets = self.local_subnets.write().await;
+        let mut seq = self.seq.write().await;
+        let mut last_lsa_seq = self.last_lsa_seq.write().await;
+        let mut lsdb = self.lsdb.write().await;
+        *local_neighbors = neighbors.clone();
+        *local_subnets = proxy_subnets.clone();
+        *seq += 1;
+        let next_seq = *seq;
+        if let Some(store) = &self.seq_store {
+            store.save(next_seq);
+        }
         let lsa = LinkStateAdvertisement {
             origin: self.local_id,
             seq: next_seq,
@@ -273,9 +312,20 @@ impl OspfControlPlane {
             neighbors,
             proxy_subnets,
         };
-        let _ = self.lsdb.write().await.apply_lsa(lsa.clone());
-        self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
-        self.schedule_rebuild().await;
+        let (accepted, _, changed) = lsdb.apply_lsa_update(lsa.clone());
+        if changed {
+            self.topology_dirty.store(true, Ordering::Release);
+        }
+        if accepted {
+            last_lsa_seq.insert(lsa.origin, lsa.seq);
+        }
+        drop(lsdb);
+        drop(last_lsa_seq);
+        drop(seq);
+        drop(local_subnets);
+        drop(local_neighbors);
+        self.rebuild_if_dirty().await;
+        drop(update);
 
         // 将本机 LSA 发给直连邻居（若配置签名种子则发送 SignedLsa，支持安全多跳泛洪）。
         if let Some(ref seed) = self.local_seed {
@@ -307,15 +357,24 @@ impl OspfControlPlane {
                 if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
                     return Ok(false);
                 }
-                let last_seq = self.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                let update = self.topology_update.lock().await;
+                let mut last_lsa_seq = self.last_lsa_seq.write().await;
+                let last_seq = last_lsa_seq.get(&lsa.origin).copied();
                 if !check_lsa_seq_safe(last_seq, lsa.seq) {
                     return Ok(false);
                 }
-                let should_flood = self.lsdb.write().await.apply_lsa(lsa.clone());
-                if should_flood {
-                    self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                let mut lsdb = self.lsdb.write().await;
+                let (accepted, should_flood, changed) = lsdb.apply_lsa_update(lsa.clone());
+                if changed {
+                    self.topology_dirty.store(true, Ordering::Release);
                 }
-                self.schedule_rebuild().await;
+                if accepted {
+                    last_lsa_seq.insert(lsa.origin, lsa.seq);
+                }
+                drop(lsdb);
+                drop(last_lsa_seq);
+                self.rebuild_if_dirty().await;
+                drop(update);
                 if should_flood && self.role == NodeRole::Router {
                     let env_bytes = ControlEnvelope::SignedLsa {
                         lsa: lsa.clone(),
@@ -329,21 +388,31 @@ impl OspfControlPlane {
             }
             ControlEnvelope::Lsa(lsa) => {
                 // 未签名 LSA 仅允许单跳来源自报（lsa.origin == from_peer），防止任意 peer 伪造其他节点 origin。
-                let last_seq = self.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                let update = self.topology_update.lock().await;
+                let mut last_lsa_seq = self.last_lsa_seq.write().await;
+                let last_seq = last_lsa_seq.get(&lsa.origin).copied();
                 if lsa.origin != from_peer || !check_lsa_seq_safe(last_seq, lsa.seq) {
                     return Ok(false);
                 }
-                let should_flood = self.lsdb.write().await.apply_lsa(lsa.clone());
-                if should_flood {
-                    self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                let mut lsdb = self.lsdb.write().await;
+                let (accepted, should_flood, changed) = lsdb.apply_lsa_update(lsa.clone());
+                if changed {
+                    self.topology_dirty.store(true, Ordering::Release);
                 }
-                self.schedule_rebuild().await;
+                if accepted {
+                    last_lsa_seq.insert(lsa.origin, lsa.seq);
+                }
+                drop(lsdb);
+                drop(last_lsa_seq);
+                self.rebuild_if_dirty().await;
+                drop(update);
                 if should_flood && self.role == NodeRole::Router {
                     self.flood_lsa(&lsa, Some(from_peer)).await;
                 }
                 Ok(should_flood)
             }
             ControlEnvelope::SyncRequest => {
+                let update = self.topology_update.lock().await;
                 let lsa = LinkStateAdvertisement {
                     origin: self.local_id,
                     seq: *self.seq.read().await,
@@ -352,6 +421,7 @@ impl OspfControlPlane {
                     neighbors: self.local_neighbors.read().await.clone(),
                     proxy_subnets: self.local_subnets.read().await.clone(),
                 };
+                drop(update);
                 if lsa.seq > 0 {
                     if let Some(peer) = self.peers.read().await.get(&from_peer).cloned() {
                         if let Ok(bytes) = ControlEnvelope::Lsa(lsa).encode() {
@@ -391,8 +461,15 @@ impl OspfControlPlane {
         }
     }
 
+    // Called only under topology_update; leave dirty set if the await is cancelled.
+    async fn rebuild_if_dirty(&self) {
+        if self.topology_dirty.load(Ordering::Acquire) {
+            self.rebuild_snapshot().await;
+            self.topology_dirty.store(false, Ordering::Release);
+        }
+    }
+
     async fn rebuild_snapshot(&self) {
-        self.rebuild_count.fetch_add(1, Ordering::SeqCst);
         let routing = Arc::new(self.lsdb.read().await.compute_routing_table());
         let names = self.device_names.read().await.clone();
         let overrides = self.static_overrides.read().await.clone();
@@ -424,13 +501,14 @@ impl OspfControlPlane {
     }
 
     pub async fn local_address(&self) -> Option<NodeAddress> {
-        self.snapshot.read().await.ipam.get(&self.local_id)
+        self.snapshot().await.ipam.get(&self.local_id)
     }
 }
 
 #[cfg(test)]
-mod rebuild_debounce_tests {
+mod lsa_seq_restart_tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn nid(b: u8) -> NodeId {
         let mut id = [0u8; 32];
@@ -439,7 +517,7 @@ mod rebuild_debounce_tests {
     }
 
     fn net() -> NetworkId {
-        NetworkId([9u8; 32])
+        NetworkId([7u8; 32])
     }
 
     fn up_neighbor(peer: NodeId) -> NeighborLink {
@@ -452,97 +530,269 @@ mod rebuild_debounce_tests {
         }
     }
 
-    async fn new_cp(local: u8, member: u8) -> OspfControlPlane {
-        OspfControlPlane::new(
-            nid(local),
-            NodeRole::Router,
-            false,
-            net(),
-            vec![nid(local), nid(member)],
-        )
-        .expect("cp")
+    #[tokio::test]
+    async fn lsa_seq_store_roundtrip_and_restore_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lsa-seq.json");
+        let store = LsaSeqStore::new(PathBuf::from(&path));
+        assert_eq!(store.load(), None, "empty store loads None");
+        assert_eq!(store.restore(), 0, "no persistence restores 0");
+
+        store.save(41);
+        assert_eq!(store.load(), Some(41));
+        assert_eq!(store.restore(), 41 + LSA_SEQ_RESTART_STEP);
     }
 
-    /// 快速连续到达只合并为一次全量重建（issue #389）。
     #[tokio::test]
-    async fn rapid_lsas_merge_into_single_rebuild() {
-        let cp = new_cp(0x31, 0x32).await;
-        assert_eq!(cp.rebuild_count().await, 0);
+    async fn corrupted_seq_file_falls_back_to_cold_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lsa-seq.json");
+        std::fs::write(&path, b"not-json").expect("write garbage");
+        let store = LsaSeqStore::new(PathBuf::from(&path));
+        assert_eq!(store.load(), None, "corrupted file falls back to cold start");
+        assert_eq!(store.restore(), 0);
+    }
 
-        // 窗口内连续 5 次发布：只标记，不重算
-        for _ in 0..5 {
-            cp.publish_local_state(vec![up_neighbor(nid(0x32))], Vec::new())
+    #[tokio::test]
+    async fn control_plane_seq_restored_no_regression_after_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lsa-seq.json");
+        let id = nid(0x11);
+        let members = vec![id, nid(0x12), nid(0x13)];
+
+        // 第一运行：发布多次 LSA，产生持久化序号
+        let cp1 = OspfControlPlane::new(id, NodeRole::Router, false, net(), members.clone())
+            .expect("cp1")
+            .with_lsa_seq_store(path.clone())
+            .await;
+        let mut last_seq = 0u64;
+        for _ in 0..3 {
+            let lsa = cp1
+                .publish_local_state(vec![up_neighbor(nid(0x12))], Vec::new())
                 .await
                 .expect("publish");
+            last_seq = lsa.seq;
         }
+        assert!(last_seq > 0);
         assert_eq!(
-            cp.rebuild_count().await,
-            0,
-            "去抖窗口内不应触发全量重算"
+            LsaSeqStore::new(path.clone()).load(),
+            Some(last_seq),
+            "每次发布后应立即持久化"
         );
 
-        // flush 后收敛为一次重算，且快照反映最终状态
-        cp.flush_rebuild().await;
-        assert_eq!(cp.rebuild_count().await, 1, "窗口内 5 次到达只重建一次");
-
-        let snap = cp.snapshot().await;
-        assert!(snap.routing.routes.contains_key(&nid(0x32)), "flush 后快照最终一致");
-        // 无待处理变更时 flush 不再追加重建
-        cp.flush_rebuild().await;
-        assert_eq!(cp.rebuild_count().await, 1);
-    }
-
-    /// 窗口到期后读路径兜底重建；flush 不丢尾（issue #389）。
-    #[tokio::test]
-    async fn overdue_window_flushes_on_snapshot_read() {
-        let cp = new_cp(0x41, 0x42).await;
-        cp.publish_local_state(vec![up_neighbor(nid(0x42))], Vec::new())
-            .await
-            .expect("publish");
-        // 等待去抖窗口（150ms）+ 余量后，snapshot() 应触发兜底重算
-        tokio::time::sleep(std::time::Duration::from_millis(
-            REBUILD_DEBOUNCE_MS + 100,
-        ))
-        .await;
-        let snap = cp.snapshot().await;
-        assert!(snap.routing.routes.contains_key(&nid(0x42)));
-        assert_eq!(cp.rebuild_count().await, 1, "到期后读路径触发一次兜底重建");
-    }
-
-    /// 窗口到期后的新到达事件触发立即重算兜底（无读者也能收敛）。
-    #[tokio::test]
-    async fn arrival_after_window_rebuilds_immediately() {
-        let cp = new_cp(0x51, 0x52).await;
-        cp.publish_local_state(vec![up_neighbor(nid(0x52))], Vec::new())
-            .await
-            .expect("publish");
-        tokio::time::sleep(std::time::Duration::from_millis(
-            REBUILD_DEBOUNCE_MS + 100,
-        ))
-        .await;
-        cp.publish_local_state(vec![up_neighbor(nid(0x52))], Vec::new())
-            .await
-            .expect("publish");
+        // 重启：新实例应从「持久化值 + 步进」恢复，且首个发布序号严格递增不回退
+        let cp2 = OspfControlPlane::new(id, NodeRole::Router, false, net(), members.clone())
+            .expect("cp2")
+            .with_lsa_seq_store(path.clone())
+            .await;
         assert_eq!(
-            cp.rebuild_count().await,
-            1,
-            "窗口到期后的到达事件应立即重算"
+            cp2.current_lsa_seq().await,
+            last_seq + LSA_SEQ_RESTART_STEP,
+            "重启后序号应从持久化值 + 小步进恢复"
         );
+        let lsa = cp2
+            .publish_local_state(vec![up_neighbor(nid(0x12))], Vec::new())
+            .await
+            .expect("publish after restart");
+        assert!(lsa.seq > last_seq, "重启后发布序号不得回退");
+        assert_eq!(lsa.seq, last_seq + LSA_SEQ_RESTART_STEP + 1);
+
+        // 恢复后的序号必须能通过全网 seq 安全校验
+        assert!(check_lsa_seq_safe(Some(last_seq), lsa.seq));
     }
 
-    /// 去抖不改变原子发布语义：flush 后快照整体替换（routing 与本地状态一致）。
     #[tokio::test]
-    async fn flush_reflects_latest_local_state_atomically() {
-        let cp = new_cp(0x61, 0x62).await;
+    async fn without_store_seq_starts_from_one() {
+        let id = nid(0x21);
+        let cp = OspfControlPlane::new(id, NodeRole::Router, false, net(), vec![id, nid(0x22)])
+            .expect("cp");
         let lsa = cp
-            .publish_local_state(vec![up_neighbor(nid(0x62))], Vec::new())
+            .publish_local_state(vec![up_neighbor(nid(0x22))], Vec::new())
             .await
             .expect("publish");
-        assert!(lsa.seq > 0);
-        cp.flush_rebuild().await;
-        let snap = cp.snapshot().await;
-        assert!(snap.routing.routes.contains_key(&nid(0x62)));
-        // 本机不在路由表 routes 中（本地节点本身），但 IPAM 应能解析本机地址
-        assert!(snap.ipam.get(&cp.local_id()).is_some());
+        assert_eq!(lsa.seq, 1, "未挂载持久化时保持原有首次冷启动语义");
+    }
+}
+
+#[cfg(test)]
+mod topology_update_tests {
+    use super::*;
+    use nexus_mesh_core::ospf::{Ipv4Cidr, SubnetRouteDecision};
+    use std::collections::BTreeSet;
+
+    fn id(n: u8) -> NodeId {
+        NodeId([n; 32])
+    }
+
+    fn plane() -> OspfControlPlane {
+        OspfControlPlane::new(
+            id(1),
+            NodeRole::Router,
+            false,
+            NetworkId([9; 32]),
+            vec![id(1), id(2)],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn identical_new_sequence_does_not_rebuild_but_acl_is_immediate() {
+        let cp = plane();
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        let allowed = SubnetAnnouncement {
+            cidr,
+            allowed_sources: None,
+        };
+        let denied = SubnetAnnouncement {
+            cidr,
+            allowed_sources: Some(BTreeSet::new()),
+        };
+        cp.publish_local_state(vec![], vec![allowed.clone()])
+            .await
+            .unwrap();
+        let first = cp.snapshot().await;
+        for _ in 0..32 {
+            cp.publish_local_state(vec![], vec![allowed.clone()])
+                .await
+                .unwrap();
+            let same = cp.snapshot().await;
+            assert!(Arc::ptr_eq(&first.routing, &same.routing));
+            assert!(Arc::ptr_eq(&first.ipam, &same.ipam));
+            assert!(Arc::ptr_eq(&first.dns, &same.dns));
+        }
+        assert_eq!(cp.current_lsa_seq().await, 33);
+        assert!(matches!(
+            first.routing.lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::Forward { .. }
+        ));
+        cp.publish_local_state(vec![], vec![denied]).await.unwrap();
+        let denied = cp.snapshot().await;
+        assert!(!Arc::ptr_eq(&first.routing, &denied.routing));
+        assert!(matches!(
+            denied.routing.lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::DeniedByAcl { .. }
+        ));
+    }
+
+    async fn wait_for_dirty(cp: &OspfControlPlane) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !cp.topology_dirty.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_newer_version_cannot_be_overwritten_by_old() {
+        let cp = Arc::new(plane());
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        let lsa = |seq, allowed_sources| {
+            ControlEnvelope::Lsa(LinkStateAdvertisement {
+                origin: id(2),
+                seq,
+                role: NodeRole::Router,
+                public_backbone: false,
+                neighbors: vec![],
+                proxy_subnets: vec![SubnetAnnouncement {
+                    cidr,
+                    allowed_sources,
+                }],
+            })
+            .encode()
+            .unwrap()
+        };
+        let older = lsa(1, None);
+        let newer = lsa(2, Some(BTreeSet::new()));
+        // Stall the older rebuild before publication, then submit the newer
+        // version concurrently. It must not publish before the older one.
+        let blocked = cp.snapshot.write().await;
+        let a = Arc::clone(&cp);
+        let old_for_task = older.clone();
+        let first = tokio::spawn(async move {
+            a.on_control_payload(id(2), &old_for_task).await.unwrap()
+        });
+        wait_for_dirty(&cp).await;
+        let b = Arc::clone(&cp);
+        let second =
+            tokio::spawn(async move { b.on_control_payload(id(2), &newer).await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "newer update must wait for older publication"
+        );
+        drop(blocked);
+        assert!(first.await.unwrap());
+        assert!(second.await.unwrap());
+        assert!(!cp.on_control_payload(id(2), &older).await.unwrap());
+        assert_eq!(cp.last_lsa_seq.read().await.get(&id(2)), Some(&2));
+        let snapshot = cp.snapshot().await;
+        assert_eq!(snapshot.routing.subnet_gateways.len(), 1);
+        assert_eq!(
+            snapshot.routing.subnet_gateways[0].1.allowed_sources,
+            Some(BTreeSet::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_publication_rebuilds_before_next_read() {
+        let cp = Arc::new(plane());
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        cp.publish_local_state(
+            vec![],
+            vec![SubnetAnnouncement {
+                cidr,
+                allowed_sources: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let blocked = cp.snapshot.write().await;
+        let worker = Arc::clone(&cp);
+        let task = tokio::spawn(async move {
+            worker
+                .publish_local_state(
+                    vec![],
+                    vec![SubnetAnnouncement {
+                        cidr,
+                        allowed_sources: Some(BTreeSet::new()),
+                    }],
+                )
+                .await
+                .unwrap();
+        });
+        wait_for_dirty(&cp).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(blocked);
+        assert!(matches!(
+            cp.snapshot()
+                .await
+                .routing
+                .lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::DeniedByAcl { .. }
+        ));
+        assert!(!cp.topology_dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn leaf_updates_advance_replay_protection_without_flooding() {
+        let cp = plane();
+        let raw = ControlEnvelope::Lsa(LinkStateAdvertisement {
+            origin: id(2),
+            seq: 1,
+            role: NodeRole::Leaf,
+            public_backbone: false,
+            neighbors: vec![],
+            proxy_subnets: vec![],
+        })
+        .encode()
+        .unwrap();
+        assert!(!cp.on_control_payload(id(2), &raw).await.unwrap());
+        assert_eq!(cp.last_lsa_seq.read().await.get(&id(2)), Some(&1));
+        let first = cp.snapshot().await;
+        assert!(!cp.on_control_payload(id(2), &raw).await.unwrap());
+        assert!(Arc::ptr_eq(&first.routing, &cp.snapshot().await.routing));
     }
 }

@@ -316,6 +316,18 @@ impl PinnedSourceAuthority {
         hold_current_batch_pinned(self.profile.try_clone()?, self.owner, &[(expected, request)])
     }
 
+    /// Recheck live enrolled owner and exactly one registered immutable file
+    /// before synchronous publication, even when every byte was recovered.
+    /// Does not retain a lock; the adapter must acquire hold_current again
+    /// with its task and Network generation guards immediately before rename.
+    pub async fn verify_before_publication(&self, expected: &Descriptor,
+        requests: &[crate::drive::PrivateSourceRequest<'_>]) -> io::Result<()> {
+        let [request] = requests else { return Err(denied()); };
+        self.owner_current().await?;
+        drop(self.hold_current(expected, request)?);
+        Ok(())
+    }
+
     pub async fn owner_current(&self) -> io::Result<()> {
         if enrolled_owner(&self.ctl).await? != self.owner { return Err(denied()); }
         Ok(())
