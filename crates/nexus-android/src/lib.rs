@@ -128,7 +128,9 @@ fn start(
                         // This task can complete only the ticket reserved above.
                         #[cfg(target_os = "android")]
                         if let Some(ticket)=owner_activation {
-                            tokio::spawn(async move { let _=ticket.ready().await; });
+                            tokio::spawn(async move {
+                                if ticket.ready().await.is_ok() { eprintln!("TASK_OWNER_LIFECYCLE_READY"); }
+                            });
                         }
                         // 网卡要在运行时里注册到事件循环。
                         // SAFETY: VpnService.establish() 给出的描述符，所有权交给我们（Java 一侧 detachFd）。
@@ -290,7 +292,7 @@ pub fn stop() {
     local_forward::stop_all();
     if let Ok(mut s) = STOP.lock() {
         #[cfg(target_os = "android")]
-        let _=nexus_cli::retire_android_owner_runtime();
+        if nexus_cli::retire_android_owner_runtime().is_ok() { eprintln!("TASK_OWNER_LIFECYCLE_RETIRED"); }
         if let Some(tx) = s.as_mut().and_then(|daemon| daemon.signal.take()) {
             let _ = tx.send(());
         }
@@ -502,11 +504,11 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStop(_env: J
 
 // No request bytes or identity inputs cross this lifecycle-only JNI boundary.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeRetireTaskOwner(_env: JNIEnv, _class: JClass) {
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeRetireTaskOwner(_env: JNIEnv, _class: JClass) -> jboolean {
     #[cfg(target_os = "android")]
-    if let Ok(s)=STOP.lock() {
-        if s.is_none() { let _=nexus_cli::retire_android_owner_runtime(); }
-    }
+    { return STOP.lock().is_ok_and(|s| s.is_none() && nexus_cli::retire_android_owner_runtime().is_ok()) as jboolean; }
+    #[cfg(not(target_os = "android"))]
+    { 0 }
 }
 
 /// 核心运行时现在的状况（R147）。
