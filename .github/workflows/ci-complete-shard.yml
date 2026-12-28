@@ -35,11 +35,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
-          test "$(git rev-parse HEAD^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
+          test "$(git rev-parse HEAD^)" = d6e1e73d9c2b84c0a33a551ee6de5a804b489ff6
+          test "$(git rev-parse HEAD^^)" = e59d6ff1bb0bf7e235504b8d40f1769b299b7b71
+          test "$(git rev-parse HEAD^^^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
+          test "$(git rev-parse HEAD^^^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
           test "$(git rev-parse HEAD:tools/ci_complete_shard_plan.py)" = 926a8d654132148601b8d604cdbabb33cc45a7c8
-          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6cbd90726f38490496590e16caeaab695e314428
-          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 2d653db8e544ba0969e921a39a064188c893edbc
+          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6d7c2dfb01b81949c2ee4ac0838221a1b9e23682
+          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 1f932b301e05f57755aa20b813e0011893e38128
           test "$(git rev-parse HEAD:tools/ci_shared_ab.py)" = 33eb4ee3bd49dea6e7f63237bec3f14e04fbaa60
           test "$(git rev-parse HEAD:tools/test_ci_shared_ab.py)" = a82f061d434bd8702f660f09db8e16d5a33d84e0
           test "$(git rev-parse HEAD:tools/ci_shard_reference.py)" = 9699f1f043134640e728cc24ff6934454651ee99
@@ -97,6 +99,13 @@ jobs:
           path: ${{ runner.temp }}/traditional-${{ matrix.lane }}.json
           retention-days: 7
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: complete-shard-traditional-failure-${{ matrix.lane }}
+          path: ${{ runner.temp }}/traditional-${{ matrix.lane }}.failure.json
+          retention-days: 7
+          if-no-files-found: warn
   producer:
     if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/ci-complete-shard' && github.run_attempt == 1
     runs-on: ubuntu-24.04
@@ -122,11 +131,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
-          test "$(git rev-parse HEAD^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
+          test "$(git rev-parse HEAD^)" = d6e1e73d9c2b84c0a33a551ee6de5a804b489ff6
+          test "$(git rev-parse HEAD^^)" = e59d6ff1bb0bf7e235504b8d40f1769b299b7b71
+          test "$(git rev-parse HEAD^^^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
+          test "$(git rev-parse HEAD^^^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
           test "$(git rev-parse HEAD:tools/ci_complete_shard_plan.py)" = 926a8d654132148601b8d604cdbabb33cc45a7c8
-          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6cbd90726f38490496590e16caeaab695e314428
-          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 2d653db8e544ba0969e921a39a064188c893edbc
+          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6d7c2dfb01b81949c2ee4ac0838221a1b9e23682
+          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 1f932b301e05f57755aa20b813e0011893e38128
           test "$(git rev-parse HEAD:tools/ci_shared_ab.py)" = 33eb4ee3bd49dea6e7f63237bec3f14e04fbaa60
           test "$(git rev-parse HEAD:tools/test_ci_shared_ab.py)" = a82f061d434bd8702f660f09db8e16d5a33d84e0
           test "$(git rev-parse HEAD:tools/ci_shard_reference.py)" = 9699f1f043134640e728cc24ff6934454651ee99
@@ -261,11 +272,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
-          test "$(git rev-parse HEAD^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
+          test "$(git rev-parse HEAD^)" = d6e1e73d9c2b84c0a33a551ee6de5a804b489ff6
+          test "$(git rev-parse HEAD^^)" = e59d6ff1bb0bf7e235504b8d40f1769b299b7b71
+          test "$(git rev-parse HEAD^^^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
+          test "$(git rev-parse HEAD^^^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
           test "$(git rev-parse HEAD:tools/ci_complete_shard_plan.py)" = 926a8d654132148601b8d604cdbabb33cc45a7c8
-          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6cbd90726f38490496590e16caeaab695e314428
-          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 2d653db8e544ba0969e921a39a064188c893edbc
+          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6d7c2dfb01b81949c2ee4ac0838221a1b9e23682
+          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 1f932b301e05f57755aa20b813e0011893e38128
           test "$(git rev-parse HEAD:tools/ci_shared_ab.py)" = 33eb4ee3bd49dea6e7f63237bec3f14e04fbaa60
           test "$(git rev-parse HEAD:tools/test_ci_shared_ab.py)" = a82f061d434bd8702f660f09db8e16d5a33d84e0
           test "$(git rev-parse HEAD:tools/ci_shard_reference.py)" = 9699f1f043134640e728cc24ff6934454651ee99
@@ -357,6 +370,13 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.lane }}.json
           retention-days: 3
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: complete-shard-consumer-failure-${{ matrix.lane }}
+          path: ${{ runner.temp }}/${{ matrix.lane }}.failure.json
+          retention-days: 7
+          if-no-files-found: warn
   compare:
     needs: [producer, consumer, traditional]
     if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/ci-complete-shard' && github.run_attempt == 1
@@ -374,11 +394,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
-          test "$(git rev-parse HEAD^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
+          test "$(git rev-parse HEAD^)" = d6e1e73d9c2b84c0a33a551ee6de5a804b489ff6
+          test "$(git rev-parse HEAD^^)" = e59d6ff1bb0bf7e235504b8d40f1769b299b7b71
+          test "$(git rev-parse HEAD^^^)" = dcf6dd533eb34f3a74239e6a105bd5aeb005c34d
+          test "$(git rev-parse HEAD^^^^)" = 12d04a80b44db19ea7fc0d63448fb7ef512979d6
           test "$(git rev-parse HEAD:tools/ci_complete_shard_plan.py)" = 926a8d654132148601b8d604cdbabb33cc45a7c8
-          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6cbd90726f38490496590e16caeaab695e314428
-          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 2d653db8e544ba0969e921a39a064188c893edbc
+          test "$(git rev-parse HEAD:tools/ci_complete_shard_driver.py)" = 6d7c2dfb01b81949c2ee4ac0838221a1b9e23682
+          test "$(git rev-parse HEAD:tools/test_ci_complete_shard_driver.py)" = 1f932b301e05f57755aa20b813e0011893e38128
           test "$(git rev-parse HEAD:tools/ci_shared_ab.py)" = 33eb4ee3bd49dea6e7f63237bec3f14e04fbaa60
           test "$(git rev-parse HEAD:tools/test_ci_shared_ab.py)" = a82f061d434bd8702f660f09db8e16d5a33d84e0
           test "$(git rev-parse HEAD:tools/ci_shard_reference.py)" = 9699f1f043134640e728cc24ff6934454651ee99
