@@ -38,6 +38,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools -p test_product_ci_plan.py
           python3 -m unittest discover -s tools -p test_android_capture_diagnostic.py
+          python3 -m unittest discover -s tools -p test_android_flow_window.py
   netns:
     needs: plan
     if: needs.plan.outputs.run == 'true'
@@ -143,10 +144,14 @@ jobs:
             export ANDROID_I_WANT_MY_TCG=yes
             accel=(-accel off)
           fi
+          # A disposable API 34 guest previously failed adb fork with OOM at 2 GiB.
+          # The targeted 3 GiB capture run passed; keep explicit host resource evidence.
+          awk '/^MemTotal:|^MemAvailable:/ {print}' /proc/meminfo
+          test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 4194304
           adb start-server
           "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
             -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
-            -memory 2048 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
+            -memory 3072 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
           boot_deadline=$((SECONDS + 900))
@@ -160,6 +165,7 @@ jobs:
                 test "${boot//$'\r'/}" = 1; then break; fi
             sleep 3
           done
+          adb -s emulator-5554 shell cat /proc/meminfo | grep -E "^MemTotal:|^MemAvailable:"
           # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
           adb -s emulator-5554 shell settings put global captive_portal_mode 0
           adb -s emulator-5554 shell settings put global mobile_data_always_on 1
