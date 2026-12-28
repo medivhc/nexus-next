@@ -1252,13 +1252,19 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         let Some(app) = app_id else {
+            // #407：平台给出 legacy 出口，说明它已确认这条流属于已配置应用
+            // （Android 共享 UID 时要求该 UID 下全部包的 route 一致），只是无法
+            // 唯一命名应用。丢掉已配置出口改拒绝会把整应用规则打成黑洞。
+            // 受管整应用分配生效时不放行：那时认不出应用必须拒绝（R125）。
+            if config.app_routes.is_none() {
+                if let Some(outbound) = legacy {
+                    return fixed(Layer::AppDefault, outbound.clone());
+                }
+            }
             if has_app_policy {
                 return fixed(Layer::AppDefault, Outbound::Reject);
             }
-            return match (&config.app_routes, legacy) {
-                (None, Some(outbound)) => fixed(Layer::AppDefault, outbound.clone()),
-                _ => app_route::Layered { layer: Layer::Global, decision, app_rule: None },
-            };
+            return app_route::Layered { layer: Layer::Global, decision, app_rule: None };
         };
         let selector = local_selector(app);
         let app_default = match &config.app_routes {

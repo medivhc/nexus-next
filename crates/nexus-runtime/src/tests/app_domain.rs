@@ -104,9 +104,13 @@ fn decision_chain_keeps_hard_constraints_first() {
     assert_eq!(layer("other.test:443", &app(BROWSER)).0, Layer::Global);
     assert_eq!(layer("www.example.com:443", &app(OTHER)), (Layer::Global, Decision::Default(Outbound::Direct)));
     assert_eq!(layer("www.example.com:443", &TunRouting::FakeIp), (Layer::Global, Decision::Default(Outbound::Direct)));
-    // fail-closed：接管了却认不出应用，或未分类的全量接管。
-    let unknown = TunRouting::Application { outbound: Some(Outbound::Direct), app_id: None };
+    // fail-closed：接管了却认不出应用且平台没有给出已配置出口，或未分类的全量接管。
+    let unknown = TunRouting::Application { outbound: None, app_id: None };
     assert_eq!(layer("www.example.com:443", &unknown).1, Decision::Default(Outbound::Reject));
+    // #407：共享 UID 时 Java 已确认该 UID 下全部包的 route 一致才给出 legacy 出口，
+    // app_id 为空只是无法唯一命名应用，不能因此把已配置的整应用出口丢掉拒绝。
+    let shared = TunRouting::Application { outbound: Some(via_home.clone()), app_id: None };
+    assert_eq!(layer("other.test:443", &shared), (Layer::AppDefault, Decision::Default(via_home.clone())));
     assert_eq!(layer("other.test:443", &TunRouting::FullCapture).1, Decision::Default(Outbound::Reject));
     // 已建立连接的复核同样按四层：浏览器经 home 的连接被允许。
     assert!(phone.policy_flow_permitted(&Target::parse("www.example.com:443").unwrap(), &app(BROWSER), None));

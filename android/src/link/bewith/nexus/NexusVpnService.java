@@ -988,7 +988,20 @@ public class NexusVpnService extends VpnService {
         try {
             InetSocketAddress local = new InetSocketAddress(InetAddress.getByName(src), srcPort);
             InetSocketAddress remote = new InetSocketAddress(InetAddress.getByName(dst), dstPort);
-            int uid = getSystemService(ConnectivityManager.class).getConnectionOwnerUid(protocol, local, remote);
+            ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+            int uid = connectivity.getConnectionOwnerUid(protocol, local, remote);
+            // #407：流刚建立时 netd 的 socket 记录可能还没就绪（UDP 尤其明显），
+            // 一次查不到就整流拒绝会把应用的旁路连接打成黑洞。短暂重试几次，
+            // 仍查不到才按未知归属拒绝（fail-closed 边界不变）。
+            for (int attempt = 0; uid < 0 && attempt < 3; attempt++) {
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                uid = connectivity.getConnectionOwnerUid(protocol, local, remote);
+            }
             String[] packages = uid < 0 ? null : getPackageManager().getPackagesForUid(uid);
             if (packages == null || packages.length == 0) {
                 return null;

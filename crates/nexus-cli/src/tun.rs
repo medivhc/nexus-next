@@ -111,52 +111,39 @@ pub(crate) fn spawn_stack(
                     tokio::spawn(serve_tcp_dns(TunTcp::new(tcp), entry.clone(), full_capture));
                 }
                 Ok(ipstack::IpStackStream::Tcp(tcp)) => {
-                    let dst = tcp.peer_addr();
-                    let routing = match classify_flow(&router, 6, tcp.local_addr(), dst).await {
-                        Ok(routing) => routing,
-                        Err(reason) => {
-                            if entry.send(TunInbound::Denied { dst, protocol: FlowProtocol::Tcp, reason }).is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-                    if entry
-                        .send(TunInbound::Tcp {
-                            stream: Box::new(TunTcp::new(tcp)),
-                            dst,
-                            routing,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    // #407：归属查询是阻塞 JNI（含重试），不能串行堵住 accept 循环。
+                    let (router, entry) = (router.clone(), entry.clone());
+                    tokio::spawn(async move {
+                        let dst = tcp.peer_addr();
+                        let inbound = match classify_flow(&router, 6, tcp.local_addr(), dst).await {
+                            Ok(routing) => TunInbound::Tcp {
+                                stream: Box::new(TunTcp::new(tcp)),
+                                dst,
+                                routing,
+                            },
+                            Err(reason) => TunInbound::Denied { dst, protocol: FlowProtocol::Tcp, reason },
+                        };
+                        let _ = entry.send(inbound);
+                    });
                 }
                 Ok(ipstack::IpStackStream::Udp(udp)) if is_dns(udp.peer_addr()) => {
                     tokio::spawn(serve_udp_dns(udp, entry.clone(), full_capture));
                 }
                 // 其余的 UDP：交给节点按目标转发到已发布服务或出口。
                 Ok(ipstack::IpStackStream::Udp(udp)) => {
-                    let dst = udp.peer_addr();
-                    let routing = match classify_flow(&router, 17, udp.local_addr(), dst).await {
-                        Ok(routing) => routing,
-                        Err(reason) => {
-                            if entry.send(TunInbound::Denied { dst, protocol: FlowProtocol::Udp, reason }).is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-                    if entry
-                        .send(TunInbound::Udp {
-                            stream: Box::new(udp),
-                            dst,
-                            routing,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    let (router, entry) = (router.clone(), entry.clone());
+                    tokio::spawn(async move {
+                        let dst = udp.peer_addr();
+                        let inbound = match classify_flow(&router, 17, udp.local_addr(), dst).await {
+                            Ok(routing) => TunInbound::Udp {
+                                stream: Box::new(udp),
+                                dst,
+                                routing,
+                            },
+                            Err(reason) => TunInbound::Denied { dst, protocol: FlowProtocol::Udp, reason },
+                        };
+                        let _ = entry.send(inbound);
+                    });
                 }
                 Ok(_) => {}
                 Err(e) => {
