@@ -381,8 +381,13 @@ def run(args, work):
             observed = {(f["app_id"], f["protocol"]) for f in flows if f["ingress"] == "tun"}
             assert observed >= {(PROXY, "tcp"), (PROXY, "udp"), (BYPASS, "tcp"), (BYPASS, "udp")}, flows
             summary = "authorized app policy, independent TCP/UDP egress, live update, observation and revocation"
-        log = admin("manage", "events", "phone")["events"]
-        assert any(event["operation_id"] == receipt["operation_id"] and
+        # The no-cursor page is newest-first selection (then ordered ascending).
+        # Filter on the policy module *before* the bounded page is chosen, so
+        # unrelated forwarding warnings cannot hide the applied receipt.
+        # A matching operation/revision must still be retained by the target.
+        log = admin("manage", "events", "phone", "--module", "policy", "--limit", "100")["events"]
+        assert any(event["module"] == "policy" and event["kind"] == "policy_applied" and
+                   event["operation_id"] == receipt["operation_id"] and
                    event["active_revision"] == receipt["active_revision"] for event in log["items"]), log
         device.nexus("manage", "revoke", "admin")
         denied = subprocess.run(
