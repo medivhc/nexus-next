@@ -13,6 +13,11 @@ name = "ci_l2_sim"
 path = "ci/l2_sim.rs"
 required-features = ["ci-l2-bundle"]
 
+[[test]]
+name = "ci_grouped_workspace"
+path = "ci/grouped_workspace.rs"
+required-features = ["ci-l2-bundle"]
+
 [dependencies]
 tun-rs.workspace = true
 ipstack.workspace = true
