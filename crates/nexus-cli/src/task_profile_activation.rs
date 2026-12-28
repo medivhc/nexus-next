@@ -108,14 +108,6 @@ pub(crate) fn deactivate()->io::Result<()> {
     m.gate.active=None; m.bound=None; Ok(())
 }
 impl Activation {
-    /// Read the exact owner/root/boot/roster context from this private pinned
-    /// profile, not from a task, label, or network response.
-    pub(crate) async fn finish(self)->io::Result<Lease> {
-        let id=stable_id(&self.profile)?;
-        let context=PinnedOwnerContext::open(self.profile.try_clone()?).await?;
-        context.current().await?;
-        self.publish(id,context)
-    }
     fn publish(self,id:[u8;32],context:PinnedOwnerContext)->io::Result<Lease> {
         let initial=context.initial();
         let mut m=manager().lock().map_err(|_|denied())?;
@@ -171,6 +163,300 @@ impl AndroidOwnerActivation {
         }
     }
 }
+
+// The trusted Android UI may use this owner-only seam after displaying all
+// fields verbatim (escaped, no truncation). It is not an exported IPC, and
+// same-UID app code is trusted. A preview never starts a dispatch.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AndroidTaskView {
+    pub intent_id: String,
+    pub root: PublicKey,
+    pub owner: NodeId,
+    pub authority: NodeId,
+    pub target: NodeId,
+    pub input: Vec<u8>,
+    pub ttl_ms: u64,
+    pub state: AndroidTaskState,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub enum AndroidTaskState { Draft, Unconfirmed, AuthorityConfirmed(String) }
+
+/// Opaque one-shot handle for the exact preview and activation. JNI must never
+/// form this from a supplied generation, target, or bare confirmed boolean.
+pub struct AndroidTaskConfirmation { lease: Lease, view: AndroidTaskView }
+
+fn active_lease()->io::Result<Lease> {
+    let m=manager().lock().map_err(|_|denied())?;
+    if m.bound.is_none() { return Err(denied()); }
+    Ok(Lease {epoch:m.gate.active.clone().ok_or_else(denied)?})
+}
+fn task_view(id:&str, intent:&nexus_core_proto::task_authority_client::Intent)->AndroidTaskView {
+    let (profile,authority,target)=intent.pins();
+    let state=match intent.confirmed_id() {
+        Some(job)=>AndroidTaskState::AuthorityConfirmed(job.to_owned()),
+        None if intent.is_unconfirmed()=>AndroidTaskState::Unconfirmed,
+        None=>AndroidTaskState::Draft,
+    };
+    AndroidTaskView { intent_id:id.into(),root:profile.root,owner:profile.owner,
+        authority,target,input:intent.input().to_vec(),ttl_ms:intent.ttl_ms(),state }
+}
+fn fresh_id()->io::Result<String> {
+    let mut bytes=[0;32]; getrandom::fill(&mut bytes).map_err(|_|denied())?;
+    if bytes==[0;32] {return Err(denied());}
+    Ok(bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
+}
+
+/// Persists a new local draft. No authority request occurs until the trusted
+/// UI deliberately consumes its preview after a positive confirmation.
+#[doc(hidden)]
+pub async fn android_task_draft(authority:NodeId,target:NodeId,input:Vec<u8>,ttl_ms:u64)
+    ->io::Result<AndroidTaskConfirmation> {
+    let lease=active_lease()?;
+    lease.check_daemon().await?;
+    let id=fresh_id()?;
+    let key=fresh_id()?;
+    let view=lease.with_current(|profile,session,_|{
+        let intent=nexus_core_proto::task_authority_client::Intent::new(
+            session.profile,authority,target,key,input,ttl_ms).map_err(|_|denied())?;
+        IntentStore::open(profile)?.create(&id,session.profile,&intent)?;
+        Ok(task_view(&id,&intent))
+    })?;
+    Ok(AndroidTaskConfirmation{lease,view})
+}
+
+/// Reopen the exact persisted intent after restart, never create a new key.
+#[doc(hidden)]
+pub async fn android_task_preview(intent_id:&str)->io::Result<AndroidTaskConfirmation> {
+    let lease=active_lease()?;
+    lease.check_daemon().await?;
+    let view=lease.with_current(|profile,session,_|{
+        let intent=IntentStore::open(profile)?.load(intent_id,session.profile)?;
+        Ok(task_view(intent_id,&intent))
+    })?;
+    Ok(AndroidTaskConfirmation{lease,view})
+}
+impl AndroidTaskConfirmation {
+    pub fn view(&self)->&AndroidTaskView { &self.view }
+    /// Only trusted foreground positive action may call this. Dismissal drops
+    /// the object, leaving a draft/Unconfirmed intact. Confirmed means durable
+    /// authority receipt, not that the target executed or the task completed.
+    pub async fn submit(self)->io::Result<String> {
+        if matches!(&self.view.state,AndroidTaskState::AuthorityConfirmed(_)) {return Err(denied());}
+        let lease=self.lease;
+        let view=self.view;
+        let current=lease.with_current(|profile,session,_|{
+            let intent=IntentStore::open(profile)?.load(&view.intent_id,session.profile)?;
+            Ok(task_view(&view.intent_id,&intent))
+        })?;
+        if current!=view {return Err(denied());}
+        let reserved=lease.reserve_submit(&view.intent_id,true).await?;
+        lease.dispatch_reserved(reserved).await
+    }
+}
+
+// A foreground screen owns one session, created on resume and permanently
+// retired on pause/destroy/profile switch. No JNI registry yet: this seam is
+// deliberately not callable from Web, MCP, daemon RPC or an Android Intent.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum ForegroundPhase { Pending, Ready, Presented }
+struct ForegroundState {
+    retired: bool,
+    slot: Option<(Arc<()>, ForegroundPhase)>,
+}
+impl ForegroundState {
+    fn begin(&mut self) -> io::Result<Arc<()>> {
+        if self.retired { return Err(denied()); }
+        let ticket = Arc::new(());
+        self.slot = Some((ticket.clone(), ForegroundPhase::Pending));
+        Ok(ticket)
+    }
+    fn matches(&self, ticket: &Arc<()>, phase: ForegroundPhase) -> bool {
+        !self.retired && self.slot.as_ref().is_some_and(|(t,r)| Arc::ptr_eq(t,ticket) && *r==phase)
+    }
+    fn publish(&mut self, ticket: &Arc<()>) -> io::Result<()> {
+        if !self.matches(ticket,ForegroundPhase::Pending) { return Err(denied()); }
+        self.slot = Some((ticket.clone(), ForegroundPhase::Ready));
+        Ok(())
+    }
+    fn present(&mut self, ticket: &Arc<()>) -> io::Result<()> {
+        if !self.matches(ticket,ForegroundPhase::Ready) && !self.matches(ticket,ForegroundPhase::Presented) { return Err(denied()); }
+        self.slot=Some((ticket.clone(),ForegroundPhase::Presented)); Ok(())
+    }
+    fn consume(&mut self, ticket: &Arc<()>) -> io::Result<()> {
+        if !self.matches(ticket,ForegroundPhase::Presented) { return Err(denied()); }
+        self.slot = None;
+        Ok(())
+    }
+    fn dismiss(&mut self) { self.slot=None; }
+    fn retire(&mut self) { self.dismiss(); self.retired=true; }
+}
+
+/// Trusted foreground screen lifetime. A new screen always needs a new object.
+/// The eventual JNI bridge must keep this object private and never accept
+/// arbitrary owner, generation, confirmed bool or profile path from WebView.
+#[doc(hidden)]
+pub struct AndroidForegroundTasks { state: Arc<Mutex<ForegroundState>> }
+impl Default for AndroidForegroundTasks {
+    fn default() -> Self { Self::new() }
+}
+impl AndroidForegroundTasks {
+    pub fn new() -> Self {
+        Self { state:Arc::new(Mutex::new(ForegroundState { retired:false, slot:None })) }
+    }
+    /// Reserve synchronously on foreground UI before starting async I/O.
+    pub fn begin(&self) -> io::Result<AndroidPendingTask> {
+        let ticket=self.state.lock().map_err(|_|denied())?.begin()?;
+        Ok(AndroidPendingTask{ state:self.state.clone(),ticket })
+    }
+    /// Show only local durable status entries; no network submission or new keys.
+    pub async fn list(&self) -> io::Result<String> {
+        if self.state.lock().map_err(|_|denied())?.retired { return Err(denied()); }
+        let lease=active_lease()?;
+        lease.check_daemon().await?;
+        let result=lease.with_current(|profile,session,_|{
+            let rows=IntentStore::open(profile)?.list(session.profile)?;
+            Ok(serde_json::Value::Array(rows.into_iter().map(|(id,intent)| {
+                let view=task_view(&id,&intent);
+                let (state,receipt)=match view.state {
+                    AndroidTaskState::Draft=>("local_draft",None),
+                    AndroidTaskState::Unconfirmed=>("unconfirmed_same_key_retry",None),
+                    AndroidTaskState::AuthorityConfirmed(job)=>("authority_confirmed_not_executed",Some(job)),
+                };
+                serde_json::json!({"intent_id":id,"state":state,"authority_receipt_job_id":receipt})
+            }).collect()).to_string())
+        })?;
+        if self.state.lock().map_err(|_|denied())?.retired { return Err(denied()); }
+        Ok(result)
+    }
+    /// Cancel the currently shown/pending preview; no authority request.
+    pub fn dismiss(&self) -> io::Result<()> {
+        self.state.lock().map_err(|_|denied())?.dismiss(); Ok(())
+    }
+    /// Permanently invalidate this screen, including stale async completions.
+    pub fn retire(&self) -> io::Result<()> {
+        self.state.lock().map_err(|_|denied())?.retire(); Ok(())
+    }
+}
+impl Drop for AndroidForegroundTasks {
+    fn drop(&mut self) { let _=self.retire(); }
+}
+
+#[doc(hidden)]
+pub struct AndroidPendingTask { state: Arc<Mutex<ForegroundState>>, ticket:Arc<()> }
+impl AndroidPendingTask {
+    fn pending(&self)->io::Result<()> {
+        if !self.state.lock().map_err(|_|denied())?.matches(&self.ticket,ForegroundPhase::Pending) { return Err(denied()); }
+        Ok(())
+    }
+    /// Persists a local draft only. If the screen retires during I/O, it may
+    /// leave a local draft; the completion is rejected, never sent to authority.
+    pub async fn draft(self,authority:NodeId,target:NodeId,input:Vec<u8>,ttl_ms:u64)
+        ->io::Result<AndroidForegroundPreview> {
+        self.pending()?;
+        let confirmation=android_task_draft(authority,target,input,ttl_ms).await?;
+        self.finish(confirmation)
+    }
+    pub async fn preview(self,intent_id:&str)->io::Result<AndroidForegroundPreview> {
+        self.pending()?;
+        let confirmation=android_task_preview(intent_id).await?;
+        self.finish(confirmation)
+    }
+    fn finish(self, confirmation:AndroidTaskConfirmation)->io::Result<AndroidForegroundPreview> {
+        self.state.lock().map_err(|_|denied())?.publish(&self.ticket)?;
+        Ok(AndroidForegroundPreview { state:self.state,ticket:self.ticket,confirmation })
+    }
+}
+
+fn task_display(view:&AndroidTaskView)->String {
+    // ASCII-only exact reversible representation avoids rendering hidden,
+    // bidi, NUL or control text as instructions. UI must display ALL fields;
+    // hex input is the verbatim bytes, not a decoded/truncated approximation.
+    let hex=|v:&[u8]|v.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    let (state,receipt)=match &view.state {
+        AndroidTaskState::Draft=>("local_draft",None),
+        AndroidTaskState::Unconfirmed=>("unconfirmed_same_key_retry",None),
+        AndroidTaskState::AuthorityConfirmed(job)=>("authority_confirmed_not_executed",Some(job.as_str())),
+    };
+    serde_json::json!({"intent_id":view.intent_id,"root_hex":hex(&view.root.0),
+        "owner_hex":hex(&view.owner.0),"authority_hex":hex(&view.authority.0),
+        "target_hex":hex(&view.target.0),"capability":"echo",
+        "input_hex":hex(&view.input),"input_length":view.input.len(),"ttl_ms":view.ttl_ms,
+        "state":state,"authority_receipt_job_id":receipt}).to_string()
+}
+
+/// Exact preview bound to the current foreground lifetime and native owner
+/// lease. The future Activity must display this full presentation and save
+/// the intent ID before enabling the positive button. Not an IPC entry point.
+#[doc(hidden)]
+pub struct AndroidForegroundPreview {
+    state: Arc<Mutex<ForegroundState>>, ticket:Arc<()>, confirmation:AndroidTaskConfirmation
+}
+impl AndroidForegroundPreview {
+    pub fn presentation(&self)->io::Result<String> {
+        let display=task_display(self.confirmation.view());
+        self.state.lock().map_err(|_|denied())?.present(&self.ticket)?;
+        Ok(display)
+    }
+    /// Call synchronously only on the trusted positive UI action, not from
+    /// an async callback. Consumes the exact preview before handing the
+    /// already-authorized action to a background worker. Native owner lease
+    /// still rejects a changed activation before any authority mutation/send.
+    pub fn approve(self)->io::Result<AndroidConfirmedTask> {
+        if matches!(&self.confirmation.view().state,AndroidTaskState::AuthorityConfirmed(_)) { return Err(denied()); }
+        self.state.lock().map_err(|_|denied())?.consume(&self.ticket)?;
+        Ok(AndroidConfirmedTask(self.confirmation))
+    }
+}
+#[doc(hidden)]
+pub struct AndroidConfirmedTask(AndroidTaskConfirmation);
+impl AndroidConfirmedTask {
+    pub async fn dispatch(self)->io::Result<String> { self.0.submit().await }
+}
+
+#[cfg(test)]
+mod foreground_task_tests {
+    use super::*;
+    fn state()->ForegroundState { ForegroundState { retired:false,slot:None } }
+    #[test]
+    fn replacement_and_dismissal_reject_stale_pending_and_ready_handles() {
+        let mut s=state();
+        let a=s.begin().unwrap(); let b=s.begin().unwrap();
+        assert!(s.publish(&a).is_err());
+        assert!(s.consume(&b).is_err());
+        s.publish(&b).unwrap(); assert!(s.consume(&b).is_err()); s.present(&b).unwrap();
+        assert!(s.publish(&b).is_err());
+        s.dismiss();
+        assert!(s.consume(&b).is_err());
+        let c=s.begin().unwrap(); s.publish(&c).unwrap(); s.present(&c).unwrap();
+        s.consume(&c).unwrap(); assert!(s.consume(&c).is_err());
+    }
+    #[test]
+    fn retired_screen_cannot_reopen_or_publish_and_new_screen_has_distinct_ticket() {
+        let mut s=state(); let old=s.begin().unwrap(); s.retire();
+        assert!(s.begin().is_err()); assert!(s.publish(&old).is_err());
+        let mut new=state(); let fresh=new.begin().unwrap();
+        assert!(new.publish(&old).is_err()); new.publish(&fresh).unwrap(); new.present(&fresh).unwrap();
+        new.retire(); assert!(new.consume(&fresh).is_err());
+    }
+    #[test]
+    fn full_presentation_has_exact_escaped_bytes_and_distinct_receipt_state() {
+        let mut v=AndroidTaskView {intent_id:"a".repeat(64),root:PublicKey([1;32]),owner:NodeId([2;32]),
+            authority:NodeId([3;32]),target:NodeId([4;32]),input:vec![0,255,10,226,128,174],ttl_ms:1234,
+            state:AndroidTaskState::Draft};
+        let display=task_display(&v); let j:serde_json::Value=serde_json::from_str(&display).unwrap();
+        assert!(display.is_ascii()); assert_eq!(j["input_hex"],"00ff0ae280ae");
+        assert_eq!(j["input_length"],6);assert_eq!(j["target_hex"],"04".repeat(32));
+        assert_eq!(j["ttl_ms"],1234);assert_eq!(j["capability"],"echo");assert_eq!(j["state"],"local_draft");
+        v.state=AndroidTaskState::Unconfirmed;
+        let j:serde_json::Value=serde_json::from_str(&task_display(&v)).unwrap();
+        assert_eq!(j["state"],"unconfirmed_same_key_retry");assert!(j["authority_receipt_job_id"].is_null());
+        v.state=AndroidTaskState::AuthorityConfirmed("b".repeat(64));
+        let j:serde_json::Value=serde_json::from_str(&task_display(&v)).unwrap();
+        assert_eq!(j["state"],"authority_confirmed_not_executed");
+        assert_eq!(j["authority_receipt_job_id"],"b".repeat(64));
+    }
+}
+
 impl Lease {
 
     // Snapshot the pinned context under the gate, release it for I/O, then
@@ -344,7 +630,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable real owner/authority/target daemons"]
     async fn native_owner_dispatch_real_fixture() {
-        use nexus_core_proto::{job::DEFAULT_TTL_MS, task_authority_client::Intent};
+        use nexus_core_proto::job::DEFAULT_TTL_MS;
         let path=std::path::PathBuf::from(std::env::var_os("NEXUS_FIXTURE_OWNER_DIR").unwrap());
         let authority=std::env::var("NEXUS_FIXTURE_AUTHORITY").unwrap().parse::<NodeId>().unwrap();
         let target=std::env::var("NEXUS_FIXTURE_TARGET").unwrap().parse::<NodeId>().unwrap();
@@ -359,11 +645,28 @@ mod tests {
         };
         assert_eq!(identity.owner,owner);
         assert_eq!(identity.root,root);
-        let id="a".repeat(64);
-        let intent=Intent::new(identity,authority,target,"fixture-bound-owner-dispatch".into(),
-            b"bound-owner-echo".to_vec(),DEFAULT_TTL_MS).unwrap();
+        let screen=AndroidForegroundTasks::new();
+        let draft=screen.begin().unwrap().draft(authority,target,b"bound-owner-echo".to_vec(),DEFAULT_TTL_MS).await.unwrap();
+        let id=draft.confirmation.view().intent_id.clone();
+        let rows:serde_json::Value=serde_json::from_str(&screen.list().await.unwrap()).unwrap();
+        assert_eq!(rows,serde_json::json!([{"intent_id":id,"state":"local_draft","authority_receipt_job_id":null}]));
+        assert_eq!(draft.confirmation.view().owner,owner);
+        assert_eq!(draft.confirmation.view().root,root);
+        assert_eq!(draft.confirmation.view().authority,authority);
+        assert_eq!(draft.confirmation.view().target,target);
+        assert_eq!(draft.confirmation.view().input.as_slice(),b"bound-owner-echo");
+        assert!(matches!(&draft.confirmation.view().state,AndroidTaskState::Draft));
+        let shown:serde_json::Value=serde_json::from_str(&draft.presentation().unwrap()).unwrap();
+        assert_eq!(shown["intent_id"],id);
+        assert_eq!(shown["input_hex"],"626f756e642d6f776e65722d6563686f");
+        screen.dismiss().unwrap(); assert!(draft.approve().is_err());
+        let paused=screen.begin().unwrap().preview(&id).await.unwrap();
+        paused.presentation().unwrap(); screen.retire().unwrap(); assert!(paused.approve().is_err());
+        let screen=AndroidForegroundTasks::new();
+        let before_switch=screen.begin().unwrap().preview(&id).await.unwrap();
+        before_switch.presentation().unwrap();
+        let stale_positive=before_switch.approve().unwrap();
         let store=IntentStore::open(&pinned).unwrap();
-        store.create(&id,identity,&intent).unwrap();
         assert!(old.reserve_submit(&id,false).await.is_err());
         assert!(!store.load(&id,identity).unwrap().is_unconfirmed());
         let stale=old.reserve_submit(&id,true).await.unwrap();
@@ -378,8 +681,14 @@ mod tests {
         assert!(!Arc::ptr_eq(&old.epoch,&current.epoch));
         assert!(current.dispatch_reserved(stale).await.is_err());
         assert!(store.load(&id,identity).unwrap().is_unconfirmed());
-        let approved=current.reserve_submit(&id,true).await.unwrap();
-        let job=current.dispatch_reserved(approved).await.unwrap();
+        assert!(stale_positive.dispatch().await.is_err());
+        screen.retire().unwrap();
+        let screen=AndroidForegroundTasks::new();
+        let approved=screen.begin().unwrap().preview(&id).await.unwrap();
+        let shown:serde_json::Value=serde_json::from_str(&approved.presentation().unwrap()).unwrap();
+        assert_eq!(shown["state"],"unconfirmed_same_key_retry");
+        assert_eq!(shown["intent_id"],id);
+        let job=approved.approve().unwrap().dispatch().await.unwrap();
         assert_eq!(store.load(&id,identity).unwrap().confirmed_id(),Some(job.as_str()));
         retire_android_owner_runtime().unwrap();
         begin_android_owner_runtime(pinned).unwrap().ready().await.unwrap();
@@ -390,6 +699,15 @@ mod tests {
         };
         assert_eq!(store.load(&id,identity).unwrap().confirmed_id(),Some(job.as_str()));
         assert!(reopened.reserve_submit(&id,true).await.is_err());
+        screen.retire().unwrap();
+        let screen=AndroidForegroundTasks::new();
+        let rows:serde_json::Value=serde_json::from_str(&screen.list().await.unwrap()).unwrap();
+        assert_eq!(rows,serde_json::json!([{"intent_id":id,"state":"authority_confirmed_not_executed","authority_receipt_job_id":job}]));
+        let receipt=screen.begin().unwrap().preview(&id).await.unwrap();
+        let shown:serde_json::Value=serde_json::from_str(&receipt.presentation().unwrap()).unwrap();
+        assert_eq!(shown["state"],"authority_confirmed_not_executed");
+        assert_eq!(shown["authority_receipt_job_id"],job);
+        assert!(receipt.approve().is_err());
         retire_android_owner_runtime().unwrap();
         println!("BOUND_OWNER_FIXTURE_JOB {}",job);
     }

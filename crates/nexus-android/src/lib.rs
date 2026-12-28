@@ -11,6 +11,8 @@ mod backup;
 mod registered_source;
 mod dns_probe;
 mod local_forward;
+#[cfg(target_os = "android")]
+mod task_authority_screen;
 mod network_invite;
 mod management;
 mod managed_platform;

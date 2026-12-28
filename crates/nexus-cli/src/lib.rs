@@ -15,15 +15,15 @@ pub mod doctor;
 pub mod drive;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod source_authority;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 pub mod task_intent_store;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 pub mod task_owner_context;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 mod task_profile_activation;
 #[cfg(target_os = "android")]
 #[doc(hidden)]
-pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime};
+pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime,AndroidForegroundTasks,AndroidPendingTask,AndroidForegroundPreview,AndroidConfirmedTask};
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;

@@ -610,7 +610,11 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
             tun_a,
             None,
             None,
-            if trust_bob { [kpb.node_id()].into_iter().collect() } else { Default::default() },
+            if trust_bob {
+                [kpb.node_id()].into_iter().collect()
+            } else {
+                Default::default()
+            },
         )
         .await
         .unwrap();
@@ -649,7 +653,11 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
             tun_c,
             None,
             None,
-            if trust_bob { [kpb.node_id()].into_iter().collect() } else { Default::default() },
+            if trust_bob {
+                [kpb.node_id()].into_iter().collect()
+            } else {
+                Default::default()
+            },
         )
         .await
         .unwrap();
@@ -666,26 +674,48 @@ async fn r403_bootstrap_only_discovers_peer_endpoint_and_upgrades_to_direct() {
                     let c = charlie.status().await;
                     if a.rejected_endpoint_announcements > 0
                         && c.rejected_endpoint_announcements > 0
-                        && a.route_count >= 2 && c.route_count >= 2
-                        && a.ospf_convergence_ms.is_some() && c.ospf_convergence_ms.is_some()
+                        && a.route_count >= 2
+                        && c.route_count >= 2
+                        && a.ospf_convergence_ms.is_some()
+                        && c.ospf_convergence_ms.is_some()
                     {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-            }).await.expect("authenticated untrusted announcements were not observed");
-            assert_eq!(alice.status().await.established_peers, vec!["bob".to_string()]);
-            assert_eq!(charlie.status().await.established_peers, vec!["bob".to_string()]);
+            })
+            .await
+            .expect("authenticated untrusted announcements were not observed");
+            assert_eq!(
+                alice.status().await.established_peers,
+                vec!["bob".to_string()]
+            );
+            assert_eq!(
+                charlie.status().await.established_peers,
+                vec!["bob".to_string()]
+            );
             let before_fwd = bob.status().await.forwarded_hops;
-            let pkt = build_ipv4_packet(alice.virtual_address().ipv4,
-                                        charlie.virtual_address().ipv4, 17, b"untrusted-via-bob");
+            let pkt = build_ipv4_packet(
+                alice.virtual_address().ipv4,
+                charlie.virtual_address().ipv4,
+                17,
+                b"untrusted-via-bob",
+            );
             tx_a.send(pkt.clone()).await.unwrap();
-            let got = timeout(Duration::from_secs(2), rx_c.recv()).await
-                .expect("untrusted introduction must not break existing route").unwrap();
+            let got = timeout(Duration::from_secs(2), rx_c.recv())
+                .await
+                .expect("untrusted introduction must not break existing route")
+                .unwrap();
             assert_eq!(got, pkt);
             assert!(bob.status().await.forwarded_hops > before_fwd);
-            assert_eq!(alice.status().await.established_peers, vec!["bob".to_string()]);
-            assert_eq!(charlie.status().await.established_peers, vec!["bob".to_string()]);
+            assert_eq!(
+                alice.status().await.established_peers,
+                vec!["bob".to_string()]
+            );
+            assert_eq!(
+                charlie.status().await.established_peers,
+                vec!["bob".to_string()]
+            );
             continue;
         }
 

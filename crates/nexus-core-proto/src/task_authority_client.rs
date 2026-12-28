@@ -132,6 +132,10 @@ impl Intent {
         (self.record.profile, self.record.authority, self.record.target)
     }
 
+    /// Exact frozen payload for a trusted owner confirmation view. Not a grant.
+    pub fn input(&self) -> &[u8] { &self.record.input }
+    pub fn ttl_ms(&self) -> u64 { self.record.ttl_ms }
+
     pub fn confirmed_id(&self) -> Option<&str> {
         if let State::Confirmed { job_id } = &self.record.state { Some(job_id) } else { None }
     }
