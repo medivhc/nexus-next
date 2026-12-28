@@ -3097,8 +3097,14 @@ impl Connection {
         // spoofed, e.g. in the Initial space. Setting the pto_count back to 0 removes the
         // exponential backoff from the PTO timer and would result in too many tail-loss
         // probes being sent.
+        let recovered_data_path = space == SpaceId::Data
+            && ack_eliciting_acked
+            && self.path_data(path).pto_count > 0
+            && self.peer_completed_handshake_address_validation();
         if self.peer_completed_handshake_address_validation() {
-            self.path_data_mut(path).pto_count = 0;
+            let path_data = self.path_data_mut(path);
+            path_data.pto_count = 0;
+            path_data.nexus_stream_failover_deferred = false;
         }
 
         // Explicit congestion notification
@@ -3134,6 +3140,9 @@ impl Connection {
         }
 
         self.set_loss_detection_timer(now, path);
+        if recovered_data_path && self.state.is_established() && self.nexus_dup_ok(path) {
+            self.nexus_requeue_deferred_streams(path);
+        }
         Ok(())
     }
 
@@ -3327,8 +3336,12 @@ impl Connection {
                     "R57_PTO path");
             }
         }
-        if space == SpaceId::Data && self.nexus_has_healthy_path_besides(path_id) {
-            self.nexus_fail_over(path_id, now);
+        if space == SpaceId::Data {
+            if self.nexus_has_healthy_path_besides(path_id) {
+                self.nexus_fail_over(path_id, now);
+            } else if self.paths.len() > 1 {
+                self.path_data_mut(path_id).nexus_stream_failover_deferred = true;
+            }
         }
         self.set_loss_detection_timer(now, path_id);
     }
@@ -3365,8 +3378,40 @@ impl Connection {
         }
     }
 
+    /// An ACK restored a previously suspect alternate. Requeue reliable stream
+    /// frames from paths whose earlier data PTO had no healthy alternate.
+    /// Do not declare packets lost here: keep the original ACK metadata and
+    /// congestion/RTT state, and never copy control or unreliable datagrams.
+    /// Limit to Available old paths, which the scheduler already suppresses
+    /// while a healthy alternate exists (a suspect Backup lacks that guarantee).
+    fn nexus_requeue_deferred_streams(&mut self, recovered: PathId) {
+        let candidates: Vec<PathId> = self.paths.iter()
+            .filter(|(id, path)| **id != recovered
+                && path.data.nexus_stream_failover_deferred
+                && path.data.pto_count > 0 && path.data.validated
+                && path.data.nexus_status() == PathStatus::Available
+                && !self.abandoned_paths.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in candidates {
+            // Consume this deferred PTO once. Later real loss/PTO still uses
+            // the original packet and the existing loss recovery semantics.
+            self.path_data_mut(id).nexus_stream_failover_deferred = false;
+            let mtu_probe = self.path_data(id).mtud.in_flight_mtu_probe();
+            let Some(pns) = self.spaces[SpaceId::Data].path_space(id) else { continue };
+            for (pn, packet) in pns.sent_packets.iter() {
+                if Some(pn) != mtu_probe && packet.ack_eliciting {
+                    for frame in packet.stream_frames.iter().cloned() {
+                        self.streams.retransmit(frame);
+                    }
+                }
+            }
+        }
+    }
+
     /// NEXUS: 把 `path_id` 上所有在途的包算作丢失（数据回到待发队列，由别的路径发出）。
     fn nexus_fail_over(&mut self, path_id: PathId, now: Instant) {
+        self.path_data_mut(path_id).nexus_stream_failover_deferred = false;
         let in_flight_mtu_probe = self.path_data(path_id).mtud.in_flight_mtu_probe();
         let mut size = 0u64;
         let lost: Vec<u64> = self.spaces[SpaceId::Data]
@@ -6086,6 +6131,7 @@ impl Connection {
             // Self::peer_competed_handshake_address_validation.
             if let Some(path) = self.paths.get_mut(&path_id) {
                 path.data.pto_count = 0;
+                path.data.nexus_stream_failover_deferred = false;
             }
             self.set_loss_detection_timer(now, path_id);
 
@@ -7008,6 +7054,129 @@ impl Connection {
         path.congestion
             .window()
             .saturating_sub(path.in_flight.bytes)
+    }
+
+    /// Protocol fixture: a real emitted primary STREAM packet is blackholed,
+    /// then an exact alternate PING is ACKed after a forced suspect state.
+    /// The healthy-primary variant must not enqueue any retransmission.
+    #[cfg(test)]
+    pub(crate) fn r57_late_healthy_alternate_regression(
+        &mut self,
+        primary: PathId,
+        alternate: PathId,
+        now: Instant,
+        primary_times_out: bool,
+    ) {
+        assert!(self.state.is_established());
+        assert!(self.path_data(primary).validated && self.path_data(alternate).validated);
+        assert_eq!(self.path_data(primary).pto_count, 0);
+        assert_eq!(self.path_data(alternate).pto_count, 0);
+        assert!(self.nexus_has_healthy_path_besides(primary));
+        assert_eq!(self.path_data(alternate).in_flight.ack_eliciting, 0);
+        let old_pn = self.spaces[SpaceId::Data]
+            .path_space(primary)
+            .unwrap()
+            .sent_packets
+            .iter()
+            .find(|(_, info)| !info.stream_frames.is_empty())
+            .map(|(pn, _)| pn)
+            .expect("precondition: a real emitted STREAM packet on primary");
+        assert!(self.loss_time_and_space(primary).is_none());
+        let (first_pto, space) = self.pto_time_and_space(now, primary).unwrap();
+        assert_eq!(space, SpaceId::Data);
+        assert!(first_pto >= now);
+
+        // Simulate B being suspected at the first PTO on A. No other
+        // validated, CID-bearing, zero-PTO alternate may satisfy the branch.
+        self.path_data_mut(alternate).pto_count = 1;
+        assert!(!self.nexus_has_healthy_path_besides(primary));
+        let probe_time = if primary_times_out {
+            self.on_loss_detection_timeout(first_pto, primary);
+            assert_eq!(self.path_data(primary).pto_count, 1);
+            first_pto
+        } else {
+            now + Duration::from_millis(1)
+        };
+        assert!(self.spaces[SpaceId::Data]
+            .path_space(primary).unwrap().sent_packets.get(old_pn).is_some());
+
+        // Emit a real ping packet on B; no network delivery is simulated
+        // here, and A's packets are discarded. The exact emitted B packet
+        // number supplies the ACK input to the existing production handler.
+        self.ping_path(alternate).unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        let mut ack_pn = None;
+        for _ in 0..16 {
+            buf.clear();
+            if self.poll_transmit(probe_time, NonZeroUsize::MIN, &mut buf).is_none() {
+                break;
+            }
+            ack_pn = self.spaces[SpaceId::Data]
+                .path_space(alternate).unwrap().sent_packets.iter()
+                .find(|(_, info)| info.ack_eliciting)
+                .map(|(pn, _)| pn);
+            if ack_pn.is_some() {
+                break;
+            }
+        }
+        let ack_pn = ack_pn.expect("precondition: emitted ACK-eliciting alternate ping");
+        let ack_time = probe_time + Duration::from_millis(1);
+        assert!(!self.streams.can_send_stream_data(), "unexpected prior queued stream");
+        let primary_snapshot = |this: &mut Self| {
+            let stats = this.path_stats(primary).unwrap();
+            let data = this.path_data(primary);
+            (data.in_flight.bytes, data.congestion.window(), data.rtt.get(),
+                stats.lost_packets, stats.lost_bytes, stats.congestion_events)
+        };
+        let before = primary_snapshot(self);
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert_one(ack_pn);
+        self.inner_on_ack_received(
+            ack_time, SpaceId::Data, alternate,
+            frame::Ack { largest: ack_pn, delay: 0, ranges, ecn: None },
+        ).unwrap();
+        assert_eq!(self.path_data(alternate).pto_count, 0);
+        assert!(self.nexus_has_healthy_path_besides(primary));
+
+        assert_eq!(primary_snapshot(self), before, "alternate ACK changed primary loss/cwnd/RTT accounting");
+        assert!(self.spaces[SpaceId::Data]
+            .path_space(primary).unwrap().sent_packets.get(old_pn).is_some(),
+            "old ACK metadata must remain");
+        assert_eq!(self.streams.can_send_stream_data(), primary_times_out,
+            "only a deferred primary PTO may requeue streams");
+        if !primary_times_out {
+            return;
+        }
+        assert!(!self.path_data(primary).nexus_stream_failover_deferred);
+        let (next_pto, space) = self.pto_time_and_space(ack_time, primary).unwrap();
+        assert_eq!(space, SpaceId::Data);
+        assert!(next_pto > ack_time, "primary next PTO has already elapsed");
+        let before_frames = self.path_stats(alternate).unwrap().frame_tx.stream;
+        let mut sent_at = ack_time;
+        while sent_at < next_pto {
+            for _ in 0..16 {
+                buf.clear();
+                if self.poll_transmit(sent_at, NonZeroUsize::MIN, &mut buf).is_none() {
+                    break;
+                }
+            }
+            if self.path_stats(alternate).unwrap().frame_tx.stream > before_frames {
+                break;
+            }
+            sent_at += Duration::from_millis(1);
+        }
+        assert!(sent_at < next_pto, "alternate did not send stream before primary next PTO");
+        assert!(!self.streams.can_send_stream_data(), "small requeued stream should be sent");
+        // Same recovery cannot enqueue again, even if invoked twice.
+        self.nexus_requeue_deferred_streams(alternate);
+        assert!(!self.streams.can_send_stream_data(), "same deferred PTO requeued twice");
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert_one(ack_pn);
+        self.inner_on_ack_received(
+            sent_at, SpaceId::Data, alternate,
+            frame::Ack { largest: ack_pn, delay: 0, ranges, ecn: None },
+        ).unwrap();
+        assert!(!self.streams.can_send_stream_data(), "duplicate ACK requeued stream");
     }
 
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
