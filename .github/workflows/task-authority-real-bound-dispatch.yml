@@ -1,0 +1,57 @@
+name: Isolated real Task Authority bound owner dispatch
+on:
+  push:
+    branches: [diagnostic/task-authority-real-bound-dispatch]
+    paths: [.github/workflows/task-authority-real-bound-dispatch.yml]
+permissions:
+  contents: read
+jobs:
+  bound_dispatch:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/task-authority-real-bound-dispatch' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Exact private adapter and scenario
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 032b8e08b3a082d45d219e66a805291f4e8f641b
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/task-authority-real-bound-dispatch.yml
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = fe3b4321ca474e1dfab246adc59374f5aa90f6f1
+          test "$(git rev-parse HEAD:crates/nexus-cli/tests/session_restart.rs)" = d8818d4c1057458e5b9c47e34c18748fcb04b96f
+          export CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/bound-owner-target.XXXXXX")"
+          cargo test --locked -p nexus-cli --lib --no-run --message-format=json >"$RUNNER_TEMP/bound-owner-compile.jsonl"
+          helper=$(python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+          rows=[json.loads(line) for line in (Path(os.environ["RUNNER_TEMP"])/"bound-owner-compile.jsonl").read_text().splitlines()]
+          selected=[r for r in rows if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="nexus_cli" and r.get("profile",{}).get("test") and r.get("executable")]
+          assert len(selected)==1
+          row=selected[0]
+          assert row["fresh"] is False and Path(row["manifest_path"]).resolve()==Path("crates/nexus-cli/Cargo.toml").resolve()
+          exe=Path(row["executable"])
+          assert exe.resolve()==exe and exe.is_relative_to(root) and exe.is_file()
+          print(exe)
+          PY
+          )
+          "$helper" --list --ignored | grep -Fx 'task_profile_activation::tests::native_owner_dispatch_real_fixture: test'
+          digest=$(sha256sum "$helper" | cut -d' ' -f1)
+          export NEXUS_OWNER_DISPATCH_TEST_BIN="$helper"
+          cargo test --locked -p nexus-cli --test session_restart authority_offline_target_native_rpc_restart::real -- --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/bound-owner-real.log"
+          test "$(grep -Fxc TASK_OWNER_REAL_BOUND_DISPATCH_PASS "$RUNNER_TEMP/bound-owner-real.log" || true)" = 1
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/bound-owner-real.log" || true)" = 1
+          test "$(sha256sum "$helper" | cut -d' ' -f1)" = "$digest"
