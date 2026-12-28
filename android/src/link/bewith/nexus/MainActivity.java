@@ -2187,6 +2187,13 @@ public class MainActivity extends Activity {
             }
         });
         downloadCard.addView(workspaceDownload);
+        Button taskAuthority = new Button(this);
+        taskAuthority.setAllCaps(false);
+        taskAuthority.setText("任务（实验：Echo）");
+        taskAuthority.setContentDescription("task_authority_open");
+        styleButton(taskAuthority, COLOR_BG, COLOR_TEXT);
+        taskAuthority.setOnClickListener(v -> startActivity(new Intent(MainActivity.this, TaskAuthorityActivity.class)));
+        downloadCard.addView(taskAuthority);
 
         makeText(col, "m1_saved_heading", 13, true, COLOR_MUTED).setText("已保存网络");
         LinearLayout savedCard = makeCard(col);

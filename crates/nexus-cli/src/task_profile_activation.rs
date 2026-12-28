@@ -316,6 +316,26 @@ impl AndroidForegroundTasks {
         let ticket=self.state.lock().map_err(|_|denied())?.begin()?;
         Ok(AndroidPendingTask{ state:self.state.clone(),ticket })
     }
+    /// Show only local durable status entries; no network submission or new keys.
+    pub async fn list(&self) -> io::Result<String> {
+        if self.state.lock().map_err(|_|denied())?.retired { return Err(denied()); }
+        let lease=active_lease()?;
+        lease.check_daemon().await?;
+        let result=lease.with_current(|profile,session,_|{
+            let rows=IntentStore::open(profile)?.list(session.profile)?;
+            Ok(serde_json::Value::Array(rows.into_iter().map(|(id,intent)| {
+                let view=task_view(&id,&intent);
+                let (state,receipt)=match view.state {
+                    AndroidTaskState::Draft=>("local_draft",None),
+                    AndroidTaskState::Unconfirmed=>("unconfirmed_same_key_retry",None),
+                    AndroidTaskState::AuthorityConfirmed(job)=>("authority_confirmed_not_executed",Some(job)),
+                };
+                serde_json::json!({"intent_id":id,"state":state,"authority_receipt_job_id":receipt})
+            }).collect()).to_string())
+        })?;
+        if self.state.lock().map_err(|_|denied())?.retired { return Err(denied()); }
+        Ok(result)
+    }
     /// Cancel the currently shown/pending preview; no authority request.
     pub fn dismiss(&self) -> io::Result<()> {
         self.state.lock().map_err(|_|denied())?.dismiss(); Ok(())

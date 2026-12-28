@@ -156,6 +156,24 @@ impl IntentStore {
         self.load_locked(id, expected)
     }
 
+    /// Bounded owner-private list; corrupted records fail closed instead of being
+    /// silently reported as missing. All entries are loaded against the same pinned profile.
+    pub fn list(&self, expected: Profile) -> io::Result<Vec<(String, Intent)>> {
+        let _guard = self.lock()?;
+        let mut out = Vec::new();
+        for entry in at::Dir::read_from(&self.dir)? {
+            let entry = entry?;
+            let n = entry.file_name().to_bytes();
+            if n == b"." || n == b".." || n == b".lock" || n == b".pending" { continue; }
+            if out.len() >= MAX_RECORDS { return Err(denied()); }
+            let n = std::str::from_utf8(n).map_err(|_| denied())?;
+            let id = n.strip_suffix(".json").ok_or_else(denied)?;
+            out.push((id.to_owned(), self.load_locked(id, expected)?));
+        }
+        out.sort_by(|a,b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
     /// Atomically publish and sync Unconfirmed before the request can escape.
     /// A failed or ambiguous sync returns no dispatch; an explicit same-key
     /// retry is safe after loading persisted state.
@@ -199,6 +217,24 @@ mod tests {
         Intent::new(profile(), NodeId([4;32]), NodeId([5;32]), "stable".into(), b"echo".to_vec(), DEFAULT_TTL_MS).unwrap()
     }
     fn id() -> String { "a".repeat(64) }
+    #[test]
+    fn owner_list_reopens_drafts_and_rejects_corruption() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fd=std::fs::File::open(tmp.path()).unwrap();
+        let store=IntentStore::open(&fd).unwrap();
+        store.create(&id(),profile(),&intent()).unwrap();
+        let rows=store.list(profile()).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].0,id());
+        assert!(!rows[0].1.is_unconfirmed());
+        drop(store);
+        let reopened=IntentStore::open(&fd).unwrap();
+        assert_eq!(reopened.list(profile()).unwrap().len(),1);
+        std::fs::write(tmp.path().join(STORE).join(format!("{}.json",id())),b"corrupt").unwrap();
+        assert!(reopened.list(profile()).is_err());
+    }
     fn receipt() -> Option<OwnerReply> {
         Some(OwnerReply::Receipt(Box::new(Receipt { authority: NodeId([4;32]), target: NodeId([5;32]),
             job: Job::new("b".repeat(64), "echo".into(), profile().owner.to_string(), b"echo".to_vec(),
