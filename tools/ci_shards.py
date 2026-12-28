@@ -29,6 +29,8 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "L0 检查脚本自检",
         "L0 clippy",
         "vendor iroh 路径选择单测",
+        "vendor iroh DNS 预算格式",
+        "vendor iroh DNS 预算回归",
         "vendor noq-proto 交互冗余回归",
     ),
     "l1-core": (
