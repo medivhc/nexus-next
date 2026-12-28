@@ -1,4 +1,4 @@
-name: Product #399 targeted lockdown admission diagnostic
+name: Product #399 targeted policy event evidence diagnostic
 on:
   push:
     branches: [diagnostic/r57-deferred-stream-regression]
@@ -17,29 +17,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
-      - name: Pin exact source and isolate diagnostic overlay
-        env:
-          BASELINE: 6857701ce4bd2c1cfd73f06663aeaeaaa3845a30
+      - name: Pin exact source with scoped policy event fixture
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = e2872142697312ea2246ce479310605d9bf202d9
-          test "$(git rev-parse HEAD^2)" = 4f99a698013015331a6dc5ebbe325a60b53c1650
-          test "$(git rev-parse HEAD^2^{tree})" = 096086d9de92348bda5d953bdd9ff1b708c8166f
+          test "$(git rev-parse HEAD^1)" = 29078c6bb57d244b3c3631964733adcc7e001804
+          test "$(git rev-parse HEAD^2)" = ad19f6b07483d6d094404b881163e7a7817916d4
+          test "$(git rev-parse HEAD^2^{tree})" = 000a9f446996a02f0e5d95c5c7a025f579b57329
           test "$(git diff --name-only HEAD^1 HEAD)" = .github/workflows/diagnose-product399-lockdown.yml
-          test "$(git rev-parse HEAD^2:tools/android_remote_management_e2e.py)" = cce2d1a24a77141072166a2399514fbbbe5077d6
-          test "$BASELINE" = 6857701ce4bd2c1cfd73f06663aeaeaaa3845a30
-          git show HEAD^2:tools/android_remote_management_e2e.py > "$RUNNER_TEMP/capture.py"
-          test "$(git hash-object "$RUNNER_TEMP/capture.py")" = cce2d1a24a77141072166a2399514fbbbe5077d6
-          git fetch --depth=1 --no-tags origin "$BASELINE"
-          test "$(git rev-parse FETCH_HEAD)" = "$BASELINE"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$BASELINE"
-          test "$(git rev-parse HEAD:tools/android_remote_management_e2e.py)" = 4b849ec1bfeabf7cd506d9c797ed2c24fb49f4a7
-          cp "$RUNNER_TEMP/capture.py" tools/android_remote_management_e2e.py
-          test "$(git diff --name-only)" = tools/android_remote_management_e2e.py
+          git checkout --detach HEAD^2
+          test "$(git rev-parse HEAD)" = ad19f6b07483d6d094404b881163e7a7817916d4
+          test "$(git rev-parse HEAD^)" = 6857701ce4bd2c1cfd73f06663aeaeaaa3845a30
+          test "$(git diff --name-only HEAD^ HEAD)" = tools/android_remote_management_e2e.py
+          test "$(git rev-parse HEAD:tools/android_remote_management_e2e.py)" = c9ba2fda39d7bc6ede2bb875f8c4901c24aaaeb2
           python3 -m py_compile tools/android_remote_management_e2e.py
           git rev-parse HEAD > "$RUNNER_TEMP/source-sha.txt"
       - uses: dtolnay/rust-toolchain@stable
@@ -89,7 +81,7 @@ jobs:
         run: |
           cargo build --locked --release -p nexus-cli --bin nexus
           cargo build --locked --release -p nexus-fabric-iroh --example local_relay
-      - name: Run pre-lockdown positive probe and original first lockdown gate
+      - name: Run original first lockdown gate and scoped policy evidence
         run: |
           set -euo pipefail
           awk '/^MemTotal:|^MemAvailable:/ {print}' /proc/meminfo | tee "$RUNNER_TEMP/host-mem.txt"
