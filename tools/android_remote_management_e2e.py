@@ -247,7 +247,23 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     assert {proto for proto, _, data in list(events[2]) if data == still_direct} == {"direct-tcp", "direct-udp"}
 
     enable_lockdown(stack, device, args.sdk, work)
-    probe.probe(PROXY, "with-lockdown", echo, "socks-tcp", "socks-udp", host=host)
+    # Diagnostic-only: preserve the exact first failed probe, without retrying or relaxing it.
+    from android_capture_diagnostic import attempt, flow_counts, hits
+    def lockdown_evidence():
+        return {
+            "phase": "with-lockdown",
+            "vpn": attempt(lambda: {"present": bool(probe.vpn_id()), "same_as_before": probe.vpn_id() == initial_vpn,
+                                    "default_route": "0.0.0.0/0 ->" in probe.vpn_agent()}),
+            "flows": attempt(lambda: flow_counts(admin("manage", "state", "phone", "--view", "flows"), echo, PROXY, BYPASS)),
+            "hits": attempt(lambda: hits(events, f"{probe.tag}-with-lockdown".encode("ascii"),
+                                         f"{probe.tag}-after-failed-prerequisites".encode("ascii"))),
+            "policy": attempt(lambda: {"pending_cleared": device.nexus("manage", "pending")["pending"] is None,
+                                       "expected_revision": admin("manage", "policy", "phone")["policy"]["active_revision"] == revision}),
+            "native_control_responding": attempt(lambda: bool(device.nexus("status", check=False).get("name"))),
+        }
+    probe_with_failure_evidence(
+        lambda: probe.probe(PROXY, "with-lockdown", echo, "socks-tcp", "socks-udp", host=host),
+        lockdown_evidence, os.environ.get("NEXUS_CAPTURE_DIAGNOSTIC_FILE"))
     locked_vpn = wait_for("Android VPN with lockdown", probe.vpn_id)
     rejected = publish(admin, config, revision, work, "capture-reject", activation="vpn_rebuild")
     reject_pending = device.nexus("manage", "pending")["pending"]
