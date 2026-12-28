@@ -1,4 +1,4 @@
-name: Product #399 targeted policy event evidence diagnostic
+name: Product #399 strict flow window and policy receipt diagnostic
 on:
   push:
     branches: [diagnostic/r57-deferred-stream-regression]
@@ -17,22 +17,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 5
           persist-credentials: false
-      - name: Pin exact source with scoped policy event fixture
+      - name: Pin exact source with strict flow window and policy observation
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = 29078c6bb57d244b3c3631964733adcc7e001804
-          test "$(git rev-parse HEAD^2)" = ad19f6b07483d6d094404b881163e7a7817916d4
-          test "$(git rev-parse HEAD^2^{tree})" = 000a9f446996a02f0e5d95c5c7a025f579b57329
+          test "$(git rev-parse HEAD^1)" = 017aacb369d9d74bee0a06c1b969f812813c28fc
+          test "$(git rev-parse HEAD^2)" = 9a5ade9f54d55d34edcc4177db49bfc338163d06
+          test "$(git rev-parse HEAD^2^{tree})" = 15ac3c521e47d4e84df0066a20deaf63abadb56d
           test "$(git diff --name-only HEAD^1 HEAD)" = .github/workflows/diagnose-product399-lockdown.yml
           git checkout --detach HEAD^2
-          test "$(git rev-parse HEAD)" = ad19f6b07483d6d094404b881163e7a7817916d4
-          test "$(git rev-parse HEAD^)" = 6857701ce4bd2c1cfd73f06663aeaeaaa3845a30
-          test "$(git diff --name-only HEAD^ HEAD)" = tools/android_remote_management_e2e.py
-          test "$(git rev-parse HEAD:tools/android_remote_management_e2e.py)" = c9ba2fda39d7bc6ede2bb875f8c4901c24aaaeb2
-          python3 -m py_compile tools/android_remote_management_e2e.py
+          test "$(git rev-parse HEAD)" = 9a5ade9f54d55d34edcc4177db49bfc338163d06
+          test "$(git rev-parse HEAD^)" = c40bcf60c343e96bd97c07b392cd3bfa483451c7
+          test "$(git rev-parse HEAD~2)" = ad19f6b07483d6d094404b881163e7a7817916d4
+          test "$(git rev-parse HEAD~3)" = 6857701ce4bd2c1cfd73f06663aeaeaaa3845a30
+          test "$(git diff --name-only HEAD~3 HEAD)" = "$(printf '%s\n' tools/android_remote_management_e2e.py tools/test_android_flow_window.py)"
+          test "$(git rev-parse HEAD:tools/android_remote_management_e2e.py)" = 557363e407e7e7b6d2a658183bc9898d027435dd
+          test "$(git rev-parse HEAD:tools/test_android_flow_window.py)" = e471449e6dbc559e326b3b08c297c18615d83190
+          python3 -m py_compile tools/android_remote_management_e2e.py tools/test_android_flow_window.py
+          python3 -m unittest discover -s tools -p test_android_flow_window.py -v
           git rev-parse HEAD > "$RUNNER_TEMP/source-sha.txt"
       - uses: dtolnay/rust-toolchain@stable
         with:
