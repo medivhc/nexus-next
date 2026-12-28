@@ -36,13 +36,13 @@ const REGISTER_SIGN_DOMAIN: &[u8] = b"nexus/relay-register/v1\0";
 /// 签名注册允许的墙上时钟偏差窗口（秒）。
 const REGISTER_MAX_SKEW_SECS: u64 = 120;
 
-/// 每源 Forward 包令牌桶持续速率（包/秒）。mesh-v2 数据面单节点典型转发节奏
-/// 远低于 20 pps（心跳 + 少量数据帧），50 pps 提供 2.5 倍余量，同时把单源
-/// 持续速率压到远低于 443 复用端口的 UDP 收包处理能力，防止单源挤占中继。
-const RELAY_FORWARD_RATE_PER_SEC: f64 = 50.0;
-/// 令牌桶容量（包），允许约 2 秒的瞬时突发后触发限速；突发上限同时也
-/// 限定了单源瞬间可占用的 recv 队列深度。
-const RELAY_FORWARD_BURST_CAPACITY: f64 = 100.0;
+/// Experimental loopback budget, not a measured public-relay policy.
+/// Bound both message processing and bytes; 50 pps would cap normal MTU traffic
+/// below 1 Mbps. These limits must be evaluated before any public deployment.
+const RELAY_FORWARD_RATE_PER_SEC: f64 = 64_000.0;
+const RELAY_FORWARD_BURST_CAPACITY: f64 = 16_000.0;
+const RELAY_FORWARD_BYTES_PER_SEC: f64 = 64.0 * 1024.0 * 1024.0;
+const RELAY_FORWARD_BYTE_BURST: f64 = RELAY_FORWARD_BYTES_PER_SEC / 4.0;
 /// UDP 表项空闲 TTL：超过该时长没有任何活跃包（签名注册刷新或 Forward）
 /// 即视为失活并驱逐。取值远大于常见 NAT UDP 映射超时（30-60 秒），保证
 /// NAT 后节点在 TTL 内正常续活，公网场景不会表满拒绝新节点。
@@ -55,26 +55,34 @@ const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// 空闲限速桶的回收 TTL，防止按源限速映射随源数量无限增长。
 const RATE_BUCKET_TTL: Duration = Duration::from_secs(300);
 
-/// 每源 Forward 包令牌桶：按源 `SocketAddr` 维度限速（源 NodeId 不可信，
-/// UDP 包无法在盲转层验证身份，addr 是中继可观测且不可伪造的维度）。
+/// Per admitted UDP socket address, not a cryptographically authenticated
+/// packet identity (an address can be spoofed outside the loopback boundary).
 struct TokenBucket {
     tokens: f64,
+    bytes: f64,
     last_refill: Instant,
 }
 
 impl TokenBucket {
     fn new(now: Instant) -> Self {
-        Self { tokens: RELAY_FORWARD_BURST_CAPACITY, last_refill: now }
+        Self {
+            tokens: RELAY_FORWARD_BURST_CAPACITY,
+            bytes: RELAY_FORWARD_BYTE_BURST,
+            last_refill: now,
+        }
     }
 
     /// 按流逝时间补充令牌并尝试消耗一个；不足则拒绝（丢弃该包）。
-    fn try_take(&mut self, now: Instant) -> bool {
+    fn try_take(&mut self, now: Instant, packet_bytes: usize) -> bool {
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * RELAY_FORWARD_RATE_PER_SEC)
             .min(RELAY_FORWARD_BURST_CAPACITY);
-        if self.tokens >= 1.0 {
+        self.bytes = (self.bytes + elapsed * RELAY_FORWARD_BYTES_PER_SEC)
+            .min(RELAY_FORWARD_BYTE_BURST);
+        if self.tokens >= 1.0 && self.bytes >= packet_bytes as f64 {
             self.tokens -= 1.0;
+            self.bytes -= packet_bytes as f64;
             true
         } else {
             false
@@ -84,12 +92,39 @@ impl TokenBucket {
 
 type RateBuckets = Arc<Mutex<HashMap<SocketAddr, TokenBucket>>>;
 
-/// 从源对应的令牌桶消耗一个 Forward 包令牌；返回 false 表示应限速丢弃。
-fn consume_forward_token(buckets: &RateBuckets, src: SocketAddr) -> bool {
-    let now = Instant::now();
+/// Called under the relay table write lock, after inspecting admitted sources.
+fn select_udp_forward(
+    table: &mut HashMap<NodeId, RegisteredEntry>,
+    buckets: &RateBuckets,
+    src: SocketAddr,
+    dst: NodeId,
+    packet_bytes: usize,
+    now: Instant,
+) -> Option<PeerSink> {
+    if !table.values().any(|e| e.sink.same_connection(&PeerSink::Udp(src))) {
+        return None;
+    }
     let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
-    let bucket = guard.entry(src).or_insert_with(|| TokenBucket::new(now));
-    bucket.try_take(now)
+    if !guard.contains_key(&src) {
+        // Remove buckets for sockets no longer registered before allocation.
+        // At most MAX_PEERS distinct admitted UDP addresses remain.
+        guard.retain(|addr, _| table.values().any(|e| e.sink.same_connection(&PeerSink::Udp(*addr))));
+        if guard.len() >= MAX_PEERS {
+            return None;
+        }
+    }
+    if !guard.entry(src).or_insert_with(|| TokenBucket::new(now)).try_take(now, packet_bytes) {
+        return None;
+    }
+    // A Forward carries no source NodeId. All entries sharing this UDP
+    // address must have consistent address-level liveness.
+    for e in table.values_mut().filter(|e| e.sink.same_connection(&PeerSink::Udp(src))) {
+        e.last_seen = now;
+    }
+    // A send attempt is not proof of destination liveness. MeshNode
+    // maintenance sends signed registration every 25 ticks (1.25s Router /
+    // 5s Leaf), even while receive-only; only inbound activity extends TTL.
+    table.get(&dst).map(|target| target.sink.clone())
 }
 
 fn wall_time_secs() -> u64 {
@@ -274,6 +309,27 @@ fn register_signed_peer(
     true
 }
 
+/// A stream can replace its own current registration without evicting a
+/// different peer when the table is full. Only remove the old record if its
+/// owner and connection still match; never remove a newer owner's record.
+fn register_stream_peer(
+    table: &mut HashMap<NodeId, RegisteredEntry>,
+    old: Option<NodeId>,
+    id: NodeId,
+    owner_id: u64,
+    sink: PeerSink,
+) -> bool {
+    if let Some(old_id) = old {
+        if old_id != id && table.get(&old_id).is_some_and(|e| {
+            e.owner_id == owner_id && e.sink.same_connection(&sink)
+        }) {
+            // Removing this owned slot guarantees room for the new registration.
+            table.remove(&old_id);
+        }
+    }
+    register_signed_peer(table, id, owner_id, sink)
+}
+
 /// Local experimental relay; not suitable for production.
 pub struct RelayServer {
     udp_addr: SocketAddr,
@@ -345,25 +401,14 @@ impl RelayServer {
                                     }
                                 }
                                 Some(RelayPacket::Forward { dst, payload }) => {
-                                    // 每源限速：超出发送速率预算的 Forward 包直接丢弃。
-                                    if !consume_forward_token(&rate_buckets, src) {
-                                        continue;
-                                    }
-                                    let sink = {
-                                        let mut guard = tbl.write().await;
-                                        let mut src_ok = false;
-                                        for e in guard.values_mut() {
-                                            if e.sink.same_connection(&PeerSink::Udp(src)) {
-                                                e.last_seen = Instant::now();
-                                                src_ok = true;
-                                                break;
-                                            }
-                                        }
-                                        if !src_ok {
-                                            continue;
-                                        }
-                                        guard.get(&dst).map(|e| e.sink.clone())
-                                    };
+                                    let sink = select_udp_forward(
+                                        &mut *tbl.write().await,
+                                        &rate_buckets,
+                                        src,
+                                        dst,
+                                        n,
+                                        Instant::now(),
+                                    );
                                     if let Some(target) = sink {
                                         dispatch_to_sink(&sock, target, payload).await;
                                     }
@@ -517,8 +562,9 @@ async fn serve_stream_peer(
                 match decode_relay_packet(&frame) {
                     Some(RelayPacket::RegisterSigned { node_id, ts_secs, signature }) => {
                         if verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
-                            if !register_signed_peer(
+                            if !register_stream_peer(
                                 &mut *table.write().await,
+                                registered,
                                 node_id,
                                 owner_id,
                                 PeerSink::Stream(tx.clone()),
@@ -622,21 +668,100 @@ mod tests {
         let mut b = TokenBucket::new(now);
         // 容量内的突发包全部放行。
         for _ in 0..RELAY_FORWARD_BURST_CAPACITY as u32 {
-            assert!(b.try_take(now));
+            assert!(b.try_take(now, 64));
         }
         // 超出容量立即触发限速。
-        assert!(!b.try_take(now));
-        // 按速率补充一个令牌（1 / 50 秒 = 20ms）后恢复放行。
-        let later = now + Duration::from_millis(25);
-        assert!(b.try_take(later));
-        // 补充量不足一个令牌时仍限速。
-        assert!(!b.try_take(later + Duration::from_millis(5)));
+        assert!(!b.try_take(now, 64));
+        // Refill at least one packet but fewer than two.
+        let later = now + Duration::from_micros(20);
+        assert!(b.try_take(later, 64));
+        assert!(!b.try_take(later, 64));
+
+        let mut b = TokenBucket::new(now);
+        // A 2 MiB normal MTU burst comfortably fits the experimental cap.
+        for _ in 0..2048 {
+            assert!(b.try_take(now, 1024));
+        }
+        let mut b = TokenBucket::new(now);
+        for _ in 0..(RELAY_FORWARD_BYTE_BURST as usize / 65536) {
+            assert!(b.try_take(now, 65536));
+        }
+        assert!(!b.try_take(now, 65536));
+        assert!(b.try_take(now + Duration::from_millis(1), 65536));
+    }
+
+    #[test]
+    fn admitted_socket_buckets_are_bounded_and_shared_addresses_refresh() {
+        let now = Instant::now();
+        let mut table = HashMap::new();
+        let buckets: RateBuckets = Arc::new(Mutex::new(HashMap::new()));
+        let dst = NodeId([1; 32]);
+        let dst_addr = "127.0.0.1:1000".parse().unwrap();
+        assert!(register_signed_peer(&mut table, dst, 1, PeerSink::Udp(dst_addr)));
+        for port in 2000..3000 {
+            let src = SocketAddr::from(([127, 0, 0, 1], port));
+            assert!(select_udp_forward(&mut table, &buckets, src, dst, 64, now).is_none());
+        }
+        assert!(buckets.lock().unwrap().is_empty());
+        let src = "127.0.0.1:5000".parse().unwrap();
+        let ids = [NodeId([2; 32]), NodeId([3; 32])];
+        for id in ids {
+            assert!(register_signed_peer(&mut table, id, 2, PeerSink::Udp(src)));
+        }
+        for e in table.values_mut() {
+            e.last_seen = now - Duration::from_secs(1);
+        }
+        assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
+        for id in ids {
+            assert_eq!(table[&id].last_seen, now);
+        }
+        assert_eq!(table[&dst].last_seen, now - Duration::from_secs(1));
+        // Outbound traffic alone must not keep a dead destination registered.
+        table.get_mut(&dst).unwrap().last_seen = now - PEER_ENTRY_TTL;
+        assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
+        sweep_expired_peers(&mut table, now);
+        assert!(!table.contains_key(&dst));
+        assert!(register_signed_peer(&mut table, dst, 1, PeerSink::Udp(dst_addr)));
+        for port in 6000..7000 {
+            let src = SocketAddr::from(([127, 0, 0, 1], port));
+            assert!(register_signed_peer(&mut table, ids[0], 4, PeerSink::Udp(src)));
+            assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
+            assert!(buckets.lock().unwrap().len() <= MAX_PEERS);
+        }
     }
 
     /// 构造流式 sink 用于表项测试（接收端立即释放不影响表项字段语义）。
     fn stream_sink() -> PeerSink {
         let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
         PeerSink::Stream(tx)
+    }
+
+    #[test]
+    fn stream_replaces_own_slot_at_capacity_without_eviction() {
+        let mut table = HashMap::new();
+        let old = NodeId([1; 32]);
+        let new = NodeId([2; 32]);
+        let stream = stream_sink();
+        assert!(register_stream_peer(&mut table, None, old, 1, stream.clone()));
+        for i in 0..MAX_PEERS - 1 {
+            let mut bytes = [0; 32];
+            bytes[0] = i as u8;
+            assert!(register_signed_peer(
+                &mut table,
+                NodeId(bytes),
+                i as u64 + 2,
+                PeerSink::Udp(SocketAddr::from(([127, 0, 0, 1], 9000 + i as u16))),
+            ));
+        }
+        assert_eq!(table.len(), MAX_PEERS);
+        assert!(register_stream_peer(&mut table, Some(old), new, 1, stream));
+        assert!(!table.contains_key(&old));
+        assert_eq!(table.len(), MAX_PEERS);
+        assert_eq!(table[&new].owner_id, 1);
+        // An older stream cannot clear the new owner's slot.
+        let stranger = stream_sink();
+        assert!(!register_stream_peer(&mut table, Some(new), NodeId([3; 32]), 999, stranger));
+        assert_eq!(table[&new].owner_id, 1);
     }
 
     #[test]
