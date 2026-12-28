@@ -105,7 +105,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--trusted-endpoint-introducer" => {
                 i += 1;
-                introducer_names.push(args.get(i).ok_or("missing endpoint introducer name")?.clone());
+                introducer_names.push(
+                    args.get(i)
+                        .ok_or("missing endpoint introducer name")?
+                        .clone(),
+                );
             }
             "--members" => {
                 i += 1;
@@ -179,7 +183,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut trusted_endpoint_introducers = std::collections::BTreeSet::new();
     for name in introducer_names {
         let mut matches = peers.iter().filter(|peer| peer.name == name);
-        let peer = matches.next().ok_or("endpoint introducer is not a configured peer")?;
+        let peer = matches
+            .next()
+            .ok_or("endpoint introducer is not a configured peer")?;
         if matches.next().is_some() || peer.node_id == local_kp.node_id() {
             return Err("ambiguous or local endpoint introducer".into());
         }
@@ -218,10 +224,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status_file,
     };
 
-    let daemon =
-        MeshDaemon::start_with_endpoint_introducers(
-            cfg, tun, relay_wss_sni, relay_wss_path, trusted_endpoint_introducers,
-        ).await?;
+    let daemon = MeshDaemon::start_with_endpoint_introducers(
+        cfg,
+        tun,
+        relay_wss_sni,
+        relay_wss_path,
+        trusted_endpoint_introducers,
+    )
+    .await?;
     let st = daemon.status().await;
     eprintln!(
         "nexus-mesh node={} vip4={} vip6={} udp={}",
