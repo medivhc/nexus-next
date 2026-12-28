@@ -562,7 +562,7 @@ async fn bound_owner_v2_rejects_stale_context_before_dial_and_after_response() {
     let switched = async {
         let mut stream = rx.recv().await.unwrap();
         let _ = read_msg::<_,RequestHeader>(&mut stream).await.unwrap();
-        *node.roster_epoch.borrow_mut() += 1;
+        node.roster_epoch.send_modify(|generation| *generation += 1);
         write_response(&mut stream,&response).await.unwrap();
         stream.shutdown().await.unwrap();
     };

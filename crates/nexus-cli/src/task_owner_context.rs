@@ -50,8 +50,10 @@ impl PinnedOwnerContext {
         Ok(Self { _profile: profile, ctl, initial })
     }
     async fn read(ctl: &UnixCtl) -> io::Result<OwnerContext> {
-        let mut s = ctl.open(CtlRequest::TaskAuthorityOwnerContext).await?;
-        OwnerContext::parse(s.rx.recv().await.ok_or_else(denied)?)
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut s = ctl.open(CtlRequest::TaskAuthorityOwnerContext).await?;
+            OwnerContext::parse(s.rx.recv().await.ok_or_else(denied)?)
+        }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Task Authority owner context unavailable"))?
     }
     pub fn initial(&self) -> OwnerContext { self.initial }
     // Only a trusted local activation adapter may connect this private socket.
