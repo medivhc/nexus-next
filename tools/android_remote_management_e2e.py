@@ -246,8 +246,72 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
     still_direct = probe.probe(BYPASS, "after-failed-prerequisites", echo, "direct-tcp", "direct-udp", host=host)
     assert {proto for proto, _, data in list(events[2]) if data == still_direct} == {"direct-tcp", "direct-udp"}
 
+    # Diagnostic-only: prove the original PROXY egress even before lockdown.
+    # Keep the first post-lockdown probe at its original location, no retry or delay.
+    from android_capture_diagnostic import attempt, flow_counts, hits
+    import re
+
+    def uid_snapshot():
+        line = probe.vpn_agent()
+        uids = {}
+        for name, package in (("PROXY", PROXY), ("BYPASS", BYPASS), ("VPN", APP)):
+            listing = device.shell("cmd", "package", "list", "packages", "-U", package)
+            matches = re.findall(r"package:" + re.escape(package) + r" uid:(\d+)(?:\s|$)", listing)
+            uids[name] = int(matches[0]) if len(matches) == 1 else None
+        match = re.search(r"\bUids?:\s*[<{\[]([^>}\]]+)", line, re.I)
+        ranges = []
+        if match:
+            for a, b in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", match.group(1)):
+                ranges.append((int(a), int(b or a)))
+        return {"vpn_uid_ranges_observed": bool(ranges),
+                "covered": {name: any(a <= uid <= b for a, b in ranges) if uid is not None and ranges else None
+                            for name, uid in uids.items()}}
+
+    def lifecycle():
+        log = device.adb("logcat", "-d", "-s", "NexusDiag:I", "*:S")
+        kinds = ("service.start_command", "vpn.establish", "vpn.started", "vpn.start_failed", "vpn.state", "process.exit")
+        rows = []
+        for line in log.splitlines():
+            try:
+                row = json.loads(line[line.index("{"):])
+            except (ValueError, TypeError):
+                continue
+            if row.get("kind") not in kinds:
+                continue
+            vals = {k: row[k] for k in ("t", "kind", "ok", "full_capture", "strict_apps", "bypass_apps", "sticky_restart", "tun_up")
+                    if k in row and (isinstance(row[k], (bool, int)) or k == "kind")}
+            action = row.get("action")
+            if row.get("kind") == "service.start_command":
+                vals["action"] = "always_on" if action == "android.net.VpnService" else "null" if action is None else "other"
+            rows.append(vals)
+        return rows[-30:]
+
+    def state():
+        return {
+            "vpn": attempt(lambda: {"present": bool(probe.vpn_id()), "same_as_before": probe.vpn_id() == initial_vpn,
+                                    "default_route": "0.0.0.0/0 ->" in probe.vpn_agent()}),
+            "uid_admission": attempt(uid_snapshot),
+            "flows": attempt(lambda: flow_counts(admin("manage", "state", "phone", "--view", "flows"), echo, PROXY, BYPASS)),
+            "policy": attempt(lambda: {"pending_cleared": device.nexus("manage", "pending")["pending"] is None,
+                                       "expected_revision": admin("manage", "policy", "phone")["policy"]["active_revision"] == revision}),
+            "native_control_responding": attempt(lambda: bool(device.nexus("status", check=False).get("name"))),
+            "lifecycle": attempt(lifecycle),
+        }
+
+    destination = os.environ.get("NEXUS_CAPTURE_DIAGNOSTIC_FILE")
+    before = None
+    probe_with_failure_evidence(
+        lambda: probe.probe(PROXY, "diagnostic-before-lockdown", echo, "socks-tcp", "socks-udp", host=host),
+        lambda: {"phase": "before-lockdown-proxy", "state": state(),
+                 "hits": attempt(lambda: hits(events, f"{probe.tag}-diagnostic-before-lockdown".encode("ascii"),
+                                              f"{probe.tag}-after-failed-prerequisites".encode("ascii")))}, destination)
+    before = state()
     enable_lockdown(stack, device, args.sdk, work)
-    probe.probe(PROXY, "with-lockdown", echo, "socks-tcp", "socks-udp", host=host)
+    probe_with_failure_evidence(
+        lambda: probe.probe(PROXY, "with-lockdown", echo, "socks-tcp", "socks-udp", host=host),
+        lambda: {"phase": "with-lockdown", "before": before, "after": state(),
+                 "hits": attempt(lambda: hits(events, f"{probe.tag}-with-lockdown".encode("ascii"),
+                                              f"{probe.tag}-after-failed-prerequisites".encode("ascii")))}, destination)
     locked_vpn = wait_for("Android VPN with lockdown", probe.vpn_id)
     rejected = publish(admin, config, revision, work, "capture-reject", activation="vpn_rebuild")
     reject_pending = device.nexus("manage", "pending")["pending"]
