@@ -549,7 +549,11 @@ mod lsa_seq_restart_tests {
         let path = dir.path().join("lsa-seq.json");
         std::fs::write(&path, b"not-json").expect("write garbage");
         let store = LsaSeqStore::new(PathBuf::from(&path));
-        assert_eq!(store.load(), None, "corrupted file falls back to cold start");
+        assert_eq!(
+            store.load(),
+            None,
+            "corrupted file falls back to cold start"
+        );
         assert_eq!(store.restore(), 0);
     }
 
@@ -710,9 +714,8 @@ mod topology_update_tests {
         let blocked = cp.snapshot.write().await;
         let a = Arc::clone(&cp);
         let old_for_task = older.clone();
-        let first = tokio::spawn(async move {
-            a.on_control_payload(id(2), &old_for_task).await.unwrap()
-        });
+        let first =
+            tokio::spawn(async move { a.on_control_payload(id(2), &old_for_task).await.unwrap() });
         wait_for_dirty(&cp).await;
         let b = Arc::clone(&cp);
         let second =
