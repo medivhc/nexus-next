@@ -30,3 +30,27 @@ and exact payload, false reserve (no dispatch), stale reservation and preview
 after same-profile restart, explicit retry and confirmed reopen; target initially
 offline and later executes exactly once via worker. Then AVD actual UI tests for
 cancel, switch, retry/restart, one queued receipt and status. No blanket grant.
+
+## Foreground adapter prerequisite (no JNI entry or Activity yet)
+The Android export is now the foreground session/pending/preview/confirmed
+capability sequence, not the original raw draft/preview/submit symbols. The
+trusted Activity must allocate one session on resume, reserve its pending token
+synchronously before background preparation, and call dismiss/retire on dialog
+cancellation/pause/destroy/profile change. A retired session cannot reopen;
+a replacement invalidates both pending callbacks and shown previews. The adapter
+requires presentation retrieval before one-shot positive action consumption.
+Presentation includes the full reversible ASCII hexadecimal payload with byte
+count, all exact IDs, fixed echo capability, TTL and local receipt state. Render
+the complete JSON as non-autolinking, non-truncated text; no view may decode
+control text as commands. The UI must persist intent_id using the active private
+profile, and only after rendering and saving it enable the positive action.
+After synchronous positive consumption, a background dispatch is authorized;
+pausing before positive consumption rejects it; after consumption the existing
+owner activation must still match at native send/receipt. A prepare cancelled
+while its durable write completes may leave a local draft, never a remote
+request. Recovery by a known saved ID is safe; enumeration of orphan drafts is
+not implemented here. Authority acceptance is explicitly not execution status.
+
+The JNI registry and actual Activity must be implemented as a separate change,
+with actual AVD acceptance before exposing any submission entry. Never restore
+the raw JNI submit surface or accept an arbitrary callback as human consent.

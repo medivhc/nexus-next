@@ -23,7 +23,7 @@ pub mod task_owner_context;
 mod task_profile_activation;
 #[cfg(target_os = "android")]
 #[doc(hidden)]
-pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime,AndroidTaskConfirmation,AndroidTaskView,AndroidTaskState,android_task_draft,android_task_preview};
+pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime,AndroidForegroundTasks,AndroidPendingTask,AndroidForegroundPreview,AndroidConfirmedTask};
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;
