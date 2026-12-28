@@ -1,4 +1,4 @@
-name: R86 current PR paired full multipath diagnostic
+name: R86 formal context comparison diagnostic
 on:
   push:
     branches: [diagnostic/r86-current-main]
@@ -9,20 +9,57 @@ concurrency:
   group: diagnostic-r86-recovery
   cancel-in-progress: false
 jobs:
-  paired:
+  context:
     if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/r86-current-main' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 50
     env:
+      NEXUS_CI_PR_MODE: "1"
+      NEXUS_CI_GROUP: l3-infra
+      NEXUS_CI_LOG: /tmp/nexus-ci-l3-infra.log
+      NEXUS_CI_TIMINGS: target/ci/timings-l3-infra.jsonl
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_TERM_COLOR: never
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 2
+          ref: 907a70b7d070c76422f33fec786d7b6be1e07826
+          fetch-depth: 0
           persist-credentials: false
+      - name: Verify exact formal merge source and copy diagnostic helpers
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 907a70b7d070c76422f33fec786d7b6be1e07826
+          test "$(git rev-parse HEAD^{tree})" = 6f98778d65f2c565e64fd251312ea5a72c8a95b1
+          test "$(git rev-parse HEAD:tools/multipath_check.py)" = cb99b8154033735c341695cb89358978aa8c3675
+          git fetch --depth=2 --no-tags origin "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD^)" = a7eb630233b967d0ca37696eb4303e4a9a69723f
+          git show FETCH_HEAD:tools/r86_context_instrument.py > "$RUNNER_TEMP/r86_context_instrument.py"
+          git show FETCH_HEAD:tools/r86_recovery_summary.py > "$RUNNER_TEMP/r86_recovery_summary.py"
+          python3 -B "$RUNNER_TEMP/r86_recovery_summary.py" --self-test
+          python3 -B "$RUNNER_TEMP/r86_context_instrument.py" tools/multipath_check.py tools/.r86-context-probe.py
+          python3 -B - <<'PY'
+          from pathlib import Path
+          s=Path("tools/ci.sh").read_text()
+          marker='step "L3 多路径"'
+          assert s.count(marker)==1
+          Path("tools/.r86-formal-preamble.sh").write_text(s.split(marker)[0])
+          PY
+          bash -n tools/.r86-formal-preamble.sh
+      - name: Free disk space (same hosted runner setup as formal CI)
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get clean || true
+          df -h /
+      - name: Install FUSE
+        run: |
+          sudo apt-get install -y fuse3
+          sudo chmod 666 /dev/fuse
+          ls -l /dev/fuse "$(command -v fusermount3)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -32,67 +69,72 @@ jobs:
           cache-targets: false
           cache-all-crates: true
           save-if: false
-      - name: Verify exact diagnostic and pin two clean worktrees
+      - name: Identify exact formal checkout and toolchain target
+        id: target-key
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 330feb0271083a63e424e37fa450f688bb121477
-          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/r86-pr399-paired.yml
-          test "$(git rev-parse HEAD:tools/r86_recovery_summary.py)" = d48c0b0102e9aef9d7b824e8f4cf4f385705acf6
-          python3 -B tools/r86_recovery_summary.py --self-test
-          for pair in "base:7520940a89cf5a70f6b10caf17e0f80a91f6f977" "head:5dc14eea0184a767f3d32b94740e945e0f6ba2c4"; do
-            arm=${pair%%:*}
-            sha=${pair#*:}
-            git fetch --depth=1 --no-tags origin "$sha"
-            test "$(git rev-parse FETCH_HEAD)" = "$sha"
-            git worktree add --detach "$RUNNER_TEMP/r86-$arm" "$sha"
-            test "$(git -C "$RUNNER_TEMP/r86-$arm" rev-parse HEAD)" = "$sha"
-            test "$(git -C "$RUNNER_TEMP/r86-$arm" rev-parse HEAD:tools/multipath_check.py)" = cb99b8154033735c341695cb89358978aa8c3675
-            test -z "$(git -C "$RUNNER_TEMP/r86-$arm" status --porcelain --untracked-files=no)"
-          done
-          test "$(git diff --name-only 7520940a89cf5a70f6b10caf17e0f80a91f6f977 5dc14eea0184a767f3d32b94740e945e0f6ba2c4)" = "$(printf '%s\n' .github/workflows/product-v1.yml crates/nexus-cli/tests/management.rs tools/android_remote_management_e2e.py tools/test_android_flow_window.py)"
-      - name: Build each source in isolated cold target and build dirs
+          rustc --version | grep '^rustc 1.101.0 '
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: target-cache
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        id: compiler-cache
+        continue-on-error: true
+      - name: Probe compiler cache
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
+      - name: One compile, two instrumented strict trials with matched preamble
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          for arm in base head; do
-            root="$RUNNER_TEMP/r86-$arm"
-            (
-              cd "$root"
-              export CARGO_TARGET_DIR="$RUNNER_TEMP/r86-target-$arm"
-              export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
-              test ! -e "$CARGO_TARGET_DIR"
-              cargo build --locked --quiet -p nexus-cli --bin nexus
-              cargo build --locked --quiet -p nexus-fabric-iroh --example local_relay
-              test -x "$CARGO_TARGET_DIR/debug/nexus"
-              test -x "$CARGO_TARGET_DIR/debug/examples/local_relay"
-              sha256sum "$CARGO_TARGET_DIR/debug/nexus" "$CARGO_TARGET_DIR/debug/examples/local_relay"
-              test -z "$(git status --porcelain --untracked-files=no)"
-            )
-          done
-      - name: Original full default multipath four counterbalanced fresh trials
-        run: |
-          set -euo pipefail
-          private=$(mktemp -d "$RUNNER_TEMP/r86-pair-private.XXXXXXXX")
-          trap 'sudo rm -rf -- "$private"' EXIT
-          summary="$GITHUB_WORKSPACE/tools/r86_recovery_summary.py"
-          failures=0
-          trial=0
-          for arm in base head head base; do
-            trial=$((trial+1))
-            root="$RUNNER_TEMP/r86-$arm"
-            target="$RUNNER_TEMP/r86-target-$arm"
-            dir="$private/$trial"
-            mkdir -m700 "$dir" "$dir/tmp" "$dir/home"
-            echo "R86_PAIRED_TRIAL $trial $arm $(git -C "$root" rev-parse HEAD)"
-            # Same full default phases and original thresholds as failed L3 infra first step.
-            rc=0
-            sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME="$dir/home" TMPDIR="$dir/tmp" LANG=C.UTF-8 \
-              timeout -k 10s 1200s python3 -B "$root/tools/multipath_check.py" --require --bin "$target/debug/nexus" --relay-bin "$target/debug/examples/local_relay" --record "$dir/record.json" >"$dir/capture" 2>&1 || rc=$?
-            # All four are independent fresh fixtures; never publish raw capture or pass by retry.
-            sr=0
-            python3 -B "$summary" --capture "$dir/capture" --record "$dir/record.json" --exit "$rc" || sr=$?
-            if [ "$rc" != 0 ] || [ "$sr" != 0 ]; then failures=$((failures+1)); fi
-          done
-          echo "R86_PAIRED_TOTAL trials=$trial failed=$failures"
-          test "$trial" = 4
-          test "$failures" = 0
+          echo "R86_CONTEXT_CACHE_HIT=$TARGET_CACHE_HIT"
+          echo "R86_CONTEXT_NOTE=cache scope can differ from pull_request; no cache hit assumed"
+          cargo build --locked --quiet -p nexus-cli --bin nexus
+          cargo build --locked --quiet -p nexus-fabric-iroh --example local_relay
+          private=$(mktemp -d "$RUNNER_TEMP/r86-context.XXXXXXXX")
+          trap 'sudo rm -rf -- "$private"; rm -f tools/.r86-context-probe.py tools/.r86-formal-preamble.sh' EXIT
+          summary="$RUNNER_TEMP/r86_recovery_summary.py"
+          snap() {
+            echo "R86_CONTEXT_SYSTEM $1"
+            sudo -n ip netns list | wc -l
+            sudo -n ip netns list | awk '{print $1}' | while read -r ns; do
+              if [[ "$ns" =~ ^nx ]]; then printf 'fixture_ns=%s pids=' "$ns"; sudo -n ip netns pids "$ns" | wc -l; fi
+            done
+            ps -eo comm= | sort | uniq -c | grep -E ' (nexus|python3|local_relay|sccache)$' || true
+            sha256sum target/debug/nexus target/debug/examples/local_relay
+          }
+          failed=0
+          arm() {
+            local name="$1" rc=0 sr=0
+            echo "R86_CONTEXT_ARM $name"
+            sudo -n env NEXUS_LOG='warn,iroh::_events::path::set_status=debug,iroh::socket::remote_map::remote_state=debug' \
+              timeout -k 10s 900s python3 -B tools/.r86-context-probe.py --require --record "$private/$name.json" >"$private/$name.log" 2>&1 || rc=$?
+            grep -E '^R86_CONTEXT_(SNAPSHOT|LOG_COUNTS) ' "$private/$name.log" | head -30 || true
+            python3 -B "$summary" --capture "$private/$name.log" --record "$private/$name.json" --exit "$rc" || sr=$?
+            echo "R86_CONTEXT_RESULT $name rc=$rc summary=$sr"
+            if [ "$rc" != 0 ] || [ "$sr" != 0 ]; then failed=$((failed+1)); fi
+          }
+          snap pre_standalone
+          arm standalone
+          snap post_standalone
+          # Actual ci.sh prefix exactly as in formal shard, no duplicate or omitted enabled preamble steps.
+          # Capture private raw output, emit bounded phase status only.
+          preamble_rc=0
+          bash tools/.r86-formal-preamble.sh >"$private/preamble.log" 2>&1 || preamble_rc=$?
+          echo "R86_CONTEXT_PREAMBLE_RC=$preamble_rc"
+          test "$preamble_rc" = 0
+          snap post_formal_preamble
+          arm formal_context
+          snap post_formal_context
+          echo "R86_CONTEXT_TOTAL trials=2 failed=$failed"
+          test "$failed" = 0
+      - name: Compiler cache statistics
+        if: always()
+        run: sccache --show-stats || true
