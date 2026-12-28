@@ -171,6 +171,97 @@ impl AndroidOwnerActivation {
         }
     }
 }
+
+// The trusted Android UI may use this owner-only seam after displaying all
+// fields verbatim (escaped, no truncation). It is not an exported IPC, and
+// same-UID app code is trusted. A preview never starts a dispatch.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AndroidTaskView {
+    pub intent_id: String,
+    pub root: PublicKey,
+    pub owner: NodeId,
+    pub authority: NodeId,
+    pub target: NodeId,
+    pub input: Vec<u8>,
+    pub ttl_ms: u64,
+    pub state: AndroidTaskState,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub enum AndroidTaskState { Draft, Unconfirmed, AuthorityConfirmed(String) }
+
+/// Opaque one-shot handle for the exact preview and activation. JNI must never
+/// form this from a supplied generation, target, or bare confirmed boolean.
+pub struct AndroidTaskConfirmation { lease: Lease, view: AndroidTaskView }
+
+fn active_lease()->io::Result<Lease> {
+    let m=manager().lock().map_err(|_|denied())?;
+    if m.bound.is_none() { return Err(denied()); }
+    Ok(Lease {epoch:m.gate.active.clone().ok_or_else(denied)?})
+}
+fn task_view(id:&str, intent:&nexus_core_proto::task_authority_client::Intent)->AndroidTaskView {
+    let (profile,authority,target)=intent.pins();
+    let state=match intent.confirmed_id() {
+        Some(job)=>AndroidTaskState::AuthorityConfirmed(job.to_owned()),
+        None if intent.is_unconfirmed()=>AndroidTaskState::Unconfirmed,
+        None=>AndroidTaskState::Draft,
+    };
+    AndroidTaskView { intent_id:id.into(),root:profile.root,owner:profile.owner,
+        authority,target,input:intent.input().to_vec(),ttl_ms:intent.ttl_ms(),state }
+}
+fn fresh_id()->io::Result<String> {
+    let mut bytes=[0;32]; getrandom::fill(&mut bytes).map_err(|_|denied())?;
+    if bytes==[0;32] {return Err(denied());}
+    Ok(bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
+}
+
+/// Persists a new local draft. No authority request occurs until the trusted
+/// UI deliberately consumes its preview after a positive confirmation.
+#[doc(hidden)]
+pub async fn android_task_draft(authority:NodeId,target:NodeId,input:Vec<u8>,ttl_ms:u64)
+    ->io::Result<AndroidTaskConfirmation> {
+    let lease=active_lease()?;
+    lease.check_daemon().await?;
+    let id=fresh_id()?;
+    let key=fresh_id()?;
+    let view=lease.with_current(|profile,session,_|{
+        let intent=nexus_core_proto::task_authority_client::Intent::new(
+            session.profile,authority,target,key,input,ttl_ms).map_err(|_|denied())?;
+        IntentStore::open(profile)?.create(&id,session.profile,&intent)?;
+        Ok(task_view(&id,&intent))
+    })?;
+    Ok(AndroidTaskConfirmation{lease,view})
+}
+
+/// Reopen the exact persisted intent after restart, never create a new key.
+#[doc(hidden)]
+pub async fn android_task_preview(intent_id:&str)->io::Result<AndroidTaskConfirmation> {
+    let lease=active_lease()?;
+    lease.check_daemon().await?;
+    let view=lease.with_current(|profile,session,_|{
+        let intent=IntentStore::open(profile)?.load(intent_id,session.profile)?;
+        Ok(task_view(intent_id,&intent))
+    })?;
+    Ok(AndroidTaskConfirmation{lease,view})
+}
+impl AndroidTaskConfirmation {
+    pub fn view(&self)->&AndroidTaskView { &self.view }
+    /// Only trusted foreground positive action may call this. Dismissal drops
+    /// the object, leaving a draft/Unconfirmed intact. Confirmed means durable
+    /// authority receipt, not that the target executed or the task completed.
+    pub async fn submit(self)->io::Result<String> {
+        if matches!(&self.view.state,AndroidTaskState::AuthorityConfirmed(_)) {return Err(denied());}
+        let lease=self.lease;
+        let view=self.view;
+        let current=lease.with_current(|profile,session,_|{
+            let intent=IntentStore::open(profile)?.load(&view.intent_id,session.profile)?;
+            Ok(task_view(&view.intent_id,&intent))
+        })?;
+        if current!=view {return Err(denied());}
+        let reserved=lease.reserve_submit(&view.intent_id,true).await?;
+        lease.dispatch_reserved(reserved).await
+    }
+}
+
 impl Lease {
 
     // Snapshot the pinned context under the gate, release it for I/O, then
@@ -344,7 +435,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable real owner/authority/target daemons"]
     async fn native_owner_dispatch_real_fixture() {
-        use nexus_core_proto::{job::DEFAULT_TTL_MS, task_authority_client::Intent};
+        use nexus_core_proto::job::DEFAULT_TTL_MS;
         let path=std::path::PathBuf::from(std::env::var_os("NEXUS_FIXTURE_OWNER_DIR").unwrap());
         let authority=std::env::var("NEXUS_FIXTURE_AUTHORITY").unwrap().parse::<NodeId>().unwrap();
         let target=std::env::var("NEXUS_FIXTURE_TARGET").unwrap().parse::<NodeId>().unwrap();
@@ -359,11 +450,15 @@ mod tests {
         };
         assert_eq!(identity.owner,owner);
         assert_eq!(identity.root,root);
-        let id="a".repeat(64);
-        let intent=Intent::new(identity,authority,target,"fixture-bound-owner-dispatch".into(),
-            b"bound-owner-echo".to_vec(),DEFAULT_TTL_MS).unwrap();
+        let draft=android_task_draft(authority,target,b"bound-owner-echo".to_vec(),DEFAULT_TTL_MS).await.unwrap();
+        let id=draft.view().intent_id.clone();
+        assert_eq!(draft.view().owner,owner);
+        assert_eq!(draft.view().root,root);
+        assert_eq!(draft.view().authority,authority);
+        assert_eq!(draft.view().target,target);
+        assert_eq!(draft.view().input.as_slice(),b"bound-owner-echo");
+        assert!(matches!(&draft.view().state,AndroidTaskState::Draft));
         let store=IntentStore::open(&pinned).unwrap();
-        store.create(&id,identity,&intent).unwrap();
         assert!(old.reserve_submit(&id,false).await.is_err());
         assert!(!store.load(&id,identity).unwrap().is_unconfirmed());
         let stale=old.reserve_submit(&id,true).await.unwrap();
@@ -378,8 +473,10 @@ mod tests {
         assert!(!Arc::ptr_eq(&old.epoch,&current.epoch));
         assert!(current.dispatch_reserved(stale).await.is_err());
         assert!(store.load(&id,identity).unwrap().is_unconfirmed());
-        let approved=current.reserve_submit(&id,true).await.unwrap();
-        let job=current.dispatch_reserved(approved).await.unwrap();
+        assert!(draft.submit().await.is_err());
+        let approved=android_task_preview(&id).await.unwrap();
+        assert!(matches!(&approved.view().state,AndroidTaskState::Unconfirmed));
+        let job=approved.submit().await.unwrap();
         assert_eq!(store.load(&id,identity).unwrap().confirmed_id(),Some(job.as_str()));
         retire_android_owner_runtime().unwrap();
         begin_android_owner_runtime(pinned).unwrap().ready().await.unwrap();
@@ -390,6 +487,9 @@ mod tests {
         };
         assert_eq!(store.load(&id,identity).unwrap().confirmed_id(),Some(job.as_str()));
         assert!(reopened.reserve_submit(&id,true).await.is_err());
+        let receipt=android_task_preview(&id).await.unwrap();
+        assert!(matches!(&receipt.view().state,AndroidTaskState::AuthorityConfirmed(v) if v==&job));
+        assert!(receipt.submit().await.is_err());
         retire_android_owner_runtime().unwrap();
         println!("BOUND_OWNER_FIXTURE_JOB {}",job);
     }
