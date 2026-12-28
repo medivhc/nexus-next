@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Non-gating full L2-A grouping diagnostic, pinned to historical source."""
+import json, os, re, subprocess, sys, tempfile, time
+from pathlib import Path
+import ci_grouped_workspace as core
+
+ROOT=Path.cwd().resolve()
+SOURCE="6f0f9f94cac18e127d494f8667cd892997908069"
+GROUP="ci_grouped_l2_a"
+ORIGINAL=["scenarios","agent","anchor","proxy","fullnode","drive_sync","drive_prefetch","recover","mcp","session_restart","open","vault","web_service","network_runtime","n6_http_rewrite","web_approval","exit_policy"]
+FULL={"scenarios":{"node_reports_itself::sim":"ok","node_reports_itself::real":"ok","node_identity_is_stable::sim":"ok","node_identity_is_stable::real":"ok","bad_usage_is_a_clear_error::sim":"ok","bad_usage_is_a_clear_error::real":"ok","init_creates_a_network::sim":"ok","init_creates_a_network::real":"ok","approved_device_joins::sim":"ok","approved_device_joins::real":"ok","only_the_latest_join_code_works::sim":"ok","only_the_latest_join_code_works::real":"ok","only_the_admin_can_approve::sim":"ok","only_the_admin_can_approve::real":"ok","node_sees_peer_status::sim":"ok","node_sees_peer_status::real":"ok","offline_device_shows_as_offline::sim":"ok","offline_device_shows_as_offline::real":"ok","revoked_device_loses_access::sim":"ok","revoked_device_loses_access::real":"ok","missed_roster_update_catches_up::sim":"ok","missed_roster_update_catches_up::real":"ignored","time_passes_without_waiting::sim":"ok","time_passes_without_waiting::real":"ignored","exec_returns_output_and_exit_code::sim":"ok","exec_returns_output_and_exit_code::real":"ok","exec_streams_stdin::sim":"ok","exec_streams_stdin::real":"ok","exec_passes_arbitrary_bytes_and_large_output::sim":"ok","exec_passes_arbitrary_bytes_and_large_output::real":"ok","exec_honours_cwd_and_env::sim":"ok","exec_honours_cwd_and_env::real":"ok","exec_timeout_is_reported::sim":"ok","exec_timeout_is_reported::real":"ok","exec_output_limit_is_reported::sim":"ok","exec_output_limit_is_reported::real":"ok","exec_errors_are_clear::sim":"ok","exec_errors_are_clear::real":"ok","exec_on_the_local_node::sim":"ok","exec_on_the_local_node::real":"ok","exec_stops_when_the_caller_leaves::sim":"ignored","exec_stops_when_the_caller_leaves::real":"ok","concurrent_approvals_keep_both_devices::sim":"ok","concurrent_approvals_keep_both_devices::real":"ok","sim_is_deterministic_per_seed_and_varies_across_seeds":"ok"},"agent":{"agent_can_only_do_what_it_was_granted::sim":"ok","agent_can_only_do_what_it_was_granted::real":"ok","agent_sees_only_what_it_was_granted::sim":"ok","agent_sees_only_what_it_was_granted::real":"ok","requests_cannot_widen_a_grant::sim":"ok","requests_cannot_widen_a_grant::real":"ok","grant_expires::sim":"ok","grant_expires::real":"ok","revoked_agent_is_refused::sim":"ok","revoked_agent_is_refused::real":"ok","every_access_is_audited::sim":"ok","every_access_is_audited::real":"ok","mcp_exposes_the_tools::sim":"ok","mcp_exposes_the_tools::real":"ok","every_command_has_structured_output::sim":"ok","every_command_has_structured_output::real":"ok","help_is_enough::sim":"ok","help_is_enough::real":"ok","agent_can_run_under_its_own_account::sim":"ignored","agent_can_run_under_its_own_account::real":"ok","invalid_credentials_cannot_discover_devices::sim":"ok","invalid_credentials_cannot_discover_devices::real":"ok","revocation_disconnects_existing_agent_terminals::sim":"ok","revocation_disconnects_existing_agent_terminals::real":"ok","expiry_disconnects_existing_agent_terminals::sim":"ok","expiry_disconnects_existing_agent_terminals::real":"ok","approval_preserves_concurrent_agent_revocation::sim":"ok","approval_preserves_concurrent_agent_revocation::real":"ok"},"anchor":{"anchor_serves_the_page_and_relays_browsers::sim":"ignored","anchor_serves_the_page_and_relays_browsers::real":"ok","the_anchor_is_shared_through_the_roster::sim":"ok","the_anchor_is_shared_through_the_roster::real":"ok","anchor_serves_https_with_a_given_certificate::sim":"ignored","anchor_serves_https_with_a_given_certificate::real":"ok"},"proxy":{"services_are_reached_by_name_through_the_local_entry::sim":"ok","services_are_reached_by_name_through_the_local_entry::real":"ok","other_traffic_follows_the_rules::sim":"ok","other_traffic_follows_the_rules::real":"ok","the_local_entry_rejects_garbage::sim":"ok","the_local_entry_rejects_garbage::real":"ok","the_local_entry_only_listens_locally::sim":"ignored","the_local_entry_only_listens_locally::real":"ok","nexus_run_injects_service_environment::sim":"ignored","nexus_run_injects_service_environment::real":"ok"},"fullnode":{"names_resolve_to_local_addresses_that_reach_services::sim":"ignored","names_resolve_to_local_addresses_that_reach_services::real":"ok","rule_domains_are_captured_by_the_full_node::sim":"ignored","rule_domains_are_captured_by_the_full_node::real":"ok","the_full_node_needs_a_valid_address_range::sim":"ignored","the_full_node_needs_a_valid_address_range::real":"ok","half_closed_connections_still_get_their_reply::sim":"ignored","half_closed_connections_still_get_their_reply::real":"ok","udp_services_are_reachable_through_the_full_node::sim":"ignored","udp_services_are_reachable_through_the_full_node::real":"ok","device_address_reaches_group_tcp_and_udp_ports_through_the_full_node::sim":"ignored","device_address_reaches_group_tcp_and_udp_ports_through_the_full_node::real":"ok"},"drive_sync":{"commits_are_replicated_to_the_storage_device::sim":"ok","commits_are_replicated_to_the_storage_device::real":"ok","other_devices_read_on_demand::sim":"ok","other_devices_read_on_demand::real":"ok","diverged_heads_are_reported_and_merged::sim":"ok","diverged_heads_are_reported_and_merged::real":"ok","agents_need_grants_for_workspaces::sim":"ok","agents_need_grants_for_workspaces::real":"ok","merging_diverged_heads_keeps_empty_directories::sim":"ok","merging_diverged_heads_keeps_empty_directories::real":"ok","workspace_discovery_is_read_only_and_distinguishes_unknown::sim":"ok","workspace_discovery_is_read_only_and_distinguishes_unknown::real":"ok","agents_on_one_device_keep_their_changes_apart::sim":"ok","agents_on_one_device_keep_their_changes_apart::real":"ok","two_agents_changing_one_file_get_a_conflict_not_a_lost_update::sim":"ok","two_agents_changing_one_file_get_a_conflict_not_a_lost_update::real":"ok"},"drive_prefetch":{"reads_are_recorded_into_a_prefetch_list::sim":"ok","reads_are_recorded_into_a_prefetch_list::real":"ok","a_new_device_prefetches_what_was_recorded::sim":"ok","a_new_device_prefetches_what_was_recorded::real":"ok","prefetch_and_record_need_grants::sim":"ok","prefetch_and_record_need_grants::real":"ok"},"recover":{"recover_admin_on_a_member::sim":"ok","recover_admin_on_a_member::real":"ok","recover_refuses_bad_input::sim":"ok","recover_refuses_bad_input::real":"ok","recovered_admin_revokes_an_unlisted_agent::sim":"ok","recovered_admin_revokes_an_unlisted_agent::real":"ok"},"mcp":{"mcp_lists_all_full_tools::sim":"ok","mcp_lists_all_full_tools::real":"ok","mcp_drive_read_write_commit_and_binary::sim":"ok","mcp_drive_read_write_commit_and_binary::real":"ok","mcp_services_diagnostics_and_agent_least_privilege::sim":"ok","mcp_services_diagnostics_and_agent_least_privilege::real":"ok","mcp_network_diagnostics_are_read_only::sim":"ok","mcp_network_diagnostics_are_read_only::real":"ok","mcp_drive_sync_merge_history::sim":"ok","mcp_drive_sync_merge_history::real":"ok"},"session_restart":{"session_survives_daemon_restart::sim":"ignored","session_survives_daemon_restart::real":"ok","session_kill_and_exit_while_daemon_is_down::sim":"ignored","session_kill_and_exit_while_daemon_is_down::real":"ok","session_is_restored_after_device_reboot::sim":"ignored","session_is_restored_after_device_reboot::real":"ok","authority_offline_target_native_rpc_restart::sim":"ignored","authority_offline_target_native_rpc_restart::real":"ok"},"open":{"open_shows_a_web_service_in_the_browser::sim":"ignored","open_shows_a_web_service_in_the_browser::real":"ok","open_refuses_what_it_cannot_show::sim":"ignored","open_refuses_what_it_cannot_show::real":"ok"},"vault":{"vault_encrypts_and_syncs_only_to_authorized_devices::sim":"ok","vault_encrypts_and_syncs_only_to_authorized_devices::real":"ok","vault_enforces_per_entry_agent_grants_and_audits_every_read::sim":"ok","vault_enforces_per_entry_agent_grants_and_audits_every_read::real":"ok","revoking_device_lists_vault_entries_needing_rotation::sim":"ok","revoking_device_lists_vault_entries_needing_rotation::real":"ok","recovered_admin_collects_vault_entries_from_members::sim":"ok","recovered_admin_collects_vault_entries_from_members::real":"ok","member_keeps_vault_entries_the_recovered_admin_has_not_seen::sim":"ok","member_keeps_vault_entries_the_recovered_admin_has_not_seen::real":"ignored"},"web_service":{"web_reaches_a_published_web_service::sim":"ok","web_reaches_a_published_web_service::real":"ok","web_service_needs_a_grant::sim":"ok","web_service_needs_a_grant::real":"ok"},"network_runtime":{"route_import_saves_lkg_and_rollback_restores::sim":"ok","route_import_saves_lkg_and_rollback_restores::real":"ok","route_audit_reports_shadowed_rules_via_ctl::sim":"ok","route_audit_reports_shadowed_rules_via_ctl::real":"ok"},"n6_http_rewrite":{"http_proxy_map_local_redirect_and_fault_inject::sim":"ok","http_proxy_map_local_redirect_and_fault_inject::real":"ok"},"web_approval":{"web_login_with_approval_grant_approves_once::sim":"ok","web_login_with_approval_grant_approves_once::real":"ok","web_denial_carries_its_note_and_first_decision_wins::sim":"ok","web_denial_carries_its_note_and_first_decision_wins::real":"ok","web_login_without_approval_grant_cannot_decide::sim":"ok","web_login_without_approval_grant_cannot_decide::real":"ok"},"exit_policy":{"policy_picks_an_exit_in_the_region_and_never_drifts::sim":"ok","policy_picks_an_exit_in_the_region_and_never_drifts::real":"ok","fixed_exit_requires_a_stable_identity::sim":"ok","fixed_exit_requires_a_stable_identity::real":"ok","exit_policies_are_validated::sim":"ok","exit_policies_are_validated::real":"ok"}}
+PINS={"scenarios":"2ffa46cef175f6dbbafe66d1cfb7460ef2818e61","agent":"fd7bd5daa34e7b8f135f3674c4b2b5c9bc2dc704","anchor":"dd1d90c14f72c366296a39bc478e247a3db679d9","proxy":"02d33d51421d7d959af8e87ac84c1f1ae1782446","fullnode":"42d9677b30fd5216f507d77c7fc74bc2f5695633","drive_sync":"4535ea6170c3e3b871c93be64b15fc93ce9ab851","drive_prefetch":"13b8ab37e3e9b0dbd9124cdc7a800b7a445ba447","recover":"940b82d1406fe19bf77c7063c58e5860b2dd5fd7","mcp":"4cb9c6281ac354062368682f8c1e0a8088801c07","session_restart":"e9b38e0c4f1eab21016ff4507155664ae9ba4b12","open":"0369dfaa7dd04a843d458af59abc4c12a91dbb11","vault":"00420e05323cf2bbe0f765654065e2b5c571396a","web_service":"ece5fc6560915fe3d8b0e3ef37381706a00d64cd","network_runtime":"1bb1a66177c01cf052523988cd8a0da694aa0b4f","n6_http_rewrite":"a71d07445879f3cb3097fbf68691df68e88062a9","web_approval":"5438447dca28106955e932b6d81520d2fdb222e3","exit_policy":"b6aeb437d744e696464bc7fe9d1b2fbf42317a67"}
+OTHER_PINS={"tools/ci.sh":"6b175892c9dddfb6921e9723bad2073ccdc4bda3","tools/ci_shards.py":"aa16f8499ab180e12cbe7863f67c2606660ebff0","crates/nexus-testkit/src/lib.rs":"e2b67515606a33e7d861af745f69225415db8aeb","crates/nexus-testkit/tests/network_runtime.rs":"78273e62481fbbc48c532f48e0ec08610177b35e","crates/nexus-testkit/tests/n3_dns_runtime.rs":"c9f355b8aa1fea150fc7f822083e5edcfe0ec3c2","Cargo.toml":"125c931b46e6d5be4625cccb54767893d19b7fd5","Cargo.lock":"8b0d873b3ba74fee503f437bafde1611eea2d7aa","tools/ci_grouped_workspace.py":"87e4cf05db33cdcafc9e99bd71ef6d6cb08e42cf"}
+MANIFEST_PIN="7551f756ea7ec3e8a21a43e5daae46e7b9355a72"
+KEEP={"network_runtime"}
+AGGREGATE=[n for n in ORIGINAL if n not in KEEP]
+RESIDUAL=core.RESIDUAL
+need=core.need
+capture=core.capture
+inventory=core.inventory
+
+def selected(statuses):
+    return {n:v for n,v in statuses.items() if "sim" in n}
+def prefixed(module,statuses):
+    return {module+"::"+n:v for n,v in statuses.items()}
+def ignored(statuses):
+    return {n for n,v in statuses.items() if v=="ignored"}
+def parse_results(text,expected,full_count):
+    rows=re.findall(r"(?m)^test ([A-Za-z0-9_:]+) \.\.\. (ok|FAILED|ignored(?:, [^\n]*)?)$",text)
+    actual={n:("ignored" if v.startswith("ignored") else v) for n,v in rows}
+    need(len(rows)==len(expected) and len(actual)==len(rows) and actual==expected,"test result names/status drift")
+    summaries=re.findall(r"(?m)^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;",text)
+    need(len(summaries)==1 and tuple(map(int,summaries[0]))==(len(expected)-len(ignored(expected)),0,len(ignored(expected)),0,full_count-len(expected)),"test counts drift")
+    # No positive evidence from an empty selection other than explicit, known testkit pool.
+    return actual
+def checked_run(exe,filters,full,expect,env,cwd):
+    cmd=[str(exe),*filters]
+    for fl,want in (([],set(expect)),(["--ignored"],ignored(expect))):
+        need(inventory(capture(cmd+fl+["--list","--format","terse"],env=env,cwd=cwd))==want,"actual selected / ignored listing drift")
+    p=subprocess.run(cmd+["--format","pretty"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,cwd=cwd,timeout=900)
+    if p.returncode: print(p.stdout[-12000:],file=sys.stderr)
+    need(p.returncode==0,"original test invocation failed")
+    return parse_results(p.stdout,expect,len(full))
+def selftest():
+    need(len(ORIGINAL)==17 and len(AGGREGATE)==16,"target inventory")
+    full=sum(len(v) for v in FULL.values())
+    sim=sum(len(selected(v)) for v in FULL.values())
+    i=sum(len(ignored(selected(v))) for v in FULL.values())
+    need((full,sim,i)==(183,92,18),"source inventory constants")
+    want={"a::sim":"ok","b::sim":"ignored"}
+    good="test a::sim ... ok\ntest b::sim ... ignored, reason\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out;"
+    need(parse_results(good,want,4)==want,"parser")
+    for bad in (good.replace("... ok","... FAILED"),good.replace("... ignored, reason","... ok"),good.replace("test a::sim ... ok\n",""),good+"\n"+good,good.replace("2 filtered out","1 filtered out"),good.replace("1 passed","0 passed")):
+        try:parse_results(bad,want,4)
+        except ValueError:continue
+        raise ValueError("bad result accepted")
+    need(parse_results("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;",{},1)=={},"known empty filter")
+    import copy
+    one={"results":{"nexus-cli/unit":want},"residual_results":{n:{case:"ok"} for n,case in RESIDUAL.items()}}
+    validate_pair_results(one,copy.deepcopy(one),one["results"])
+    for edit in ("drop","ignore","residual","extra"):
+        mutant=copy.deepcopy(one)
+        if edit=="drop":del mutant["results"]["nexus-cli/unit"]["a::sim"]
+        if edit=="ignore":mutant["results"]["nexus-cli/unit"]["a::sim"]="ignored"
+        if edit=="residual":mutant["residual_results"]["network_runtime"]={}
+        if edit=="extra":mutant["results"]["nexus-cli/unit"]["extra::sim"]="ok"
+        try:validate_pair_results(one,mutant,one["results"])
+        except ValueError:continue
+        raise ValueError("bad receipt pair accepted")
+    core.selftest()
+    print("L2_A_INVENTORY_SELFTEST_PASS")
+
+def metadata():
+    raw=json.loads(capture(["cargo","metadata","--locked","--offline","--no-deps","--format-version","1"]))
+    default=set(raw["workspace_default_members"])
+    packages={p["id"]:p for p in raw["packages"] if p["id"] in default}
+    byname={p["name"]:p["id"] for p in packages.values()}
+    need(len(byname)==len(packages) and {"nexus-cli","nexus-testkit"}<=set(byname),"default package identity")
+    cli,kit=byname["nexus-cli"],byname["nexus-testkit"]
+    found={(p["id"],t["name"]) for p in packages.values() for t in p["targets"] if t["kind"]==["test"] and t["name"] in ORIGINAL+[GROUP]}
+    expected={(cli,n) for n in ORIGINAL+[GROUP]}|{(kit,"network_runtime")}
+    need(found==expected,"original default-member target selection changed")
+    return cli,kit,sorted(found)
+
+def identity():
+    need(core.git("status","--porcelain","--untracked-files=no")=="","tracked source dirty")
+    # Workflow uses exact historical source with only diagnostic files + local manifest overlay.
+    need(core.git("rev-parse","HEAD^^")==SOURCE,"historical source identity changed")
+    for n,sha in PINS.items():need(core.git("rev-parse","HEAD:crates/nexus-cli/tests/"+n+".rs")==sha,"source pin changed "+n)
+    for p,sha in OTHER_PINS.items():need(core.git("rev-parse","HEAD:"+p)==sha,"source pin changed "+p)
+    need(core.git("rev-parse","HEAD^:crates/nexus-cli/Cargo.toml")==MANIFEST_PIN,"base manifest changed")
+    i=core.ident()
+    cli,kit,found=metadata()
+    i.update(default_targets=found,cli_id=cli,kit_id=kit)
+    return i
+
+def compile_targets(argv,wanted,shared_omit):
+    start=time.monotonic()
+    p=subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=3600)
+    if p.returncode: print(p.stderr[-12000:],file=sys.stderr)
+    need(p.returncode==0,"Cargo build failed")
+    raw=p.stdout
+    wall=time.monotonic()-start
+    seen={};owners={};built={};shared={};helpers=[]
+    for line in raw.splitlines():
+        row=json.loads(line)
+        if row.get("reason")!="compiler-artifact":continue
+        key,first=core.record_artifact(row,seen,owners)
+        t=row["target"];ident=(row["package_id"],t["name"])
+        test=t["kind"]==["test"] and row.get("executable")
+        if test:
+            need(ident in wanted,"unexpected executable test target "+str(ident))
+            need(first and ident not in built and row["profile"]["test"] is True,"duplicate test artifact")
+            exe=core.filespec(row["executable"])
+            built[ident]=dict(exe,profile=row["profile"],features=row["features"],libs=core.libs(ROOT/exe["path"]),fresh=row["fresh"])
+        elif first:
+            if t["kind"]==["bin"] and t["name"]=="nexus" and row.get("executable"):
+                helpers.append(core.filespec(row["executable"]))
+            if ident not in shared_omit:
+                shared[key]=[core.filespec(p) for p in sorted(row["filenames"])]
+    need(set(built)==wanted,"selected executable inventory mismatch")
+    return built,shared,helpers,wall
+
+def inspect_full(exe,full,env,cwd):
+    for flags,want in (([],set(full)),(["--ignored"],ignored(full))):
+        need(inventory(capture([str(exe),*flags,"--list","--format","terse"],env=env,cwd=cwd))==want,"actual full / ignored inventory drift")
+def frozen_run(spec,full,expect,filters,cwd):
+    exe=ROOT/spec["path"]
+    need(core.digest(exe)==spec["sha"],"test artifact changed before run")
+    with tempfile.TemporaryDirectory(prefix="nxl2a-",dir="/tmp") as d:
+        env=dict(os.environ,TMPDIR=d)
+        inspect_full(exe,full,env,cwd)
+        before=time.monotonic()
+        result=checked_run(exe,filters,full,expect,env,cwd)
+        sec=time.monotonic()-before
+    need(core.digest(exe)==spec["sha"],"test artifact changed after run")
+    return result,sec
+def run(arm,output):
+    i=identity()
+    need(not (ROOT/"target").exists(),"cold target required")
+    need(i["registry_cache_hit"] in ("true","false"),"cache observation missing")
+    need(all(not i["env"][k] for k in ("NEXUS_SIM_SEED","NEXUS_SIM_SEEDS","RUST_TEST_THREADS","RUSTFLAGS","RUSTC_WRAPPER","LD_PRELOAD","LD_LIBRARY_PATH")),"ambient execution override")
+    start=time.monotonic()
+    cli,kit=i["cli_id"],i["kit_id"];group=arm=="grouped"
+    names=[GROUP,"network_runtime"] if group else ORIGINAL
+    wanted={(cli,n) for n in names}|{(kit,"network_runtime")}
+    argv=["cargo","test","--locked"]+[x for n in names for x in ("--test",n)]+["--no-run","--message-format=json","--timings"]
+    built,shared,helpers,compile_s=compile_targets(argv,wanted,set())
+    need(all(not v["fresh"] for v in built.values()),"test artifact stale")
+    need(len(helpers)==1,"helper binary identity")
+    helper=helpers[0]
+    full_group={n:v for m in AGGREGATE for n,v in prefixed(m,FULL[m]).items()}
+    results={};runs=[]
+    for n in ORIGINAL:
+        need(core.digest(ROOT/helper["path"])==helper["sha"],"helper drift")
+        use_group=group and n in AGGREGATE
+        full=full_group if use_group else FULL[n]
+        expect=prefixed(n,selected(FULL[n])) if use_group else selected(FULL[n])
+        filters=[n+"::","--skip","::real"] if use_group else ["sim"]
+        actual,sec=frozen_run(built[(cli,GROUP if use_group else n)],full,expect,filters,ROOT/"crates/nexus-cli")
+        results["nexus-cli/"+n]={k.removeprefix(n+"::") if use_group else k:v for k,v in actual.items()}
+        runs.append({"module":n,"package":"nexus-cli","filters":filters,"wall_s":sec})
+    # Original first workspace command also selects Testkit's same-name integration binary.
+    kit_net={RESIDUAL["network_runtime"]:"ok"}
+    actual,sec=frozen_run(built[(kit,"network_runtime")],kit_net,{},["sim"],ROOT/"crates/nexus-testkit")
+    need(actual=={},"known Testkit sim selection must be empty")
+    results["nexus-testkit/network_runtime/first"]={}
+    runs.append({"module":"network_runtime","package":"nexus-testkit","filters":["sim"],"wall_s":sec})
+    # Preserve exact second command; first Testkit target is now a measured fresh/cache-reused compile artifact, NOT a reused PASS.
+    residual_argv=["cargo","test","--locked","-p","nexus-testkit","--test","network_runtime","--test","n3_dns_runtime","--no-run","--message-format=json","--timings"]
+    residual,_,_,residual_compile=compile_targets(residual_argv,{(kit,n) for n in RESIDUAL},set())
+    residual_results={}
+    for n,case in RESIDUAL.items():
+        want={case:"ok"};artifact=residual[(kit,n)]
+        actual,sec=frozen_run(artifact,want,want,[],ROOT/"crates/nexus-testkit")
+        residual_results[n]=actual
+    need(core.digest(ROOT/helper["path"])==helper["sha"],"helper drift after residual")
+    need(identity()==i,"identity drift")
+    rec={"arm":arm,"identity":i,"argv":argv,"compile_s":compile_s,"wall_s":time.monotonic()-start,
+         "helper":helper,"selected":{p+"|"+n:v for (p,n),v in built.items()},"shared":shared,
+         "runs":runs,"results":results,"residual_argv":residual_argv,
+         "residual":{n:dict(v) for (_,n),v in residual.items()},"residual_compile_s":residual_compile,
+         "residual_results":residual_results,"diagnostic_only":True,"reuse_authorized":False}
+    Path(output).write_text(json.dumps(rec,sort_keys=True))
+def validate_pair_results(t,g,wanted):
+    need(t["results"]==g["results"]==wanted,"complete first lane results drift")
+    need(t["residual_results"]==g["residual_results"]=={n:{case:"ok"} for n,case in RESIDUAL.items()},"residual results drift")
+def verify(a,b,out):
+    t,g=[json.loads(Path(p).read_text()) for p in (a,b)]
+    need(t["arm"]=="traditional" and g["arm"]=="grouped" and t["identity"]==g["identity"],"foreign experiment")
+    need(t["identity"]["head"]==core.git("rev-parse","HEAD") and t["identity"]["tree"]==core.git("rev-parse","HEAD^{tree}") and t["identity"]["run_id"]==os.environ["GITHUB_RUN_ID"],"foreign receipt")
+    cli,kit=t["identity"]["cli_id"],t["identity"]["kit_id"]
+    shared_names={cli+"|network_runtime",kit+"|network_runtime"}
+    need(set(t["selected"])=={cli+"|"+n for n in ORIGINAL}|shared_names,"traditional executable inventory")
+    need(set(g["selected"])=={cli+"|"+GROUP}|shared_names,"grouped executable inventory")
+    need(t["shared"]==g["shared"] and t["helper"]==g["helper"],"shared build units changed")
+    for n in shared_names:need(t["selected"][n]==g["selected"][n],"untouched executable changed")
+    for n in AGGREGATE:
+        for attr in ("profile","features","libs"):
+            need(t["selected"][cli+"|"+n][attr]==g["selected"][cli+"|"+GROUP][attr],"aggregate profile/features/runtime drift")
+    wanted={"nexus-cli/"+n:selected(FULL[n]) for n in ORIGINAL}
+    wanted["nexus-testkit/network_runtime/first"]={}
+    validate_pair_results(t,g,wanted)
+    need(t["residual"]==g["residual"] and t["residual_argv"]==g["residual_argv"],"residual artifact/command drift")
+    for r in(t,g):
+        need(r["diagnostic_only"] is True and r["reuse_authorized"] is False,"unexpected evidence policy")
+        need([(x["package"],x["module"]) for x in r["runs"]]==[("nexus-cli",n) for n in ORIGINAL]+[("nexus-testkit","network_runtime")],"invocation inventory")
+    s={"status":"PASS","diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,
+      "selected":92,"ignored":18,"actual_sim":74,"actual_residual":2,"actual_fresh_per_arm":76,"known_zero_sim_targets":1,
+      "compile_s":{r["arm"]:r["compile_s"] for r in (t,g)},"residual_compile_s":{r["arm"]:r["residual_compile_s"] for r in(t,g)},
+      "wall_s":{r["arm"]:r["wall_s"] for r in(t,g)},"test_binaries_first":{r["arm"]:len(r["selected"]) for r in(t,g)}}
+    Path(out).write_text(json.dumps(s,sort_keys=True))
+    print(json.dumps(s,sort_keys=True))
+if __name__=="__main__":
+    if sys.argv[1:]==["selftest"]:selftest()
+    elif len(sys.argv)==3 and sys.argv[1] in ("traditional","grouped"):run(*sys.argv[1:])
+    elif len(sys.argv)==5 and sys.argv[1]=="compare":verify(*sys.argv[2:])
+    else:raise SystemExit("invalid mode")
