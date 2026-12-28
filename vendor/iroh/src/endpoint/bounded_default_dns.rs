@@ -21,8 +21,9 @@ static DEFAULT_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 // The OUTER iroh DnsResolver::op owns the caller's timeout and network-reset
 // cancellation. The inner default resolver has no independent early deadline.
-// Tokio 1.54.1 safe_delay clamps Duration::MAX to its far-future timer; each admitted future
-// is dropped by the outer timeout/reset, releasing its permit and sockets.
+// Tokio 1.53.1 and 1.54.1 both clamp Duration::MAX to a far-future timer.
+// Each admitted future is dropped by the outer timeout/reset, releasing its
+// permit and sockets.
 const INNER_TIMEOUT: Duration = Duration::MAX;
 
 pub(super) fn build(builder: Builder) -> DnsResolver {
@@ -53,7 +54,10 @@ impl Resolver for BoundedDefaultResolver {
         let gate = self.gate.clone();
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let _permit = gate.acquire_owned().await.map_err(|_| e!(DnsError::Timeout))?;
+            let _permit = gate
+                .acquire_owned()
+                .await
+                .map_err(|_| e!(DnsError::Timeout))?;
             let values: Vec<_> = resolver
                 .lookup_ipv4(host, INNER_TIMEOUT)
                 .await?
@@ -70,7 +74,10 @@ impl Resolver for BoundedDefaultResolver {
         let gate = self.gate.clone();
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let _permit = gate.acquire_owned().await.map_err(|_| e!(DnsError::Timeout))?;
+            let _permit = gate
+                .acquire_owned()
+                .await
+                .map_err(|_| e!(DnsError::Timeout))?;
             let values: Vec<_> = resolver
                 .lookup_ipv6(host, INNER_TIMEOUT)
                 .await?
@@ -87,7 +94,10 @@ impl Resolver for BoundedDefaultResolver {
         let gate = self.gate.clone();
         let resolver = self.resolver.clone();
         Box::pin(async move {
-            let _permit = gate.acquire_owned().await.map_err(|_| e!(DnsError::Timeout))?;
+            let _permit = gate
+                .acquire_owned()
+                .await
+                .map_err(|_| e!(DnsError::Timeout))?;
             let values: Vec<_> = resolver.lookup_txt(host, INNER_TIMEOUT).await?.collect();
             Ok(Box::new(values.into_iter()) as BoxIter<TxtRecordData>)
         })
@@ -117,18 +127,22 @@ mod tests {
     use std::io;
     use tokio::net::UdpSocket;
 
-    // Count only owned descriptors having the exact local ports observed
-    // from the test's synthetic nameserver. Other test traffic cannot enter
-    // this set, and the kernel count distinguishes packets from open sockets.
+    // The workflow selects exactly one test at a time. Capture the process's
+    // complete owned UDP4 socket set, not just two sampled descriptors. An
+    // unconnected UDP socket has no remote address in proc; the test's private
+    // blackhole receiver supplies every synthetic destination's source port.
     #[cfg(target_os = "linux")]
-    fn owned_udp_ports(ports: &BTreeSet<u16>) -> io::Result<usize> {
+    fn owned_udp_sockets() -> io::Result<BTreeSet<(u16, String)>> {
         let mut inodes = BTreeSet::new();
         for fd in std::fs::read_dir("/proc/self/fd")? {
             let fd = fd?;
             match std::fs::read_link(fd.path()) {
                 Ok(target) => {
                     let target = target.to_string_lossy();
-                    if let Some(inode) = target.strip_prefix("socket:[").and_then(|s| s.strip_suffix(']')) {
+                    if let Some(inode) = target
+                        .strip_prefix("socket:[")
+                        .and_then(|s| s.strip_suffix(']'))
+                    {
                         inodes.insert(inode.to_owned());
                     }
                 }
@@ -137,94 +151,262 @@ mod tests {
             }
         }
         let table = std::fs::read_to_string("/proc/self/net/udp")?;
-        Ok(table.lines().skip(1).filter(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() <= 9 || !inodes.contains(fields[9]) {
-                return false;
-            }
-            fields[1].rsplit_once(':')
-                .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
-                .is_some_and(|port| ports.contains(&port))
-        }).count())
+        Ok(table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                if fields.len() <= 9 || !inodes.contains(fields[9]) {
+                    return None;
+                }
+                let (_, port) = fields[1].rsplit_once(':')?;
+                Some((u16::from_str_radix(port, 16).ok()?, fields[9].to_owned()))
+            })
+            .collect())
+    }
+
+    fn local_builder(addr: std::net::SocketAddr) -> Builder {
+        DnsResolver::builder()
+            .disable_fallback()
+            .add_nameserver_config(
+                iroh_dns::dns::NameserverConfig::udp(addr.ip()).with_port(addr.port()),
+            )
+    }
+
+    fn answer_ipv4(query: &[u8]) -> Vec<u8> {
+        // DNS header followed by the uncompressed question. Ignore the
+        // query's optional EDNS additional section; return one A answer.
+        let mut end = 12usize;
+        while end < query.len() && query[end] != 0 {
+            end += usize::from(query[end]) + 1;
+        }
+        end += 5;
+        assert!(end <= query.len());
+        assert_eq!(&query[end - 4..end], &[0, 1, 0, 1]);
+        let mut reply = vec![query[0], query[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        reply.extend_from_slice(&query[12..end]);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42]);
+        reply
     }
 
     #[tokio::test]
-    async fn default_dns_budget_releases_blackholed_sockets_on_cancel() -> Result<(), Box<dyn std::error::Error>> {
+    async fn blackhole_budget_and_abort() -> Result<(), Box<dyn std::error::Error>> {
         let blackhole = UdpSocket::bind("127.0.0.1:0").await?;
+        #[cfg(target_os = "linux")]
+        let baseline = owned_udp_sockets()?;
         let gate = Arc::new(Semaphore::new(2));
-        let builder = DnsResolver::builder()
-            .disable_fallback()
-            .add_nameserver_config(iroh_dns::dns::NameserverConfig::udp(blackhole.local_addr()?.ip())
-                .with_port(blackhole.local_addr()?.port()));
-        // Two independent resolvers sharing the actual budget, as default
-        // endpoints do. No external DNS and no system configuration.
-        let resolvers = [with_gate(builder.clone(), gate.clone()), with_gate(builder, gate.clone())];
+        let builder = local_builder(blackhole.local_addr()?);
+        // Two independent resolvers sharing the actual budget.
+        let resolvers = [
+            with_gate(builder.clone(), gate.clone()),
+            with_gate(builder, gate.clone()),
+        ];
         let mut tasks = Vec::new();
         for i in 0..32 {
             let resolver = resolvers[i % 2].clone();
             tasks.push(tokio::spawn(async move {
-                let _ = resolver.lookup_ipv4(format!("fd-budget-{i}.test."), Duration::from_secs(8)).await;
+                let _ = resolver
+                    .lookup_ipv4(format!("fd-budget-{i}.test."), Duration::from_secs(8))
+                    .await;
             }));
         }
-        let mut ports = BTreeSet::new();
-        let mut buffer = [0; 2048];
-        // First two admitted datagrams from a real bound UDP socket each.
-        // Callers are blackholed and stay pending, leaving zero budget.
-        while ports.len() < 2 {
-            let (_, peer) = tokio::time::timeout(Duration::from_secs(2),
-                blackhole.recv_from(&mut buffer)).await??;
-            ports.insert(peer.port());
-        }
+        // Observe first sends AND retransmissions. Query bytes are unchanged
+        // across datagrams for each record lookup. Unique .test names mean
+        // distinct request bytes distinguish admitted jobs, unlike UDP ports.
+        let observed = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut queries = std::collections::BTreeMap::<Vec<u8>, BTreeSet<u16>>::new();
+            let mut buf = [0; 2048];
+            loop {
+                let (n, peer) = blackhole.recv_from(&mut buf).await?;
+                queries
+                    .entry(buf[..n].to_vec())
+                    .or_default()
+                    .insert(peer.port());
+                assert!(queries.len() <= 2, "queued lookup sent a datagram");
+                if queries.len() == 2 && queries.values().all(|ports| ports.len() >= 2) {
+                    // Consume already queued kernel datagrams without yielding.
+                    while let Ok((n, peer)) = blackhole.try_recv_from(&mut buf) {
+                        queries
+                            .entry(buf[..n].to_vec())
+                            .or_default()
+                            .insert(peer.port());
+                    }
+                    assert_eq!(queries.len(), 2);
+                    let observed: BTreeSet<_> = queries.values().flatten().copied().collect();
+                    return Ok::<_, std::io::Error>(observed);
+                }
+            }
+        })
+        .await??;
         assert_eq!(gate.available_permits(), 0);
+        assert!(observed.len() >= 4 && observed.len() <= 12);
         #[cfg(target_os = "linux")]
-        assert_eq!(owned_udp_ports(&ports)?, 2, "two admitted real sockets");
-        // Current-thread Tokio executor: marking all tasks aborted does not
-        // let waiting tasks start until we yield below.
-        for task in &tasks { task.abort(); }
-        for task in tasks { assert!(task.await.is_err_and(|err| err.is_cancelled())); }
+        {
+            // No executor yield between receive drain and table snapshot.
+            let active = owned_udp_sockets()?;
+            let extra: Vec<_> = active.difference(&baseline).collect();
+            assert!(baseline.is_subset(&active), "baseline sockets changed");
+            let extra_ports: BTreeSet<_> = extra.iter().map(|(port, _)| *port).collect();
+            assert_eq!(
+                extra.len(),
+                extra_ports.len(),
+                "distinct sockets must have distinct ports"
+            );
+            assert_eq!(
+                extra_ports, observed,
+                "all additional owned UDP sockets reached only the test blackhole"
+            );
+        }
+        // Current-thread executor: cancel every queued and admitted lookup
+        // before yielding. This must close every observed socket.
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            assert!(task.await.is_err_and(|err| err.is_cancelled()));
+        }
         assert_eq!(gate.available_permits(), 2);
         #[cfg(target_os = "linux")]
-        assert_eq!(owned_udp_ports(&ports)?, 0, "cancellation closed real sockets");
+        assert_eq!(
+            owned_udp_sockets()?, baseline,
+            "all owned UDP sockets released"
+        );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn outer_timeout_releases_sockets() -> Result<(), Box<dyn std::error::Error>> {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await?;
+        #[cfg(target_os = "linux")]
+        let baseline = owned_udp_sockets()?;
+        let gate = Arc::new(Semaphore::new(1));
+        let resolver = with_gate(local_builder(blackhole.local_addr()?), gate.clone());
+
+        // An outer deadline that expires while queued must never open a socket.
+        let held = gate.clone().acquire_owned().await?;
+        let queued = resolver
+            .lookup_ipv4("fd-budget-queued.test.", Duration::from_millis(50))
+            .await;
+        assert!(matches!(queued, Err(DnsError::Timeout { .. })));
+        assert_eq!(gate.available_permits(), 0);
+        let mut buf = [0; 2048];
+        assert_eq!(
+            blackhole.try_recv_from(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(owned_udp_sockets()?, baseline);
+        drop(held);
+
+        let active_resolver = resolver.clone();
+        let active = tokio::spawn(async move {
+            active_resolver
+                .lookup_ipv4("fd-budget-active.test.", Duration::from_secs(1))
+                .await
+                .map(|_| ())
+        });
+        let (_, _peer) =
+            tokio::time::timeout(Duration::from_secs(1), blackhole.recv_from(&mut buf)).await??;
+        assert_eq!(gate.available_permits(), 0);
+        #[cfg(target_os = "linux")]
+        assert!(
+            owned_udp_sockets()?
+                .iter()
+                .any(|(port, _)| *port == _peer.port())
+        );
+        assert!(matches!(active.await?, Err(DnsError::Timeout { .. })));
+        assert_eq!(gate.available_permits(), 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            owned_udp_sockets()?, baseline,
+            "outer timeout closed all active sockets"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_reopens_and_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await?;
+        #[cfg(target_os = "linux")]
+        let baseline = owned_udp_sockets()?;
+        let gate = Arc::new(Semaphore::new(1));
+        let resolver = with_gate(local_builder(blackhole.local_addr()?), gate.clone());
+        let active_resolver = resolver.clone();
+        let active = tokio::spawn(async move {
+            active_resolver
+                .lookup_ipv4("fd-budget-reset.test.", Duration::from_secs(5))
+                .await
+                .map(|ips| ips.collect::<Vec<_>>())
+        });
+        let mut buf = [0; 2048];
+        let (_, _old_peer) =
+            tokio::time::timeout(Duration::from_secs(1), blackhole.recv_from(&mut buf)).await??;
+        assert_eq!(gate.available_permits(), 0);
+        #[cfg(target_os = "linux")]
+        let old_inode = owned_udp_sockets()?
+            .into_iter()
+            .find(|(port, _)| *port == _old_peer.port())
+            .expect("old socket owned")
+            .1;
+
+        // Outer DnsResolver atomically swaps inner resolver. Its restarted
+        // lookup must share the SAME budget and close the original socket.
+        while blackhole.try_recv_from(&mut buf).is_ok() {}
+        resolver.reset();
+        let (n, new_peer) =
+            tokio::time::timeout(Duration::from_secs(2), blackhole.recv_from(&mut buf)).await??;
+        assert_eq!(gate.available_permits(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            let current = owned_udp_sockets()?;
+            assert!(!current.iter().any(|(_, inode)| inode == &old_inode));
+            assert!(current.iter().any(|(port, _)| *port == new_peer.port()));
+        }
+        blackhole
+            .send_to(&answer_ipv4(&buf[..n]), new_peer)
+            .await?;
+        let result = active.await??;
+        assert_eq!(result, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42))]);
+        assert_eq!(gate.available_permits(), 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            owned_udp_sockets()?, baseline,
+            "reset and successful retry closed all sockets"
+        );
+        Ok(())
+    }
+
     // Local authoritative response: exercise the same delegated builder, UDP
     // transport and real parse path, not a fake Resolver that bypasses them.
     #[tokio::test]
-    async fn default_dns_budget_keeps_real_ipv4_result_and_cache() -> Result<(), Box<dyn std::error::Error>> {
+    async fn positive_result_and_cache() -> Result<(), Box<dyn std::error::Error>> {
         let server = UdpSocket::bind("127.0.0.1:0").await?;
         let addr = server.local_addr()?;
         let gate = Arc::new(Semaphore::new(1));
-        let resolver = with_gate(DnsResolver::builder().disable_fallback()
-            .add_nameserver_config(iroh_dns::dns::NameserverConfig::udp(addr.ip()).with_port(addr.port())),
-            gate.clone());
+        let resolver = with_gate(local_builder(addr), gate.clone());
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let (n, peer) = server.recv_from(&mut buf).await.unwrap();
-            // DNS header, then the uncompressed query name and qtype/qclass.
-            let mut end = 12usize;
-            while end < n && buf[end] != 0 {
-                end += usize::from(buf[end]) + 1;
-            }
-            end += 5;
-            assert!(end <= n);
-            assert_eq!(&buf[end - 4..end], &[0, 1, 0, 1]);
-            let mut reply = vec![buf[0],buf[1],0x81,0x80,0,1,0,1,0,0,0,0];
-            reply.extend_from_slice(&buf[12..end]);
-            reply.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,192,0,2,42]);
+            let reply = answer_ipv4(&buf[..n]);
             server.send_to(&reply, peer).await.unwrap();
         });
-        let expected = vec![IpAddr::V4(Ipv4Addr::new(192,0,2,42))];
+        let expected = vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42))];
         let host = "fd-budget-answer.test.";
-        let result: Vec<_> = resolver.lookup_ipv4(host, Duration::from_secs(2)).await?.collect();
+        let result: Vec<_> = resolver
+            .lookup_ipv4(host, Duration::from_secs(2))
+            .await?
+            .collect();
         assert_eq!(result, expected);
         server_task.await?;
         assert_eq!(gate.available_permits(), 1);
         // The server has exited, so success here proves the normal inner
         // cache still supplies the answer rather than another network query.
-        let cached: Vec<_> = resolver.lookup_ipv4(host, Duration::from_secs(2)).await?.collect();
+        let cached: Vec<_> = resolver
+            .lookup_ipv4(host, Duration::from_secs(2))
+            .await?
+            .collect();
         assert_eq!(cached, expected);
         assert_eq!(gate.available_permits(), 1);
         Ok(())
     }
-
 }
