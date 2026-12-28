@@ -1,4 +1,4 @@
-name: Workspace exact hedge telemetry native CLI artifact
+name: Workspace exact hedge telemetry native CLI artifact (inventory checked)
 on:
   push:
     branches: [test/workspace-renamed-baseline-actual]
@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 50
     env:
       SOURCE_SHA: e70fea6fd63100591169a95aeae28a3c16895215
-      EXPECTED_PARENT: f92c95db8226c38209686434b68627725ae66693
+      EXPECTED_PARENT: 72d9524831084bdd68845d12fe2da21e00dc1c3b
       TOOLCHAIN: 1.101.0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_DEV_STRIP: symbols
@@ -58,8 +58,38 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/native-cli-target"
           test ! -e "$CARGO_TARGET_DIR"
           cargo +"$TOOLCHAIN" build --locked -p nexus-cli --bin nexus --target x86_64-unknown-linux-gnu
-          NEXUS_DIAG_DELIVERY_ATTEMPTS=1 cargo +"$TOOLCHAIN" test --locked -p nexus-cli --lib --target x86_64-unknown-linux-gnu drive_delivery::tests:: 2>&1 | tee "$RUNNER_TEMP/delivery-tests.log"
-          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/delivery-tests.log"
+          FILTER=drive::delivery::tests::
+          cargo +"$TOOLCHAIN" test --locked -p nexus-cli --lib --target x86_64-unknown-linux-gnu "$FILTER" -- --list 2>&1 | tee "$RUNNER_TEMP/delivery-tests.list"
+          NEXUS_DIAG_DELIVERY_ATTEMPTS=1 cargo +"$TOOLCHAIN" test --locked -p nexus-cli --lib --target x86_64-unknown-linux-gnu "$FILTER" -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/delivery-tests.log"
+          python3 -B - <<'PY'
+          import os, pathlib, re
+          prefix = "drive::delivery::tests::"
+          names = {
+              "verified_private_publication_is_single_use_and_fail_closed",
+              "bound_http_namespace_fixture",
+              "bound_directory_delivery_fixture",
+              "racing_is_opt_in_small_http_only_and_deduplicated",
+              "race_requires_verified_success_and_drops_loser",
+              "steady_progress_avoids_duplicate_body",
+              "blocked_or_stalled_source_starts_one_bounded_hedge",
+              "first_failure_does_not_wait_for_hedge_timer",
+              "source_budget_scales_but_is_bounded",
+              "private_job_lock_is_exclusive_and_released",
+              "private_wire_retry_classification_is_fail_closed",
+              "private_retries_transport_but_not_integrity_and_respects_budget",
+              "checked_attempt_classifies_timeout_transport_and_integrity",
+          }
+          expected = {prefix+n for n in names}
+          ignored = {prefix+"bound_http_namespace_fixture", prefix+"bound_directory_delivery_fixture"}
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          listed = re.findall(r"^(drive::delivery::tests::[^\s:]+): test$", (temp/"delivery-tests.list").read_text(), re.M)
+          assert len(listed)==len(expected) and set(listed)==expected, (listed, sorted(expected))
+          log = (temp/"delivery-tests.log").read_text()
+          actual = re.findall(r"^test (drive::delivery::tests::[^\s:]+) \.\.\. (ok|ignored)(?:, .*)?$", log, re.M)
+          assert len(actual)==len(expected) and dict(actual)=={n:("ignored" if n in ignored else "ok") for n in expected}, actual
+          assert re.search(r"^test result: ok\. 11 passed; 0 failed; 2 ignored;", log, re.M)
+          print("HEDGE_TELEMETRY_TARGETED_INVENTORY_13_PASS_11_IGNORED_2")
+          PY
           echo HEDGE_TELEMETRY_TARGETED_TESTS_PASS
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain)"
