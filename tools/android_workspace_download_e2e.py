@@ -256,9 +256,10 @@ def check_ui(device, ws, pin, expected_hash, relay):
     assert device.adb("shell", f"test ! -e {bad_job}/content && echo absent") == "absent"
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
 
-    # Inject only the durable future-mode request, not a source transfer.
-    # The same file is known retrievable via Cat, so any silent downgrade
-    # would publish content and this real Activity acceptance would fail.
+    # Inject only a durable registered request from the old process. Its
+    # terminal state and network grant are not persisted. This exact source is
+    # already revoked; the same file is retrievable via Cat, so downgrade or
+    # auto-resume would publish and fail the independent disk checks.
     registered_job = str(uuid.uuid4())
     registered_record = (f"version=2\nmode=registered-source\nnetwork=legacy\n"
                          f"path={ws}:/nested/payload.bin\ncommit={pin}\njob={registered_job}\n"
@@ -266,14 +267,25 @@ def check_ui(device, ws, pin, expected_hash, relay):
     device.shell("am", "force-stop", APP)
     device.adb("shell", f"printf %s {shlex.quote(registered_record)} > {request_record}")
     force_stop_reconnect()
-    wait_for("registered-source job restored",
+    wait_for("registered-source request restored with unknown result",
              lambda: field_text(device, "workspace_download_job") == registered_job
-             and field_text(device, "workspace_download_state") == "下载失败", timeout=35)
-    device.wait_tap("resume explicit source job", lambda item: item == "workspace_download_resume")
-    wait_for("unavailable source path fails closed without Cat",
-             lambda: "不会回退到 Workspace" in field_text(device, "workspace_download_detail"), timeout=35)
+             and field_text(device, "workspace_download_state") == "上次任务状态待确认"
+             and field_text(device, "workspace_download_source_id") == source_id, timeout=35)
+    tree = device.ui()
+    assert tree is not None
+    assert not any(n.get("content-desc") == "workspace_download_resume" for n in tree.iter("node")), "registered resume must not be offered"
     assert device.adb("shell", f"test ! -e {DATA}/downloads/{registered_job}/content && echo absent") == "absent"
-    assert "mode=registered-source" in device.shell("cat", request_record)
+    download_inventory = device.shell("ls", "-A", f"{DATA}/downloads")
+    # Explicitly request a fresh confirmation. The revoked descriptor must
+    # fail preparation, not launch either transport or persist a new task.
+    device.wait_tap("prepare revoked registered source", lambda item: item == "workspace_download_registered_start")
+    wait_for("revoked source denied before network choice without Cat",
+             lambda: "不会回退到 Workspace" in field_text(device, "workspace_download_detail"), timeout=60)
+    assert field_text(device, "workspace_download_job") == registered_job
+    assert field_text(device, "workspace_download_state") == "上次任务状态待确认"
+    assert device.adb("shell", f"test ! -e {DATA}/downloads/{registered_job}/content && echo absent") == "absent"
+    assert device.shell("cat", request_record).strip() == registered_record.strip()
+    assert device.shell("ls", "-A", f"{DATA}/downloads") == download_inventory
     assert_file(device, file_job + "/content/payload.bin", expected_hash)
 
 
