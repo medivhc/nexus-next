@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,18 +36,20 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 812be4b51d1a52e5d265853c8477fba692534249
-          test "$(git rev-parse HEAD^2)" = c5f851154a6f0c5d7db5bf3a49b569ffd3d47234
-          test "$(git rev-parse HEAD^2^{tree})" = e0f50f5f67aef66c7c5bb437e82870f701f44c40
-          test "$(git rev-parse HEAD:crates/nexus-mesh/src/relay.rs)" = ee99cb1dbb706576a3dd62fe7b0cdf7c2d7fb0f3
-          test "$(git rev-parse HEAD:crates/nexus-mesh/tests/relay_budget_bench.rs)" = 8af5cfbb8e700e04c375f13c875b503470c48ec8
+          test "$(git rev-parse HEAD^)" = 89aa0defbba95ccea3f5562f622780352c84e002
+          test "$(git rev-parse HEAD~1^{tree})" = 4887b1ef3c7eff1d58f016f3f386d7e3ac77279b
+          test "$(git rev-parse HEAD~1^2)" = 78932fba46880e1713e4bf218260ee83ba224d97
+          test "$(git rev-parse HEAD~1^2^{tree})" = ab9d70dfe98568d067d949ecefaade5b02dfc13c
+          test "$(git diff --name-only HEAD~1^2 HEAD | sort | tr '\n' ' ')" = ".github/workflows/pr392-relay-budget.yml crates/nexus-mesh/tests/relay_budget_bench.rs "
+          test "$(git rev-parse HEAD:crates/nexus-mesh/src/relay.rs)" = 2bc427fdf67fa935c9bac211fd1f916b594b8a26
+          test "$(git rev-parse HEAD:crates/nexus-mesh/tests/relay_budget_bench.rs)" = ec02aa277a9ff42f5b6d8082abab7d97f4036f51
           mkdir "$RUNNER_TEMP/relay-receipts"
           git fetch --no-tags --depth=1 origin ec42b9fad85dabbdfaa388f491940ae821df113b 2>&1 | tee "$RUNNER_TEMP/relay-receipts/baseline-fetch.log"
           test "$(git rev-parse FETCH_HEAD)" = ec42b9fad85dabbdfaa388f491940ae821df113b
           git worktree add --detach "$RUNNER_TEMP/relay-baseline" ec42b9fad85dabbdfaa388f491940ae821df113b
           test "$(git -C "$RUNNER_TEMP/relay-baseline" rev-parse HEAD^{tree})" = 813388880fa52563958618c28798ff1b4a1996b4
           cp crates/nexus-mesh/tests/relay_budget_bench.rs "$RUNNER_TEMP/relay-baseline/crates/nexus-mesh/tests/"
-          test "$(git hash-object "$RUNNER_TEMP/relay-baseline/crates/nexus-mesh/tests/relay_budget_bench.rs")" = 8af5cfbb8e700e04c375f13c875b503470c48ec8
+          test "$(git hash-object "$RUNNER_TEMP/relay-baseline/crates/nexus-mesh/tests/relay_budget_bench.rs")" = ec02aa277a9ff42f5b6d8082abab7d97f4036f51
       - name: Actual formatting and lint checks
         run: |
           set +e
@@ -59,6 +61,8 @@ jobs:
           echo "$?" >"$receipts/base-fmt.status"
           cargo clippy --locked -p nexus-mesh -p nexus-mesh-core --all-targets -- -D warnings >"$receipts/clippy.log" 2>&1
           echo "$?" >"$receipts/clippy.status"
+          rustfmt --edition 2021 --check crates/nexus-mesh/src/relay.rs crates/nexus-mesh/tests/relay_budget_bench.rs >"$receipts/changed-fmt.log" 2>&1
+          echo "$?" >"$receipts/changed-fmt.status"
           cat "$receipts/"*.status
           cat "$receipts/candidate-fmt.log"
           tail -100 "$receipts/clippy.log"
@@ -74,9 +78,30 @@ jobs:
       - name: Measure paced localhost traffic on two exact trees
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/relay-target"
-          (cd "$RUNNER_TEMP/relay-baseline"; cargo test --locked -p nexus-mesh --test relay_budget_bench -- --nocapture --test-threads=1) | tee "$RUNNER_TEMP/relay-receipts/base.log"
-          cargo test --locked -p nexus-mesh --test relay_budget_bench -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/relay-receipts/candidate.log"
+          run_arm() (
+            set -euo pipefail
+            arm="$1"
+            cd "$2"
+            root="$(pwd -P)"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/relay-target-$arm"
+            export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+            test ! -e "$CARGO_TARGET_DIR"
+            cargo metadata --locked --no-deps --format-version=1 >"$RUNNER_TEMP/relay-receipts/$arm-metadata.json"
+            python3 -B - "$root" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/relay-receipts/$arm-metadata.json" <<'PY'
+          import json,sys
+          from pathlib import Path
+          root,target,meta=map(Path,sys.argv[1:])
+          m=json.loads(meta.read_text())
+          assert Path(m["workspace_root"]).resolve()==root
+          assert Path(m["target_directory"]).resolve()==target
+          for name in ("nexus-mesh","nexus-mesh-core"):
+              rows=[p for p in m["packages"] if p["name"]==name]
+              assert len(rows)==1 and Path(rows[0]["manifest_path"]).resolve()==root/"crates"/name/"Cargo.toml"
+          PY
+            cargo test --locked --manifest-path "$root/Cargo.toml" -p nexus-mesh --test relay_budget_bench -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relay-receipts/$arm.log"
+          )
+          run_arm base "$RUNNER_TEMP/relay-baseline"
+          run_arm candidate "$GITHUB_WORKSPACE"
       - name: Compare actual repeated paced observations, fail closed
         run: |
           set -euo pipefail
@@ -95,7 +120,7 @@ jobs:
                   r["loss"]=1-r["received"]/r["total"]
                   r["delivered_mbps"]=r["received"]*1200*8/1_000_000/max(r["send_secs"],r["receive_secs"])
               arms[arm]=rows
-          status={k:int((root/(k+".status")).read_text()) for k in ("base-fmt","candidate-fmt","clippy")}
+          status={k:int((root/(k+".status")).read_text()) for k in ("base-fmt","candidate-fmt","changed-fmt","clippy")}
           pairs=[]
           for b in arms["base"]:
               c=next(r for r in arms["candidate"] if (r["target_mbps"],r["repetition"])==(b["target_mbps"],b["repetition"]))
@@ -107,7 +132,7 @@ jobs:
           (root/"summary.json").write_text(json.dumps(report,indent=2))
           print(json.dumps(report))
           assert passed,"localhost traffic invalid or regressed"
-          assert status["candidate-fmt"]==0 and status["clippy"]==0,"format or lint failed"
+          assert status["candidate-fmt"]==0 and status["changed-fmt"]==0 and status["clippy"]==0,"format or lint failed"
           PY
       - uses: actions/upload-artifact@v4
         if: always()
