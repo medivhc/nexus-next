@@ -110,44 +110,73 @@ def timing_summary(html, rows, wall):
     allowed = collections.defaultdict(set)
     for row in rows:
         allowed[row["package_label"]].add(row["target"]["name"])
-    fields = ("i", "name", "version", "mode", "target", "start", "duration", "rmeta_time",
-              "unlocked_units", "unlocked_rmeta_units")
-    units = []
-    for index, item in enumerate(data):
-        need(type(item) is dict and set(item) == set(fields), "unsupported Cargo timing unit shape")
-        need(type(item["i"]) is int and item["i"] == index, "wrong unit index")
+    # Exact rust-lang/rust 1.101.0 gitlink Cargo 6b5fa479... exports
+    # features, sparse indices, unblocked_* and optional section timings.
+    fields = {"i", "name", "version", "mode", "target", "features", "start",
+              "duration", "unblocked_units", "unblocked_rmeta_units", "sections"}
+    units = {}
+    for item in data:
+        need(type(item) is dict and set(item) in (fields, fields | {"peak_memory"}),
+             "unsupported Cargo timing unit shape")
+        index = item["i"]
+        need(type(index) is int and 0 <= index < MAX_UNITS * 16 and index not in units, "wrong unit index")
         name, version, mode, raw = (item[k] for k in ("name", "version", "mode", "target"))
         need(name in allowed and token(name) and token(version) and token(mode), "unknown package/label")
         need(type(raw) is str and len(raw) <= 512, "bad target label")
-        # Match only source-derived names. Never copy raw target text. Hash if ambiguous.
+        # Match only source-derived names. Never copy raw target text.
         quoted = re.findall(r'[\x60"]([A-Za-z0-9_.+-]+)[\x60"]', raw)
         matches = sorted(set(quoted) & allowed[name])
         label = matches[0] if len(matches) == 1 else None
+        features = item["features"]
+        need(type(features) is list and len(features) <= 256 and all(
+            type(f) is str and 0 < len(f) <= 200 for f in features), "bad features")
         start, duration = seconds(item["start"]), seconds(item["duration"])
-        rmeta = None if item["rmeta_time"] is None else seconds(item["rmeta_time"])
-        need(rmeta is None or rmeta <= duration + 0.011, "bad rmeta timing")
         need(start + duration <= wall + 2.0, "timing exceeds command")
+        peak_mem = item.get("peak_memory")
+        need(peak_mem is None or type(peak_mem) is int and 0 <= peak_mem < 2**64, "bad peak memory")
+        sections = item["sections"]
+        normalized_sections = []
+        frontend = None
+        # Cargo report::compute_concurrency uses frontend end for metadata
+        # unblocks; if absent it uses the unit duration. Stable --timings
+        # generally lacks distinct link sections; never claim they were measured.
+        if sections is not None:
+            need(type(sections) is list and 0 < len(sections) <= 128, "bad sections")
+            for row in sections:
+                need(type(row) is list and len(row) == 2 and type(row[0]) is str
+                     and len(row[0]) <= 128 and type(row[1]) is dict
+                     and set(row[1]) == {"start","end"}, "bad section shape")
+                section_name = row[0] if row[0] in ("frontend","codegen","link","other") else None
+                begin, end = seconds(row[1]["start"]), seconds(row[1]["end"])
+                need(begin <= end + 0.011 and end <= duration + 0.021, "bad section timing")
+                if section_name == "frontend":
+                    need(frontend is None, "ambiguous frontend")
+                    frontend = end
+                normalized_sections.append({"section":section_name,
+                    "section_name_sha256":digest(row[0].encode()),"start_s":begin,"end_s":end})
         edges = []
-        for key, release in (("unlocked_units", duration), ("unlocked_rmeta_units", rmeta)):
+        for key, release in (("unblocked_units", duration),
+                             ("unblocked_rmeta_units", duration if frontend is None else frontend)):
             indices = item[key]
             need(type(indices) is list and len(indices) <= len(data) and all(
-                type(x) is int and 0 <= x < len(data) and x != index for x in indices)
-                and len(set(indices)) == len(indices), "bad unlocked unit")
-            need(not indices or release is not None, "missing unlock release")
+                type(x) is int and 0 <= x < MAX_UNITS * 16 and x != index for x in indices)
+                and len(set(indices)) == len(indices), "bad unblocked unit")
             edges.extend((j, release) for j in indices)
-        units.append({"i": index, "package": name, "version": version, "mode": mode, "target": label,
-                      "target_label_sha256": digest(raw.encode()), "start_s": start, "duration_s": duration,
-                      "rmeta_s": rmeta, "edges": edges})
-    # Report observed unlock-chain lower bound, not full Cargo DAG. Edge release
-    # may be metadata-time rather than finish-time. Rounded starts tolerate 20ms.
-    incoming = [0] * len(units)
-    for u in units:
+        units[index] = {"i": index, "package": name, "version": version, "mode": mode, "target": label,
+                        "target_label_sha256": digest(raw.encode()), "start_s": start, "duration_s": duration,
+                        "features_sha256": digest(json.dumps(sorted(features),separators=(",",":")).encode()),
+                        "frontend_s":frontend,"sections":normalized_sections,"peak_memory_bytes":peak_mem,"edges":edges}
+    # Cargo drops fresh/nonstarted units from HTML but preserves indices.
+    # Report observed unlock-chain lower bound, not full Cargo DAG.
+    incoming = {i: 0 for i in units}
+    for u in units.values():
         for j, release in u["edges"]:
-            need(units[j]["start_s"] >= u["start_s"] + release - 0.021, "unlock chronology mismatch")
+            need(j in units, "unblocked unit missing")
+            need(units[j]["start_s"] >= u["start_s"] + release - 0.031, "unlock chronology mismatch")
             incoming[j] += 1
-    queue = collections.deque(i for i, n in enumerate(incoming) if n == 0)
-    best = [0.0]*len(units)
-    previous = [None]*len(units)
+    queue = collections.deque(i for i, n in incoming.items() if n == 0)
+    best = dict.fromkeys(units, 0.0)
+    previous = dict.fromkeys(units)
     visited = 0
     while queue:
         i = queue.popleft()
@@ -160,16 +189,17 @@ def timing_summary(html, rows, wall):
             if incoming[j] == 0:
                 queue.append(j)
     need(visited == len(units), "unlock graph cycle")
-    end = max(range(len(units)), key=lambda i: best[i]+units[i]["duration_s"])
+    end = max(units, key=lambda i: best[i]+units[i]["duration_s"])
     bound = best[end] + units[end]["duration_s"]
     chain = []
     while end is not None:
         chain.append(end)
         end = previous[end]
     package = collections.defaultdict(lambda: [0, 0.0])
-    for u in units:
+    for u in units.values():
         package[u["package"]][0] += 1
         package[u["package"]][1] += u["duration_s"]
+    units = list(units.values())
     # Cargo's concurrency records are more informative than derived CPU labels;
     # count actual active/waiting/inactive units, not CPU utilisation.
     concurrency = array_assignment(html, "CONCURRENCY_DATA")
@@ -193,26 +223,33 @@ def timing_summary(html, rows, wall):
             "units": units}
 
 
-def run(name, dest):
+def run(name, dest, state):
     import ci_cargo_evidence as evidence
     root = Path.cwd().resolve()
     timing = root/"target/cargo-timings/cargo-timing.html"
     need(not timing.exists() and not timing.is_symlink(), "stale Cargo timings file")
+    state["phase"] = "cargo_observation"
     original = evidence.instrument
     # Observe one original invocation only. The receipt's command identity is
     # original; observation flags are explicitly recorded separately.
     actual = original(COMMANDS[name]) + ["--timings"]
     evidence.instrument = lambda args: actual if args == COMMANDS[name] else original(args)
     sidecar = dest.with_suffix(".cargo.json")
-    rc = evidence.run(COMMANDS[name], sidecar, hosted_safe_output=True)
-    evidence.instrument = original
+    try:
+        rc = evidence.run(COMMANDS[name], sidecar, hosted_safe_output=True)
+    finally:
+        evidence.instrument = original
+    state["cargo_exit"] = rc
     need(rc == 0, "original build failed")
+    state["phase"] = "cargo_receipt"
     report = value(sidecar.read_text())
     rows = checked_report(report, name)
+    state["phase"] = "timing_file"
     need(timing.is_file() and not timing.is_symlink() and timing.stat().st_size <= MAX_BYTES,
          "missing fresh timing HTML")
     raw = timing.read_bytes()
     start = time.monotonic()
+    state["phase"] = "timing_parser"
     summary = timing_summary(raw.decode(), rows, seconds(report["instrumented_command_wall_s"]))
     summary.update(schema=1, diagnostic_only=True, reuse_authorized=False,
                    original_inventory_match=True, original_inventory_count=len(rows),
@@ -221,6 +258,7 @@ def run(name, dest):
                    artifact_capture_s=report["artifact_capture_s"],
                    normalization_s=round(time.monotonic()-start, 3),
                    exe_count=sum(bool(row["executable"]) for row in rows))
+    state["phase"] = "write_receipt"
     with dest.open("x") as out:
         json.dump(summary, out, sort_keys=True)
     # Remove only the current alias, not the timestamped Cargo copy, so the
@@ -229,13 +267,76 @@ def run(name, dest):
     print("CARGO_TIMING_DIAGNOSTIC_PASS", name, summary["unit_count"], summary["command_wall_s"])
 
 
+# Only these static validator categories may appear in the failure receipt.
+SAFE_REASONS = ["ambiguous frontend","bad concurrency","bad features","bad peak memory","bad section shape","bad section timing","bad sections","bad target label","bad timing array","bad timing number","bad unblocked unit","baseline identity mismatch","duplicate JSON key","empty concurrency trace","empty timing observations","historical inventory differs","incomplete original evidence","missing fresh timing HTML","missing/ambiguous timing array","nonfinite JSON","original build failed","stale Cargo timings file","timing exceeds command","timing report too big","unblocked unit missing","unknown command","unknown package/label","unlock chronology mismatch","unlock graph cycle","unsupported Cargo timing unit shape","unsupported concurrency row","untrusted report","wrong original command","wrong unit index"]
+
+def failure(name, dest, state, exc):
+    reason = str(exc) if type(exc) is ValueError and str(exc) in SAFE_REASONS else type(exc).__name__
+    # Never print arbitrary exception strings, raw environment, paths, HTML or
+    # compiler frames. Only bounded normalized receipt facts are recoverable.
+    info = dict(schema=2, diagnostic_only=True, reuse_authorized=False, status="UNAVAILABLE",
+                command=name, phase=state.get("phase","setup"), reason=reason)
+    if type(state.get("cargo_exit")) is int:
+        info["cargo_exit"] = state["cargo_exit"]
+    p = dest.with_suffix(".cargo.json")
+    timing = Path.cwd()/"target/cargo-timings/cargo-timing.html"
+    try:
+        if p.is_file() and not p.is_symlink() and p.stat().st_size <= MAX_BYTES:
+            raw = p.read_bytes()
+            r = value(raw.decode())
+            info["cargo_receipt_sha256"] = digest(raw)
+            if type(r) is dict:
+                for k in ("complete_observation","build_finished","source_identity_unchanged","source_clean_after"):
+                    if type(r.get(k)) is bool:
+                        info[k] = r[k]
+                for k in ("artifact_count","fresh_count","nonfresh_count"):
+                    if type(r.get(k)) is int and 0 <= r[k] <= MAX_UNITS:
+                        info[k]=r[k]
+                rows = r.get("artifacts")
+                if type(rows) is list and len(rows) <= MAX_UNITS:
+                    info["observed_inventory_count"] = len(rows)
+                    info["observed_inventory_sha256"] = inv_digest(rows)
+                allowed_errors={"malformed_protocol_frame","invalid_protocol","invalid_build_finished",
+                    "invalid_artifact","artifact_limit","invalid_compiler_message","missing_build_finished",
+                    "empty_inventory","source_dirty_before","input_identity_unavailable",
+                    "source_dirty_after","source_identity_changed_or_unavailable","post_source_identity_unavailable"}
+                errors=r.get("errors")
+                if type(errors) is list and all(type(e) is str for e in errors):
+                    info["collector_error_categories"] = sorted(set(errors) & allowed_errors)
+                    info["unknown_collector_error_count"] = len(set(errors)-allowed_errors)
+    except (ValueError, KeyError, TypeError, OSError, RecursionError):
+        info["cargo_receipt_unreadable"] = True
+    try:
+        if timing.is_file() and not timing.is_symlink() and timing.stat().st_size <= MAX_BYTES:
+            raw = timing.read_bytes()
+            info["timing_html_bytes"] = len(raw)
+            info["timing_html_sha256"] = digest(raw)
+            units = array_assignment(raw.decode(), "UNIT_DATA")
+            info["timing_unit_count"] = len(units)
+            allowed_fields={"i","name","version","mode","target","features","start","duration",
+                "unblocked_units","unblocked_rmeta_units","sections","peak_memory",
+                "rmeta_time","unlocked_units","unlocked_rmeta_units"}
+            if units and type(units[0]) is dict:
+                info["first_unit_known_fields"] = sorted(set(units[0]) & allowed_fields)
+                info["first_unit_unknown_field_count"] = len(set(units[0])-allowed_fields)
+    except (ValueError, KeyError, TypeError, OSError, RecursionError):
+        info["timing_report_unreadable"] = True
+    try:
+        with dest.with_suffix(".failure.json").open("x") as out:
+            json.dump(info,out,sort_keys=True)
+    except OSError:
+        pass
+    print("CARGO_TIMING_DIAGNOSTIC_UNAVAILABLE",json.dumps(info,sort_keys=True),file=sys.stderr)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("name", choices=tuple(COMMANDS))
     p.add_argument("dest", type=Path)
     a = p.parse_args()
+    state = {}
     try:
-        run(a.name, a.dest)
-    except (ValueError, OSError, KeyError, TypeError, RecursionError):
-        print("CARGO_TIMING_DIAGNOSTIC_UNAVAILABLE", a.name, file=sys.stderr)
+        run(a.name, a.dest, state)
+    except (ValueError, OSError, KeyError, TypeError, RecursionError, RuntimeError) as exc:
+        failure(a.name, a.dest, state, exc)
         sys.exit(1)
