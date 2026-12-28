@@ -12,7 +12,16 @@ FULL={"scenarios":{"node_reports_itself::sim":"ok","node_reports_itself::real":"
 PINS={"scenarios":"2ffa46cef175f6dbbafe66d1cfb7460ef2818e61","agent":"fd7bd5daa34e7b8f135f3674c4b2b5c9bc2dc704","anchor":"dd1d90c14f72c366296a39bc478e247a3db679d9","proxy":"02d33d51421d7d959af8e87ac84c1f1ae1782446","fullnode":"42d9677b30fd5216f507d77c7fc74bc2f5695633","drive_sync":"4535ea6170c3e3b871c93be64b15fc93ce9ab851","drive_prefetch":"13b8ab37e3e9b0dbd9124cdc7a800b7a445ba447","recover":"940b82d1406fe19bf77c7063c58e5860b2dd5fd7","mcp":"4cb9c6281ac354062368682f8c1e0a8088801c07","session_restart":"e9b38e0c4f1eab21016ff4507155664ae9ba4b12","open":"0369dfaa7dd04a843d458af59abc4c12a91dbb11","vault":"00420e05323cf2bbe0f765654065e2b5c571396a","web_service":"ece5fc6560915fe3d8b0e3ef37381706a00d64cd","network_runtime":"1bb1a66177c01cf052523988cd8a0da694aa0b4f","n6_http_rewrite":"a71d07445879f3cb3097fbf68691df68e88062a9","web_approval":"5438447dca28106955e932b6d81520d2fdb222e3","exit_policy":"b6aeb437d744e696464bc7fe9d1b2fbf42317a67"}
 OTHER_PINS={"tools/ci.sh":"6b175892c9dddfb6921e9723bad2073ccdc4bda3","tools/ci_shards.py":"aa16f8499ab180e12cbe7863f67c2606660ebff0","crates/nexus-testkit/src/lib.rs":"e2b67515606a33e7d861af745f69225415db8aeb","crates/nexus-testkit/tests/network_runtime.rs":"78273e62481fbbc48c532f48e0ec08610177b35e","crates/nexus-testkit/tests/n3_dns_runtime.rs":"c9f355b8aa1fea150fc7f822083e5edcfe0ec3c2","Cargo.toml":"125c931b46e6d5be4625cccb54767893d19b7fd5","Cargo.lock":"8b0d873b3ba74fee503f437bafde1611eea2d7aa","tools/ci_grouped_workspace.py":"87e4cf05db33cdcafc9e99bd71ef6d6cb08e42cf"}
 MANIFEST_PIN="7551f756ea7ec3e8a21a43e5daae46e7b9355a72"
-KEEP={"network_runtime"}
+# Actual default-member metadata run 52387975430/162044991107.
+DEFAULT_MEMBERS=["nexus-android","nexus-cli","nexus-core-proto","nexus-dataplane","nexus-drive-core","nexus-fabric","nexus-fabric-iroh","nexus-fabric-sim","nexus-mesh","nexus-mesh-core","nexus-mobile-core","nexus-net-core","nexus-proxy","nexus-proxy-core","nexus-runtime","nexus-sys","nexus-sys-real","nexus-sys-sim","nexus-term-proto","nexus-testkit","nexus-web","nexus-web-core","nexus-web-ssh","nexus-wire"]
+EXTERNAL={"nexus-core-proto/anchor":{"rosters_saved_before_anchors_still_load_and_verify":"ok","the_anchor_is_covered_by_the_signature":"ok","anchors_must_be_https_except_on_this_machine":"ok"},"nexus-net-core/proxy":{"the_first_byte_tells_socks5_from_http":"ok","socks5_greeting_and_connect":"ok","http_proxy_requests":"ok","internal_names_go_to_services_and_rules_decide_the_rest":"ok","parsers_never_panic":"ok","cidr_matches_by_prefix":"ok"},"nexus-net-core/network_runtime":{"domain_exact_does_not_match_subdomains":"ok","audit_detects_shadowed_duplicate_and_invalid_rules":"ok","clash_import_parses_supported_subset_and_reports_skipped":"ok","clash_import_never_silently_downgrades_unmapped_proxy_to_direct":"ok","app_policy_always_includes_self_and_sanitizes":"ok","power_policy_defaults_to_balanced_without_cellular_keepalive":"ok","status_poll_and_busy_backoff_follow_power_mode":"ok","target_parse_rejects_invalid_hosts_and_zero_port":"ok","audit_rules_flags_overbroad_and_loopback_reject_is_protected":"ok","probe_failure_backoff_starts_at_15s_doubles_and_caps_at_5min":"ok","transit_auto_tick_follows_power_mode_and_desktop_stays_5s":"ok"},"nexus-net-core/n6_http_rewrite":{"map_local_returns_mock_without_touching_unmatched_hosts":"ok","redirect_target_and_header_modification_rewrite_correctly":"ok","fault_inject_and_body_size_budget_are_enforced":"ok"},"nexus-testkit/network_runtime":{"exit_datagram_forwards_udp_rejects_loopback_and_never_falls_back_to_direct":"ok"}}
+OTHER_PINS.update({
+ "crates/nexus-core-proto/tests/anchor.rs":"9635b74054480edd3c10981c3ece01df49013c49",
+ "crates/nexus-net-core/tests/proxy.rs":"ac2450440c69804737c1dedb14fa49048d0edc19",
+ "crates/nexus-net-core/tests/network_runtime.rs":"98e3c13f11573850daeb0646267089084aa78531",
+ "crates/nexus-net-core/tests/n6_http_rewrite.rs":"7e3b698197bc6be2ed3b7e428df65d058443550c",
+})
+KEEP={"anchor","proxy","network_runtime","n6_http_rewrite"}
 AGGREGATE=[n for n in ORIGINAL if n not in KEEP]
 RESIDUAL=core.RESIDUAL
 need=core.need
@@ -42,11 +51,13 @@ def checked_run(exe,filters,full,expect,env,cwd):
     need(p.returncode==0,"original test invocation failed")
     return parse_results(p.stdout,expect,len(full))
 def selftest():
-    need(len(ORIGINAL)==17 and len(AGGREGATE)==16,"target inventory")
+    need(len(ORIGINAL)==17 and len(AGGREGATE)==13,"target inventory")
     full=sum(len(v) for v in FULL.values())
     sim=sum(len(selected(v)) for v in FULL.values())
     i=sum(len(ignored(selected(v))) for v in FULL.values())
     need((full,sim,i)==(183,92,18),"source inventory constants")
+    need(len(EXTERNAL)==5 and sum(len(v) for v in EXTERNAL.values())==24 and all(not selected(v) for v in EXTERNAL.values()),"external zero-filter inventory")
+    need(set(n.split("/")[1] for n in EXTERNAL)==KEEP,"duplicate-name retain inventory")
     want={"a::sim":"ok","b::sim":"ignored"}
     good="test a::sim ... ok\ntest b::sim ... ignored, reason\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out;"
     need(parse_results(good,want,4)==want,"parser")
@@ -67,31 +78,72 @@ def selftest():
         try:validate_pair_results(one,mutant,one["results"])
         except ValueError:continue
         raise ValueError("bad receipt pair accepted")
+    # Recreate the actual metadata schema (not success evidence) and mutate identities.
+    import contextlib,io
+    raw={"workspace_default_members":DEFAULT_MEMBERS[:],"packages":[]}
+    for pkg in DEFAULT_MEMBERS:
+        targets=(ORIGINAL+[GROUP] if pkg=="nexus-cli" else [n.split("/")[1] for n in EXTERNAL if n.startswith(pkg+"/")])
+        raw["packages"].append({"id":pkg,"name":pkg,"version":"0.6.13","manifest_path":str(ROOT/"crates"/pkg/"Cargo.toml"),
+          "targets":[{"kind":["test"],"name":n,"src_path":str(ROOT/"crates"/pkg/("ci/grouped_l2_a.rs" if n==GROUP else "tests/"+n+".rs"))} for n in targets]})
+    with contextlib.redirect_stdout(io.StringIO()):
+        need(len(metadata_inventory(raw)[-1])==23,"metadata inventory fixture")
+        for edit in ("missing","extra","feature","duplicate","default"):
+            bad=copy.deepcopy(raw)
+            net=next(p for p in bad["packages"] if p["id"]=="nexus-net-core")
+            if edit=="missing":net["targets"].pop()
+            if edit=="extra":net["targets"].append({"kind":["test"],"name":"agent","src_path":str(ROOT/"crates/nexus-net-core/tests/agent.rs")})
+            if edit=="feature":net["targets"][0]["required-features"]=["unexpected"]
+            if edit=="duplicate":net["targets"].append(copy.deepcopy(net["targets"][0]))
+            if edit=="default":bad["workspace_default_members"].remove("nexus-net-core")
+            try:metadata_inventory(bad)
+            except ValueError:continue
+            raise ValueError("bad metadata accepted")
+    zero={n+"/first":{} for n in EXTERNAL}
+    pair={"results":zero,"residual_results":one["residual_results"]}
+    bad=copy.deepcopy(pair);bad["results"].pop("nexus-core-proto/anchor/first")
+    try:validate_pair_results(pair,bad,zero)
+    except ValueError:pass
+    else:raise ValueError("missing zero-selection invocation accepted")
     core.selftest()
     print("L2_A_INVENTORY_SELFTEST_PASS")
 
-def metadata():
-    raw=json.loads(capture(["cargo","metadata","--locked","--offline","--no-deps","--format-version","1"]))
+def metadata_inventory(raw):
     default=set(raw["workspace_default_members"])
     packages={p["id"]:p for p in raw["packages"] if p["id"] in default}
     byname={p["name"]:p["id"] for p in packages.values()}
-    need(len(byname)==len(packages) and {"nexus-cli","nexus-testkit"}<=set(byname),"default package identity")
+    print("L2_A_DEFAULT_MEMBER_DIFF "+json.dumps({"missing":sorted(set(DEFAULT_MEMBERS)-set(byname)),"extra":sorted(set(byname)-set(DEFAULT_MEMBERS))}))
+    need(len(byname)==len(packages)==len(default) and set(byname)==set(DEFAULT_MEMBERS),"default package identity")
+    ids={pid:p["name"] for pid,p in packages.items()}
     cli,kit=byname["nexus-cli"],byname["nexus-testkit"]
-    found={(p["id"],t["name"]) for p in packages.values() for t in p["targets"] if t["kind"]==["test"] and t["name"] in ORIGINAL+[GROUP]}
-    expected={(cli,n) for n in ORIGINAL+[GROUP]}|{(kit,"network_runtime")}
-    need(found==expected,"original default-member target selection changed")
-    return cli,kit,sorted(found)
+    rows={}
+    for p in packages.values():
+        for t in p["targets"]:
+            if t["kind"]!=["test"] or t["name"] not in ORIGINAL+[GROUP]:continue
+            package=p["name"];n=t["name"];key=(p["id"],n)
+            manifest=str(Path(p["manifest_path"]).resolve().relative_to(ROOT))
+            src=str(Path(t["src_path"]).resolve().relative_to(ROOT))
+            expected_src=f"crates/{package}/"+("ci/grouped_l2_a.rs" if n==GROUP else f"tests/{n}.rs")
+            need(key not in rows and manifest==f"crates/{package}/Cargo.toml" and src==expected_src and p["version"]=="0.6.13" and not t.get("required-features",[]),"target source identity")
+            rows[key]=src
+    found=set(rows)
+    expected={(cli,n) for n in ORIGINAL+[GROUP]}|{(byname[pkg],name) for pkg,name in (n.split("/") for n in EXTERNAL)}
+    def safe(values):return sorted((ids[p],n) for p,n in values)
+    print("L2_A_TARGET_IDENTITY_DIFF "+json.dumps({"missing":safe(expected-found),"extra":safe(found-expected),"found":safe(found)}))
+    need(found==expected and len(found)==23,"original default-member target selection changed")
+    return cli,kit,byname,sorted(found)
+def metadata():
+    return metadata_inventory(json.loads(capture(["cargo","metadata","--locked","--offline","--no-deps","--format-version","1"])))
 
 def identity():
     need(core.git("status","--porcelain","--untracked-files=no")=="","tracked source dirty")
     # Workflow uses exact historical source with only diagnostic files + local manifest overlay.
-    need(core.git("rev-parse","HEAD^^")==SOURCE,"historical source identity changed")
+    need(core.git("rev-parse","HEAD~4")==SOURCE and core.git("rev-parse","HEAD~3")=="c21ba967132374046e523394e9b8e15f7e7c120d" and core.git("rev-parse","HEAD~2")=="928e4959148209a6cfcfca471d7ca46707fa7d0a","historical source identity changed")
     for n,sha in PINS.items():need(core.git("rev-parse","HEAD:crates/nexus-cli/tests/"+n+".rs")==sha,"source pin changed "+n)
     for p,sha in OTHER_PINS.items():need(core.git("rev-parse","HEAD:"+p)==sha,"source pin changed "+p)
     need(core.git("rev-parse","HEAD^:crates/nexus-cli/Cargo.toml")==MANIFEST_PIN,"base manifest changed")
     i=core.ident()
-    cli,kit,found=metadata()
-    i.update(default_targets=found,cli_id=cli,kit_id=kit)
+    cli,kit,byname,found=metadata()
+    i.update(default_targets=found,cli_id=cli,kit_id=kit,package_ids=byname)
     return i
 
 def compile_targets(argv,wanted,shared_omit):
@@ -142,8 +194,10 @@ def run(arm,output):
     need(all(not i["env"][k] for k in ("NEXUS_SIM_SEED","NEXUS_SIM_SEEDS","RUST_TEST_THREADS","RUSTFLAGS","RUSTC_WRAPPER","LD_PRELOAD","LD_LIBRARY_PATH")),"ambient execution override")
     start=time.monotonic()
     cli,kit=i["cli_id"],i["kit_id"];group=arm=="grouped"
-    names=[GROUP,"network_runtime"] if group else ORIGINAL
-    wanted={(cli,n) for n in names}|{(kit,"network_runtime")}
+    names=[GROUP]+[n for n in ORIGINAL if n in KEEP] if group else ORIGINAL
+    byname=i["package_ids"]
+    wanted={(cli,n) for n in names}|{(byname[pkg],name) for pkg,name in (n.split("/") for n in EXTERNAL)}
+    need(len(wanted)==(10 if group else 22),"first compile inventory")
     argv=["cargo","test","--locked"]+[x for n in names for x in ("--test",n)]+["--no-run","--message-format=json","--timings"]
     built,shared,helpers,compile_s=compile_targets(argv,wanted,set())
     need(all(not v["fresh"] for v in built.values()),"test artifact stale")
@@ -160,12 +214,16 @@ def run(arm,output):
         actual,sec=frozen_run(built[(cli,GROUP if use_group else n)],full,expect,filters,ROOT/"crates/nexus-cli")
         results["nexus-cli/"+n]={k.removeprefix(n+"::") if use_group else k:v for k,v in actual.items()}
         runs.append({"module":n,"package":"nexus-cli","filters":filters,"wall_s":sec})
-    # Original first workspace command also selects Testkit's same-name integration binary.
-    kit_net={RESIDUAL["network_runtime"]:"ok"}
-    actual,sec=frozen_run(built[(kit,"network_runtime")],kit_net,{},["sim"],ROOT/"crates/nexus-testkit")
-    need(actual=={},"known Testkit sim selection must be empty")
-    results["nexus-testkit/network_runtime/first"]={}
-    runs.append({"module":"network_runtime","package":"nexus-testkit","filters":["sim"],"wall_s":sec})
+    # Original first workspace command also selects five duplicate-name integrations
+    # from other packages. Preserve compile and actual zero-selection invocations.
+    for key,full in EXTERNAL.items():
+        pkg,n=key.split("/")
+        want=selected(full)
+        need(want=={},"source-pinned external sim selection is not empty")
+        actual,sec=frozen_run(built[(byname[pkg],n)],full,want,["sim"],ROOT/"crates"/pkg)
+        need(actual=={},"external actual sim selection must be empty")
+        results[key+"/first"]=actual
+        runs.append({"module":n,"package":pkg,"filters":["sim"],"wall_s":sec})
     # Preserve exact second command; first Testkit target is now a measured fresh/cache-reused compile artifact, NOT a reused PASS.
     residual_argv=["cargo","test","--locked","-p","nexus-testkit","--test","network_runtime","--test","n3_dns_runtime","--no-run","--message-format=json","--timings"]
     residual,_,_,residual_compile=compile_targets(residual_argv,{(kit,n) for n in RESIDUAL},set())
@@ -190,7 +248,9 @@ def verify(a,b,out):
     need(t["arm"]=="traditional" and g["arm"]=="grouped" and t["identity"]==g["identity"],"foreign experiment")
     need(t["identity"]["head"]==core.git("rev-parse","HEAD") and t["identity"]["tree"]==core.git("rev-parse","HEAD^{tree}") and t["identity"]["run_id"]==os.environ["GITHUB_RUN_ID"],"foreign receipt")
     cli,kit=t["identity"]["cli_id"],t["identity"]["kit_id"]
-    shared_names={cli+"|network_runtime",kit+"|network_runtime"}
+    byname=t["identity"]["package_ids"]
+    shared_names={cli+"|"+n for n in KEEP}|{byname[pkg]+"|"+name for pkg,name in (n.split("/") for n in EXTERNAL)}
+    need(len(shared_names)==9,"untouched executable identity count")
     need(set(t["selected"])=={cli+"|"+n for n in ORIGINAL}|shared_names,"traditional executable inventory")
     need(set(g["selected"])=={cli+"|"+GROUP}|shared_names,"grouped executable inventory")
     need(t["shared"]==g["shared"] and t["helper"]==g["helper"],"shared build units changed")
@@ -199,14 +259,15 @@ def verify(a,b,out):
         for attr in ("profile","features","libs"):
             need(t["selected"][cli+"|"+n][attr]==g["selected"][cli+"|"+GROUP][attr],"aggregate profile/features/runtime drift")
     wanted={"nexus-cli/"+n:selected(FULL[n]) for n in ORIGINAL}
-    wanted["nexus-testkit/network_runtime/first"]={}
+    wanted.update({n+"/first":selected(full) for n,full in EXTERNAL.items()})
     validate_pair_results(t,g,wanted)
     need(t["residual"]==g["residual"] and t["residual_argv"]==g["residual_argv"],"residual artifact/command drift")
     for r in(t,g):
         need(r["diagnostic_only"] is True and r["reuse_authorized"] is False,"unexpected evidence policy")
-        need([(x["package"],x["module"]) for x in r["runs"]]==[("nexus-cli",n) for n in ORIGINAL]+[("nexus-testkit","network_runtime")],"invocation inventory")
+        expected_runs=[("nexus-cli",n,[n+"::","--skip","::real"] if r["arm"]=="grouped" and n in AGGREGATE else ["sim"]) for n in ORIGINAL]+[(p,n,["sim"]) for p,n in (key.split("/") for key in EXTERNAL)]
+        need([(x["package"],x["module"],x["filters"]) for x in r["runs"]]==expected_runs,"invocation inventory")
     s={"status":"PASS","diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,
-      "selected":92,"ignored":18,"actual_sim":74,"actual_residual":2,"actual_fresh_per_arm":76,"known_zero_sim_targets":1,
+      "selected":92,"ignored":18,"actual_sim":74,"actual_residual":2,"actual_fresh_per_arm":76,"known_zero_sim_targets":5,
       "compile_s":{r["arm"]:r["compile_s"] for r in (t,g)},"residual_compile_s":{r["arm"]:r["residual_compile_s"] for r in(t,g)},
       "wall_s":{r["arm"]:r["wall_s"] for r in(t,g)},"test_binaries_first":{r["arm"]:len(r["selected"]) for r in(t,g)}}
     Path(out).write_text(json.dumps(s,sort_keys=True))

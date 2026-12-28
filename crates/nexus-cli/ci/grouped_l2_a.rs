@@ -3,10 +3,6 @@
 mod scenarios;
 #[path = "../tests/agent.rs"]
 mod agent;
-#[path = "../tests/anchor.rs"]
-mod anchor;
-#[path = "../tests/proxy.rs"]
-mod proxy;
 #[path = "../tests/fullnode.rs"]
 mod fullnode;
 #[path = "../tests/drive_sync.rs"]
@@ -25,8 +21,6 @@ mod open;
 mod vault;
 #[path = "../tests/web_service.rs"]
 mod web_service;
-#[path = "../tests/n6_http_rewrite.rs"]
-mod n6_http_rewrite;
 #[path = "../tests/web_approval.rs"]
 mod web_approval;
 #[path = "../tests/exit_policy.rs"]
