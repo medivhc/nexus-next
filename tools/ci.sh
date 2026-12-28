@@ -50,6 +50,9 @@ else
 fi
 step "L0 clippy"               cargo clippy --all-targets --quiet -- -D warnings
 step "vendor iroh 路径选择单测" env CARGO_TARGET_DIR=target/vendor-iroh cargo test --locked --quiet --manifest-path vendor/iroh/Cargo.toml --lib socket::biased_rtt_path_selector::
+# Same already-built vendor test binary and L0 ownership; never repeat on L3 shards.
+step "vendor iroh DNS 预算格式" rustfmt --edition 2024 --config skip_children=true --check vendor/iroh/src/endpoint/bounded_default_dns.rs
+step "vendor iroh DNS 预算回归" bash -o pipefail -c 'CARGO_TARGET_DIR=target/vendor-iroh cargo test --locked --quiet --manifest-path vendor/iroh/Cargo.toml --lib endpoint::bounded_default_dns::tests:: -- --test-threads=1 | tee /dev/stderr | grep -E "^test result: ok[.] 4 passed; 0 failed; 0 ignored;"'
 # Only a validated partial impact matrix excludes this regression. Vendor and
 # wire changes, unknown/global inputs and full backstops all run the full matrix.
 # Standalone or malformed selection never skips the test.
