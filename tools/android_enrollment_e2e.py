@@ -769,9 +769,9 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
                 "--reason","verify disposable Android task receipt",job,data_dir=staged_dir,json_flag=False)
             assert remote["schema"]=="nexus.task-authority.receipt.v1"
             assert bytes(remote["authority"]).hex()==target and bytes(remote["target"]).hex()==target
-            record=remote["job"]
-            assert record["id"]==job and record["status"]=="queued" and record["owner"]==owner
-            assert record["capability"]=="echo" and record["input_bytes"]==len(b"native-screen-echo")
+            authority_job=remote["job"]
+            assert authority_job["id"]==job and authority_job["status"]=="queued" and authority_job["owner"]==owner
+            assert authority_job["capability"]=="echo" and authority_job["input_bytes"]==len(b"native-screen-echo")
             assert receipt["input_hex"]==b"native-screen-echo".hex()
             # Status deliberately redacts the input bytes. Independently check the
             # exact queued Job prefix in the isolated authority's persisted postcard
