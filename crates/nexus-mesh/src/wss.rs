@@ -117,6 +117,8 @@ pub async fn connect_wss(
 }
 
 /// 在已完成 TLS 握手的流上响应 RFC 6455 服务端 WebSocket 升级。
+// 注：服务端有意不校验 Upgrade 请求路径（客户端 connect 侧校验 /mesh-v2），
+// 以便 443 端口对中间层伪装/代理更宽容；路径收紧属后续可选项。
 pub async fn accept_wss_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> io::Result<String> {

@@ -30,6 +30,8 @@ pub enum DropReason {
     BadHeader,
     UnknownSession,
     AuthFailed,
+    /// 发送计数器耗尽（`u64::MAX` 永久哨兵），与认证失败区分开。
+    TxExhausted,
     Replay,
     TtlExpired,
     NoRoute,
@@ -42,8 +44,33 @@ fn nonce_from_counter(counter: u64) -> Nonce {
     Nonce::assume_unique_for_key(n)
 }
 
-/// 跨 worker 共享的按会话防重放窗口表（仅在 `try_clone()` 共享同一 UDP socket 时使用）。
-pub type SharedReplayTable = Arc<std::sync::Mutex<SharedReplayState>>;
+/// 防重放状态分片数量（R411-R412 扩展性改造）。
+///
+/// 取 16 = 2^4：为 2 的幂以便用位掩码取模；每分片一个 `Mutex<SharedReplayState>`，
+/// 热路径（单包 accept）只锁 session_id 命中的那一个分片，消除原全局 `Mutex`
+/// 串行点。16 分片在 4 核量级 worker 数下已足够打散争用，分片过多只会拉长
+/// 冷路径 `advance`（需依次锁全部分片）的时间，内存开销亦随之放大。
+pub const REPLAY_SHARD_COUNT: usize = 16;
+
+/// `session_id -> 分片下标` 的确定性散列（splitmix64 finalizer，纯安全 Rust）。
+///
+/// 必须是纯函数：同一 session 在任何 worker / 任何时刻都映射到同一分片，
+/// 才能保证跨 worker 的防重放窗口一致。
+#[inline]
+pub(crate) fn shard_index(sid: &SessionId) -> usize {
+    let mut x = sid.0 ^ 0x9E37_79B9_7F4A_7C15;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) & (REPLAY_SHARD_COUNT as u64 - 1)) as usize
+}
+
+/// 跨 worker 共享的按会话防重放窗口表（分片版）。
+///
+/// 热路径只锁 `session_id` 散列命中的单个分片；`advance`（FIB 换代，冷路径）
+/// 依次锁全部分片。各分片独立跟踪代际：accept 时仍要求分片代际与包代际一致，
+/// 保留"accept 时代际不匹配即拒绝（[`crate::worker::DropReason::UnknownSession`]）"
+/// 的既有契约，且延迟 worker 永远不会把更年轻分片的防重放状态回退。
+pub type SharedReplayTable = Arc<ShardedReplayState>;
 
 /// Replay table revision follows the newest FIB observed by any worker.
 /// A delayed worker must never mutate a newer revision's replay state.
@@ -54,9 +81,17 @@ pub struct SharedReplayState {
 
 impl SharedReplayState {
     pub(crate) fn new(generation: u64, fib: &FibSnapshot) -> Self {
+        Self::from_sessions(generation, fib.session_ids().copied())
+    }
+
+    /// 由显式会话集合构建（分片版只纳入散列到本分片的会话）。
+    pub(crate) fn from_sessions<I>(generation: u64, sids: I) -> Self
+    where
+        I: Iterator<Item = SessionId>,
+    {
         Self {
             generation,
-            windows: fib.session_ids().map(|&sid| (sid, ReplayWindow::new())).collect(),
+            windows: sids.map(|sid| (sid, ReplayWindow::new())).collect(),
         }
     }
 
@@ -71,12 +106,70 @@ impl SharedReplayState {
         self.generation = generation;
     }
 
+    /// 分片版推进：只处理散列到 `shard` 的会话，其余语义与 [`Self::advance`] 一致。
+    fn advance_shard(&mut self, generation: u64, fib: &FibSnapshot, shard: usize) {
+        if generation <= self.generation {
+            return;
+        }
+        for &sid in fib.session_ids() {
+            if shard_index(&sid) == shard {
+                self.windows.entry(sid).or_default();
+            }
+        }
+        self.windows.retain(|sid, _| fib.get_session(sid).is_some());
+        self.generation = generation;
+    }
+
     fn accept(&mut self, generation: u64, sid: &SessionId, counter: u64) -> Result<(), DropReason> {
         if generation != self.generation {
             return Err(DropReason::UnknownSession);
         }
         self.windows.get_mut(sid).ok_or(DropReason::UnknownSession)?
             .accept(counter).map_err(|_| DropReason::Replay)
+    }
+}
+
+/// 按会话分片的防重放状态表（每分片一个 `Mutex<SharedReplayState>`）。
+pub struct ShardedReplayState {
+    shards: [std::sync::Mutex<SharedReplayState>; REPLAY_SHARD_COUNT],
+}
+
+impl ShardedReplayState {
+    pub(crate) fn new(generation: u64, fib: &FibSnapshot) -> Self {
+        // 每个分片只存放散列到自己的会话窗口，内存不随分片数 × 全量会话放大。
+        Self {
+            shards: std::array::from_fn(|shard| {
+                let sids = fib
+                    .session_ids()
+                    .filter(|sid| shard_index(sid) == shard)
+                    .copied();
+                std::sync::Mutex::new(SharedReplayState::from_sessions(generation, sids))
+            }),
+        }
+    }
+
+    /// FIB 换代推进（冷路径）：依次锁全部分片，各自只纳入/保留散列到本分片的会话。
+    pub(crate) fn advance(&self, generation: u64, fib: &FibSnapshot) {
+        for (shard, mutex) in self.shards.iter().enumerate() {
+            let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            state.advance_shard(generation, fib, shard);
+        }
+    }
+
+    /// 热路径：只锁 session_id 命中的那一个分片并校验/推进防重放窗口。
+    ///
+    /// 锁中毒时用 `into_inner` 恢复分片数据（分片内容始终为完整一致状态，
+    /// 中毒只可能发生在持锁线程 panic 的瞬间，恢复比整体拒流更符合防重放语义）。
+    pub(crate) fn accept(
+        &self,
+        generation: u64,
+        sid: &SessionId,
+        counter: u64,
+    ) -> Result<(), DropReason> {
+        let mut state = self.shards[shard_index(sid)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.accept(generation, sid, counter)
     }
 }
 
@@ -125,9 +218,7 @@ impl DataPlaneWorker {
         // The FIB may advance between server initialization and worker startup.
         // Align the shared replay table with this snapshot before the worker starts.
         // A newer generation already seen by another worker is never rolled back.
-        if let Ok(mut state) = shared_replay.lock() {
-            state.advance(w.cached_gen, &w.cached_fib);
-        }
+        shared_replay.advance(w.cached_gen, &w.cached_fib);
         w.shared_tx_counter = Some(shared_tx_counter);
         w.shared_replay = Some(shared_replay);
         w
@@ -161,9 +252,7 @@ impl DataPlaneWorker {
         if let Some((new_gen, new_fib)) = self.fib_store.load_if_newer(self.cached_gen) {
             self.cached_gen = new_gen;
             if let Some(ref shared) = self.shared_replay {
-                if let Ok(mut state) = shared.lock() {
-                    state.advance(new_gen, &new_fib);
-                }
+                shared.advance(new_gen, &new_fib);
             } else {
                 for &sid in new_fib.session_ids() {
                     self.replay_windows.entry(sid).or_default();
@@ -256,12 +345,10 @@ impl DataPlaneWorker {
             return ForwardResult::Dropped(DropReason::AuthFailed);
         }
 
-        // 2048-bit 按会话隔离防重放窗口检查（认证通过后再推进窗口，零热路径堆分配）
+        // 2048-bit 按会话隔离防重放窗口检查（认证通过后再推进窗口，零热路径堆分配）。
+        // 分片实现下热路径只锁 session_id 命中的单个分片，无全局串行点。
         if let Some(ref shared) = self.shared_replay {
-            let Ok(mut state) = shared.lock() else {
-                return ForwardResult::Dropped(DropReason::AuthFailed);
-            };
-            if let Err(reason) = state.accept(self.cached_gen, &hdr.session_id, hdr.counter) {
+            if let Err(reason) = shared.accept(self.cached_gen, &hdr.session_id, hdr.counter) {
                 return ForwardResult::Dropped(reason);
             }
         } else {
@@ -285,7 +372,7 @@ impl DataPlaneWorker {
 
         // FIB 查下一跳并原地重封发出
         let Some(next_counter) = self.next_tx_counter() else {
-            return ForwardResult::Dropped(DropReason::AuthFailed);
+            return ForwardResult::Dropped(DropReason::TxExhausted);
         };
         let Some(tx_entry) = self.cached_fib.next_hop_session(&hop.dst) else {
             return ForwardResult::Dropped(DropReason::NoRoute);
@@ -328,13 +415,14 @@ mod shared_state_tests {
     use super::*;
     use crate::fib::SessionKeyEntry;
     use nexus_mesh_core::types::CipherSuite;
-    use std::{collections::HashMap, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
+    use std::{collections::HashMap, sync::atomic::{AtomicU64, Ordering}};
 
     #[test]
     fn shared_counter_exhaustion_is_permanent_across_workers() {
         let fib = Arc::new(FibStore::new(FibSnapshot::default()));
         let counter = Arc::new(AtomicU64::new(u64::MAX - 1));
-        let replay = Arc::new(Mutex::new(SharedReplayState::new(1, &FibSnapshot::default())));
+        let replay: SharedReplayTable =
+            Arc::new(ShardedReplayState::new(1, &FibSnapshot::default()));
         let mut a = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib.clone(), counter.clone(), replay.clone());
         let mut b = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib, counter.clone(), replay);
         assert_eq!(a.next_tx_counter(), Some(u64::MAX - 1));
@@ -349,7 +437,7 @@ mod shared_state_tests {
     fn worker_start_aligns_shared_replay_after_fib_publish() {
         let fib = Arc::new(FibStore::new(FibSnapshot::default()));
         let (gen, initial) = fib.load();
-        let shared = Arc::new(Mutex::new(SharedReplayState::new(gen, &initial)));
+        let shared: SharedReplayTable = Arc::new(ShardedReplayState::new(gen, &initial));
         let counter = Arc::new(AtomicU64::new(1));
         let sid = SessionId(7);
         let entry = SessionKeyEntry::new(sid, NodeShortId([1; 3]), CipherSuite::Aes256Gcm, &[1; 32], &[2; 32]).unwrap();
@@ -357,11 +445,11 @@ mod shared_state_tests {
         let next = fib.publish(FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new()));
         let a = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib.clone(), counter.clone(), shared.clone());
         assert_eq!(a.cached_gen, next);
-        assert_eq!(shared.lock().unwrap().accept(next, &sid, 9), Ok(()));
+        assert_eq!(shared.accept(next, &sid, 9), Ok(()));
         // Another worker joining the same revision must preserve that accepted counter.
         let b = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib, counter, shared.clone());
         assert_eq!(b.cached_gen, next);
-        assert_eq!(shared.lock().unwrap().accept(next, &sid, 9), Err(DropReason::Replay));
+        assert_eq!(shared.accept(next, &sid, 9), Err(DropReason::Replay));
     }
 
     #[test]
@@ -380,5 +468,123 @@ mod shared_state_tests {
         shared.advance(3, &newest);
         assert_eq!(shared.accept(3, &sid, 9), Err(DropReason::Replay));
         assert_eq!(shared.accept(3, &sid, 10), Ok(()));
+    }
+
+    #[test]
+    fn shard_index_is_deterministic_and_covers_all_shards() {
+        // 确定性：同一 session 任意时刻都映射到同一分片。
+        let sid = SessionId(0xDEAD_BEEF);
+        let a = shard_index(&sid);
+        assert_eq!(shard_index(&sid), a);
+        assert!(a < REPLAY_SHARD_COUNT);
+        // 分布：256 个连续 session 应覆盖全部分片（splitmix64 混合足够均匀）。
+        let mut covered = std::collections::HashSet::new();
+        for i in 0..256u64 {
+            covered.insert(shard_index(&SessionId(i)));
+        }
+        assert_eq!(covered.len(), REPLAY_SHARD_COUNT);
+    }
+
+    #[test]
+    fn sharded_replay_preserves_accept_and_generation_contract() {
+        let fib = Arc::new(FibStore::new(FibSnapshot::default()));
+        let mut sessions = HashMap::new();
+        for i in 0..4u64 {
+            let sid = SessionId(100 + i);
+            let entry = SessionKeyEntry::new(
+                sid,
+                NodeShortId([1; 3]),
+                CipherSuite::Aes256Gcm,
+                &[1; 32],
+                &[2; 32],
+            )
+            .unwrap();
+            sessions.insert(sid, entry);
+        }
+        let snap = FibSnapshot::new(sessions, HashMap::new());
+        let next = fib.publish(snap);
+        let (gen, fib_snap) = fib.load();
+        assert_eq!(gen, next);
+        let sharded = ShardedReplayState::new(gen, &fib_snap);
+        // 各分片正常接受；重放拒绝。
+        for i in 0..4u64 {
+            let sid = SessionId(100 + i);
+            assert_eq!(sharded.accept(next, &sid, 42), Ok(()));
+            assert_eq!(sharded.accept(next, &sid, 42), Err(DropReason::Replay));
+            assert_eq!(sharded.accept(next, &sid, 43), Ok(()));
+        }
+        // 未知会话（不在任何分片的窗口里）拒绝。
+        assert_eq!(sharded.accept(next, &SessionId(7), 1), Err(DropReason::UnknownSession));
+        // 代际不匹配拒绝（既有契约）。
+        assert_eq!(sharded.accept(next + 1, &SessionId(100), 44), Err(DropReason::UnknownSession));
+        // 换代推进后接受新代际，且旧代际仍被拒绝。
+        sharded.advance(next + 1, &fib_snap);
+        assert_eq!(sharded.accept(next + 1, &SessionId(100), 44), Ok(()));
+        assert_eq!(sharded.accept(next, &SessionId(100), 45), Err(DropReason::UnknownSession));
+    }
+
+    #[test]
+    fn delayed_sharded_refresh_cannot_rollback_newer_generation() {
+        let sid = SessionId(7);
+        let entry = SessionKeyEntry::new(sid, NodeShortId([1; 3]), CipherSuite::Aes256Gcm, &[1; 32], &[2; 32]).unwrap();
+        let newest = FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new());
+        let empty = FibSnapshot::default();
+        let sharded = ShardedReplayState::new(1, &empty);
+        sharded.advance(3, &newest);
+        assert_eq!(sharded.accept(3, &sid, 9), Ok(()));
+        sharded.advance(2, &empty);
+        assert_eq!(sharded.accept(2, &sid, 10), Err(DropReason::UnknownSession));
+        sharded.advance(3, &newest);
+        assert_eq!(sharded.accept(3, &sid, 9), Err(DropReason::Replay));
+        assert_eq!(sharded.accept(3, &sid, 10), Ok(()));
+    }
+
+    #[test]
+    fn concurrent_workers_produce_unique_adjacent_tx_counters() {
+        // 多线程并发抢占共享 tx counter：全局唯一且 1..=N 连续（nonce 严格唯一语义不变）。
+        const THREADS: usize = 8;
+        const PER_THREAD: u64 = 200;
+        let fib = Arc::new(FibStore::new(FibSnapshot::default()));
+        let counter = Arc::new(AtomicU64::new(1));
+        let replay: SharedReplayTable = Arc::new(ShardedReplayState::new(1, &FibSnapshot::default()));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let fib = fib.clone();
+                let counter = counter.clone();
+                let replay = replay.clone();
+                std::thread::spawn(move || {
+                    let mut w = DataPlaneWorker::with_shared_state(NodeShortId([1; 3]), fib, counter, replay);
+                    (0..PER_THREAD).filter_map(|_| w.next_tx_counter()).collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        let total = (THREADS * PER_THREAD as usize) as u64;
+        assert_eq!(all.len() as u64, total);
+        all.sort_unstable();
+        let expected: Vec<u64> = (1..=total).collect();
+        assert_eq!(all, expected, "counters must be unique and 1..=N adjacent");
+        assert_eq!(counter.load(Ordering::Relaxed), total + 1);
+    }
+
+    #[test]
+    fn concurrent_accept_same_counter_exactly_one_wins() {
+        // 多线程并发对同一会话 accept 同一 counter：恰好一个成功，其余判重放。
+        let sid = SessionId(999);
+        let entry = SessionKeyEntry::new(sid, NodeShortId([1; 3]), CipherSuite::Aes256Gcm, &[1; 32], &[2; 32]).unwrap();
+        let snap = FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new());
+        let sharded = Arc::new(ShardedReplayState::new(1, &snap));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let sharded = sharded.clone();
+                std::thread::spawn(move || sharded.accept(1, &sid, 7).is_ok())
+            })
+            .collect();
+        let wins = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        assert_eq!(wins, 1, "exactly one thread must win the replay race");
+        assert_eq!(sharded.accept(1, &sid, 7), Err(DropReason::Replay));
     }
 }

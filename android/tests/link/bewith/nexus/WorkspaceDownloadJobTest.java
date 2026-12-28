@@ -91,6 +91,37 @@ public final class WorkspaceDownloadJobTest {
         jobs.start("net", own, "demo:/", COMMIT, r -> { throw new Exception(); });
         queue.remove().run();
         check(jobs.snapshot().result.phase == WorkspaceDownloadJob.Phase.FAILED);
+        WorkspaceDownloadJob.Request confirmed = new WorkspaceDownloadJob.Request("net", own, "demo:/file",
+                COMMIT, java.util.UUID.randomUUID().toString(), WorkspaceDownloadJob.Mode.REGISTERED_SOURCE,
+                "fixture-source", 1);
+        final int[] effects = {0, 0, 0};
+        WorkspaceDownloadJob.ApprovedRegistered approval = new WorkspaceDownloadJob.ApprovedRegistered() {
+            @Override public WorkspaceDownloadJob.Request request() { return confirmed; }
+            @Override public void cancel() { effects[0]++; }
+            @Override public void dispose() { effects[1]++; }
+            @Override public WorkspaceDownloadJob.Result run(WorkspaceDownloadJob.Request actual) throws Exception {
+                check(actual.sameIdentity(confirmed));
+                java.util.Properties p = new java.util.Properties();
+                try (java.io.InputStream in = Files.newInputStream(own.resolve("workspace-download.request"))) {
+                    p.load(in);
+                }
+                check(p.getProperty("job").equals(confirmed.jobId) && p.getProperty("mode").equals("registered-source"));
+                effects[2]++;
+                return WorkspaceDownloadJob.Result.failed("cancelled");
+            }
+        };
+        jobs.startConfirmedRegistered(approval);
+        check(queue.size() == 1 && effects[2] == 0);
+        check(!jobs.cancelRegistered("other", other));
+        check(jobs.cancelRegistered("net", own) && effects[0] == 1);
+        check(jobs.snapshot().result.phase == WorkspaceDownloadJob.Phase.RUNNING);
+        queue.remove().run();
+        check(effects[1] == 1 && effects[2] == 1 && jobs.snapshot().result.phase == WorkspaceDownloadJob.Phase.FAILED);
+        check(!jobs.cancelRegistered("net", own));
+        restarted.restore("net", own);
+        check(restarted.snapshot().request.sameIdentity(confirmed));
+        restarted.resume("net", own, r -> { throw new AssertionError("registered must not downgrade"); });
+        check(queue.isEmpty() && restarted.snapshot().result.phase == WorkspaceDownloadJob.Phase.FAILED);
         System.out.println("WorkspaceDownloadJobTest passed");
         } finally {
             Files.deleteIfExists(own.resolve("workspace-download.request"));

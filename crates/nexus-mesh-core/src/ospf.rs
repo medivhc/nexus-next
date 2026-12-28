@@ -245,17 +245,29 @@ impl LinkStateDb {
 
     /// 吸收单条 LSA：未授权节点直接拒绝；旧 seq 忽略；返回是否需要向下游泛洪。
     pub fn apply_lsa(&mut self, lsa: LinkStateAdvertisement) -> bool {
+        self.apply_lsa_update(lsa).1
+    }
+
+    /// Returns (accepted, should_flood, topology_changed).
+    /// New seq alone does not change the routing snapshot.
+    pub fn apply_lsa_update(&mut self, lsa: LinkStateAdvertisement) -> (bool, bool, bool) {
         if !self.authorized.contains(&lsa.origin) {
-            return false;
+            return (false, false, false);
         }
-        if let Some(existing) = self.lsas.get(&lsa.origin) {
+        let changed = if let Some(existing) = self.lsas.get(&lsa.origin) {
             if lsa.seq <= existing.seq {
-                return false;
+                return (false, false, false);
             }
-        }
+            existing.role != lsa.role
+                || existing.public_backbone != lsa.public_backbone
+                || existing.neighbors != lsa.neighbors
+                || existing.proxy_subnets != lsa.proxy_subnets
+        } else {
+            true
+        };
         let should_flood = lsa.role == NodeRole::Router;
         self.lsas.insert(lsa.origin, lsa);
-        should_flood
+        (true, should_flood, changed)
     }
 
     /// 返回当前网内具备公网骨干能力的 Router 候选列表。

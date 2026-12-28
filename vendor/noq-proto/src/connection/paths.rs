@@ -241,6 +241,8 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
+    /// A data PTO found no healthy alternate; one stream-only recovery is pending.
+    pub(super) nexus_stream_failover_deferred: bool,
 
     //
     // Per-path idle & keep alive
@@ -340,6 +342,7 @@ impl PathData {
             status: Default::default(),
             first_packet: None,
             pto_count: 0,
+            nexus_stream_failover_deferred: false,
             idle_timeout: config.default_path_max_idle_timeout,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
@@ -388,6 +391,7 @@ impl PathData {
             status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
+            nexus_stream_failover_deferred: false,
             idle_timeout: prev.idle_timeout,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,
