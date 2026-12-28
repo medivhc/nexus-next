@@ -4,6 +4,7 @@
 //! 目录树的根；写入只是产生新的对象和新的根（写时复制），旧的根不受影响。
 
 use crate::{err, internal, load, save, CtlServer, Node};
+use nexus_core_proto::roster::Device;
 use nexus_drive_core::chunk::Chunker;
 use nexus_drive_core::path::{valid_workspace, DrivePath};
 use nexus_drive_core::tree::{self, ChangeKind, DriveError, Entry, Rebase, Store};
@@ -14,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use nexus_sys::System;
 use nexus_wire::{
     AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere,
-    DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,    DriveAgentChanges,
+    DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, NetWorkspaceHolder, NetWorkspaceInfo, Request, Response, WireError, WorkspaceInfo,    DriveAgentChanges,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -187,6 +188,7 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Create { ws, replicas } => self.drive_create(&ws, replicas).await,
             DriveRequest::List => self.drive_list(agent.as_ref()),
             DriveRequest::Discover => self.drive_discover().await,
+            DriveRequest::ListNet => self.drive_list_net(agent.as_ref()).await,
             DriveRequest::Serve { on } => self.drive_serve(on),
             DriveRequest::Sync { ws } => self.drive_sync(&ws).await.map(DriveResponse::Synced),
             DriveRequest::Merge { ws } => self.drive_merge(&ws, agent.as_ref()).await,
@@ -431,6 +433,55 @@ impl<T: Transport, S: System> Node<T, S> {
             })).await);
         }
         Ok(DriveResponse::Discovered(nodes))
+    }
+
+    /// 全网工作区发现（R414）：本机的工作区加上名册里各设备知道的工作区，按工作区聚合出副本位置。
+    /// 名册以本机最新签收的版本为准（对方持有更新的名册时会经 RosterSync 推过来，见 lib.rs）；
+    /// 连不上或超时的设备跳过，不阻塞列表——它们的工作区等下次在线再出现。
+    /// 远端探测与 `drive_discover` 一样用本机设备身份（DriveInfo 只认设备身份），分批并发；
+    /// 名字非法或重复的远端条目跳过，不据此否定整台设备。
+    async fn drive_list_net(&self, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
+        let me = self.my_name().unwrap_or_else(|_| self.configured_name.clone());
+        let serving = self.drive_state.borrow().serving;
+        let local: Vec<(String, Option<String>)> = self
+            .drive_state
+            .borrow()
+            .workspaces
+            .clone()
+            .into_iter()
+            .filter(|(name, _)| {
+                agent.is_none()
+                    || self.authorize_local(agent, &Request::DriveGet { ws: name.to_string(), hashes: Vec::new() }).is_ok()
+            })
+            .map(|(name, ws)| (name, ws.head.map(|h| h.to_string())))
+            .collect();
+        let others: Vec<Device> = match self.roster() {
+            Some(r) => {
+                let mut o: Vec<_> = r.devices.into_iter().filter(|d| d.node_id != self.me()).collect();
+                o.sort_by(|a, b| a.name.cmp(&b.name));
+                o
+            }
+            None => Vec::new(),
+        };
+        let mut remote = Vec::new();
+        for batch in others.chunks(8) {
+            let answers = futures_util::future::join_all(batch.iter().map(|d| async move {
+                match tokio::time::timeout(PROBE_TIMEOUT, self.request(d, Request::DriveInfo, None)).await {
+                    Ok(Ok((Response::DriveInfo { serving, workspaces }, _))) => {
+                        let mut names = std::collections::BTreeSet::new();
+                        let list: Vec<(String, Option<[u8; 32]>)> = workspaces
+                            .into_iter()
+                            .filter(|(name, _)| valid_workspace(name) && names.insert(name.clone()))
+                            .collect();
+                        Some((d.name.clone(), serving, list))
+                    }
+                    _ => None,
+                }
+            }))
+            .await;
+            remote.extend(answers.into_iter().flatten());
+        }
+        Ok(DriveResponse::NetWorkspaces(merge_net_workspaces(&me, serving, &local, remote)))
     }
 
     /// 在提交历史里按前缀找提交（从头沿父提交往回走）。
@@ -696,7 +747,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    /// 删掉工作区的登记（R259）。有未提交的改动时要 `force` 才删。
+    /// 删掉工作区的登记（R414）。有未提交的改动时要 `force` 才删。
     ///
     /// 只动本机的登记和预读清单：对象存储里的内容和已经推给存储设备的提交都不回收，
     /// 所以这一步不会让别的设备的副本失效，也不会删掉别人的未提交改动。
@@ -848,7 +899,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
             }
             DriveRequest::Replicas { ws } => self.drive_agent_may(agent, ws, false).await,
-            DriveRequest::List => Ok(()),
+            DriveRequest::List | DriveRequest::ListNet => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
             }
@@ -1484,5 +1535,90 @@ fn report(state: &str, head: Option<Hash>, remote: Option<Hash>, message: &str) 
         head: head.map(|h| h.to_string()),
         remote: remote.map(|h| h.to_string()),
         message: message.into(),
+    }
+}
+
+/// 把本机和各设备的 DriveInfo 聚合成全网工作区列表（R414）。
+/// 工作区按名字排序；每台设备的条目里本机在最前，其余按设备名排序。
+/// 名册里查不到的设备（离线、超时）没有条目——它们的工作区等下次在线再出现。
+fn merge_net_workspaces(
+    me: &str,
+    serving: bool,
+    local: &[(String, Option<String>)],
+    remote: Vec<(String, bool, Vec<(String, Option<[u8; 32]>)>)>,
+) -> Vec<NetWorkspaceInfo> {
+    let mut net: BTreeMap<String, Vec<NetWorkspaceHolder>> = BTreeMap::new();
+    for (name, head) in local {
+        net.entry(name.clone()).or_default().push(NetWorkspaceHolder {
+            device: me.to_string(),
+            local: true,
+            serving,
+            head: head.clone(),
+        });
+    }
+    let mut remote_sorted = remote;
+    remote_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    for (device, serving, workspaces) in remote_sorted {
+        for (name, head) in workspaces {
+            net.entry(name).or_default().push(NetWorkspaceHolder {
+                device: device.clone(),
+                local: false,
+                serving,
+                head: head.map(|h| Hash(h).to_string()),
+            });
+        }
+    }
+    net.into_iter().map(|(name, holders)| NetWorkspaceInfo { name, holders }).collect()
+}
+
+#[cfg(test)]
+mod r414_tests {
+    use super::*;
+    use nexus_wire::NetWorkspaceHolder as Holder;
+
+    fn holder(device: &str, local: bool, serving: bool, head: Option<&str>) -> Holder {
+        Holder { device: device.into(), local, serving, head: head.map(|h| h.into()) }
+    }
+
+    /// covers: R414
+    #[test]
+    fn 本机与多台设备聚合时本机条目在最前() {
+        let local = vec![("docs".to_string(), Some("a".repeat(64)))];
+        let remote = vec![
+            (
+                "vps".to_string(),
+                true,
+                vec![("docs".to_string(), Some([1u8; 32])), ("media".to_string(), None)],
+            ),
+            ("anchor".to_string(), true, vec![("docs".to_string(), Some([2u8; 32]))]),
+        ];
+        let out = merge_net_workspaces("sandbox", false, &local, remote);
+        // 工作区按名字排序。
+        assert_eq!(out.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["docs", "media"]);
+        let docs = &out[0];
+        assert_eq!(docs.holders.len(), 3);
+        assert!(docs.holders[0].local);
+        assert_eq!(docs.holders[0].device, "sandbox");
+        // 其余按设备名排序。
+        assert_eq!(docs.holders[1].device, "anchor");
+        assert_eq!(docs.holders[2].device, "vps");
+        assert!(docs.holders[1].serving);
+        // 没有提交的工作区头为空。
+        assert_eq!(out[1].holders[0].head, None);
+    }
+
+    /// covers: R414
+    #[test]
+    fn 只有本机时也照常列出() {
+        let out = merge_net_workspaces("lone", true, &[("w".to_string(), None)], vec![]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].holders, vec![holder("lone", true, true, None)]);
+    }
+
+    /// covers: R414
+    #[test]
+    fn 离线设备没有条目不报错() {
+        let out = merge_net_workspaces("me", false, &[], vec![]);
+        assert!(out.is_empty());
     }
 }

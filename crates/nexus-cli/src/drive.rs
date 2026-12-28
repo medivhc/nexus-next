@@ -2,7 +2,7 @@
 
 use crate::{doc, fail, fail_wire, Ctl, Sink, EXIT_DAEMON_UNREACHABLE, EXIT_INTERNAL, EXIT_INVALID_INPUT, JSON_SCHEMA};
 use clap::Subcommand;
-use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse, Input};
+use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse, Input, NetWorkspaceInfo};
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -452,7 +452,7 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
         DriveCmd::Merge { ws, json } => (ask(ctl, DriveRequest::Merge { ws: ws.clone() }).await, *json),
         DriveCmd::Where { path, json } => (ask(ctl, DriveRequest::Where { path: path.clone() }).await, *json),
         DriveCmd::Discover { json } => (ask(ctl, DriveRequest::Discover).await, *json),
-        DriveCmd::Ls { path: None, json, .. } => (ask(ctl, DriveRequest::List).await, *json),
+        DriveCmd::Ls { path: None, json, .. } => (ask(ctl, DriveRequest::ListNet).await, *json),
         DriveCmd::Ls { path: Some(path), at, json } => {
             (ask(ctl, DriveRequest::Ls { path: path.clone(), at: at.clone() }).await, *json)
         }
@@ -552,6 +552,19 @@ fn render(r: &DriveResponse, json: bool) -> String {
                 return text;
             }
             json!({ "nodes": nodes })
+        }
+        DriveResponse::NetWorkspaces(list) => {
+            if !json {
+                return render_net_workspaces(list);
+            }
+            json!({
+                "workspaces": list.iter().map(|w| json!({
+                    "name": w.name,
+                    "holders": w.holders.iter().map(|h| json!({
+                        "device": h.device, "local": h.local, "serving": h.serving, "head": h.head,
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>()
+            })
         }
         DriveResponse::Entries { path, entries } => {
             if !json {
@@ -1029,5 +1042,77 @@ mod import_tests {
         assert!(matches!(result, Ok((1, 2, 1))));
         assert!(import(&NoCtl, dir.path().to_str().unwrap(), "bad name:/", &ex, true).await.is_err());
         assert_eq!(std::fs::read(dir.path().join("target/large")).unwrap(), b"ignored");
+    }
+}
+
+/// 全网工作区列表（R414）：工作区、头（取本机或最前面一台设备的）、副本位置。
+fn render_net_workspaces(list: &[NetWorkspaceInfo]) -> String {
+    if list.is_empty() {
+        return "网络里还没有工作区（nexus drive create <名字>）\n".into();
+    }
+    list.iter()
+        .map(|w| {
+            let head = w
+                .holders
+                .first()
+                .and_then(|h| h.head.as_deref())
+                .map_or("（没有提交）".to_string(), |h| h.get(..12).unwrap_or(h).to_string());
+            let holders = w
+                .holders
+                .iter()
+                .map(|h| {
+                    let name = if h.local { "本机".to_string() } else { h.device.clone() };
+                    if h.serving {
+                        format!("{name}（存储）")
+                    } else {
+                        name
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("{:<20} {:<14} {}\n", w.name, head, holders)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod r414_tests {
+    use super::*;
+    use nexus_wire::NetWorkspaceHolder;
+
+    fn holder(device: &str, local: bool, serving: bool, head: Option<&str>) -> NetWorkspaceHolder {
+        NetWorkspaceHolder { device: device.into(), local, serving, head: head.map(|h| h.into()) }
+    }
+
+    /// covers: R414
+    #[test]
+    fn 文本列出工作区与副本位置() {
+        let list = vec![NetWorkspaceInfo {
+            name: "docs".into(),
+            holders: vec![holder("sandbox", true, false, Some("a".repeat(64).as_str())), holder("anchor", false, true, Some("b".repeat(64).as_str()))],
+        }];
+        let out = render_net_workspaces(&list);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("docs"));
+        assert!(lines[0].contains("本机"));
+        assert!(lines[0].contains("anchor（存储）"));
+        // 头取本机的。
+        assert!(&lines[0][21..33] == "aaaaaaaaaaaa");
+    }
+
+    /// covers: R414
+    #[test]
+    fn 空列表给创建提示() {
+        assert_eq!(render_net_workspaces(&[]), "网络里还没有工作区（nexus drive create <名字>）\n");
+    }
+
+    /// covers: R414
+    #[test]
+    fn 没有提交的显示占位() {
+        let list = vec![NetWorkspaceInfo { name: "fresh".into(), holders: vec![holder("me", true, false, None)] }];
+        let out = render_net_workspaces(&list);
+        assert!(out.contains("（没有提交）"));
+        assert!(out.contains("本机"));
     }
 }

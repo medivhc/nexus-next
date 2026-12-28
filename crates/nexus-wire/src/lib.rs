@@ -1068,6 +1068,8 @@ pub enum DriveRequest {
     ReplicaRemove { ws: String, device: String, force: bool },
     /// 本机作为存储设备时，马上和其他存储设备对齐登记在这里的工作区（R232；平时定时进行）。
     Reconcile,
+    /// 全网工作区发现（R414）：本机和名册里各设备知道的工作区，按工作区聚合出副本位置。
+    ListNet,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1098,6 +1100,8 @@ pub enum DriveResponse {
     Replicas(DriveReplicas),
     /// 存储设备之间对齐的结果（R232）。
     Reconciled(Vec<DriveReconcile>),
+    /// 全网工作区（R414）：按工作区聚合，列出每台有它的设备。
+    NetWorkspaces(Vec<NetWorkspaceInfo>),
 }
 
 /// 一次只读的远端工作区发现。每台设备分别保留状态，绝不把未回应当成空目录。
@@ -1147,6 +1151,27 @@ pub struct DriveReconcile {
     pub device: String,
     pub state: String,
     pub message: String,
+}
+
+/// 全网视角的一个工作区（R414）：谁有它、各自的状态。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetWorkspaceInfo {
+    pub name: String,
+    /// 每台有这个工作区的设备（含本机，本机条目在最前）。
+    pub holders: Vec<NetWorkspaceHolder>,
+}
+
+/// 一台设备上的工作区状态（R414）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetWorkspaceHolder {
+    /// 设备名。
+    pub device: String,
+    /// 是否本机。
+    pub local: bool,
+    /// 是否存储设备（保存登记工作区的完整副本）。
+    pub serving: bool,
+    /// 该设备上最近一次知道的工作区头；没有提交时为空。
+    pub head: Option<String>,
 }
 
 /// 一次同步的结果。
