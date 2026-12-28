@@ -1,0 +1,528 @@
+{
+  "schema": "nexus-legacy-ref-archive/v1",
+  "repository": "medivhc/nexus-next",
+  "archive_branch": "archive/legacy-refs-20261228",
+  "created_at_utc": "2026-12-28T11:07:43.183619+00:00",
+  "main_at_archive": "ec42b9fad85dabbdfaa388f491940ae821df113b",
+  "description": "Historical branch pointers; exact commit SHAs preserved as ancestors of this archive. This is not code integration. Restore a branch at its original SHA if needed.",
+  "archive": [
+    {
+      "name": "claude/drive-autosync-conflicts",
+      "sha": "1c3bd8bfc8836c27f5bd21effb761ccfe81ccc52"
+    },
+    {
+      "name": "claude/drive-cross-platform",
+      "sha": "91d0714b6d2ef6fc0da67f733d496ef2f0681987"
+    },
+    {
+      "name": "claude/drive-durable-writes",
+      "sha": "d1cbb114f9796c9f8d4f607e52adb2744d52c54e"
+    },
+    {
+      "name": "claude/drive-workspace-manage",
+      "sha": "f3be069f31ce9d8764066bb5710ac4c33cb24091"
+    },
+    {
+      "name": "claude/hopeful-ride-9177hr",
+      "sha": "09f24967eab8addbd82e6e075c90ae98eaeadeb4"
+    },
+    {
+      "name": "codex/device-enrollment",
+      "sha": "c37670080fd1b258f89f30e74d5192ac68bf52ca"
+    },
+    {
+      "name": "codex/device-enrollment-runtime",
+      "sha": "52220cc05c459d855337029a99a47e46312816ec"
+    },
+    {
+      "name": "codex/device-enrollment-status",
+      "sha": "7bf2d1c54f9c2872158fe09117bb8498e4775697"
+    },
+    {
+      "name": "codex/device-enrollment-ui",
+      "sha": "d476f9fa3029e96599f36ef7f2b1642477c8a075"
+    },
+    {
+      "name": "codex/product-v1-android-management",
+      "sha": "6ab3598624b77c3930c7ed972353ee7e4c25aafc"
+    },
+    {
+      "name": "diagnostic/android-capture-ef0f631d",
+      "sha": "d70740fd2c579b119492f73baae3e5851c704f47"
+    },
+    {
+      "name": "diagnostic/android-registered-https-bridge",
+      "sha": "cf01d55d51e39b9d59af5c7df0afc651bdf9351b"
+    },
+    {
+      "name": "diagnostic/android-registered-https-scope-only",
+      "sha": "f77113828ed1a18033e6b8b9de55070ba265d15d"
+    },
+    {
+      "name": "diagnostic/android-scoped-dns-owner-prereq",
+      "sha": "f5121fe89f2206172d5d58e333dc2d796dff0472"
+    },
+    {
+      "name": "diagnostic/android-source-confirmation-actual",
+      "sha": "cd97baa03c4f4f5a63683f54e941b5a1e4395c15"
+    },
+    {
+      "name": "diagnostic/ci-colocated-shard-pair",
+      "sha": "d1e22fe551d91599f2db3f2b963b146ac5190e34"
+    },
+    {
+      "name": "diagnostic/dataplane-stats-publication",
+      "sha": "e4a6114a5ee5abed8ae3040a5543ef4039139789"
+    },
+    {
+      "name": "diagnostic/r57-current-main",
+      "sha": "a7b4f7d2289ae0a347183845188e6aaa2cce9bd9"
+    },
+    {
+      "name": "diagnostic/r57-fea6364-isolated",
+      "sha": "e3ca866f65e78427eb91bb7645cd8c46ab4a52bb"
+    },
+    {
+      "name": "diagnostic/r57-late-alternate-witness",
+      "sha": "f219bddc97f9711e95b9e0dc5c6a4c1fe35205eb"
+    },
+    {
+      "name": "diagnostic/r86-recovery-actual",
+      "sha": "7da80453fda11adaa18a4807542318c3732c8a19"
+    },
+    {
+      "name": "diagnostic/task-authority-owner-bound-v2",
+      "sha": "26ecbdefab5ea16f02401d0d3a27ce52e884b663"
+    },
+    {
+      "name": "diagnostic/task-authority-owner-context-actual",
+      "sha": "230bbbee9c69e5e30e664b00e0497291f7f781be"
+    },
+    {
+      "name": "diagnostic/task-authority-owner-v2-actual",
+      "sha": "4dd5f901b39730fdf25e74e99163df3221564618"
+    },
+    {
+      "name": "diagnostic/task-authority-profile-activation",
+      "sha": "1aa1c4d3558ba842486cab55fba5900b2705f4ac"
+    },
+    {
+      "name": "diagnostic/task-authority-reservation",
+      "sha": "d916efc9b1358229d142a3fe1269bb72fc243e73"
+    },
+    {
+      "name": "docs/device-enrollment-approval-20261201",
+      "sha": "c595d59ef9538e0ec5913579ba6ffceab92a22fd"
+    },
+    {
+      "name": "dot/linux-mcp-acceptance-20261213",
+      "sha": "d187f005315afa1c4645d134a77ea9f81f014dc1"
+    },
+    {
+      "name": "experiment/ab-baseline-20261124",
+      "sha": "a54db991393645db5e9f13888fcc79b4a2d5cf3f"
+    },
+    {
+      "name": "experiment/ab-result-a",
+      "sha": "bacc642a821571ad981f350037b57a0c125bb120"
+    },
+    {
+      "name": "experiment/ab-result-b",
+      "sha": "3c96e640389021564b4b7921397be33ca4d82c38"
+    },
+    {
+      "name": "experiment/agent-delivery-measurement",
+      "sha": "5fe5bf4c82d6991d637bf528e2797d36fd93c309"
+    },
+    {
+      "name": "experiment/agent-methodology-v1",
+      "sha": "a5eb1dffb31b0a818d0a236a5d4ebe17cd2c71f7"
+    },
+    {
+      "name": "experiment/agent-methodology-v2",
+      "sha": "f3b88344aa6666ac665f2753b8e7a7866a21a8f8"
+    },
+    {
+      "name": "experiment/android-overnight-delivery",
+      "sha": "a39af343f0f61d8e0dc99f741bf63689f6b611b5"
+    },
+    {
+      "name": "experiment/android-single-engine-abi-20261206",
+      "sha": "8ff12e5ec766fcbe14c64ac40bc7dbc24b5c3111"
+    },
+    {
+      "name": "experiment/android-v063-proxy-admin",
+      "sha": "0bd8d103b260acb3a666872f03f53c739911392e"
+    },
+    {
+      "name": "experiment/android-warm-fixtures-20261208",
+      "sha": "357593099f744232d5643fb580a567f92459c8a6"
+    },
+    {
+      "name": "experiment/aosp-cellular-baseline",
+      "sha": "c1314fcf8e9ffbe3d456864911e8f3f022b21d88"
+    },
+    {
+      "name": "experiment/aosp-image-pr-109",
+      "sha": "fd65f4c8c6c491ef17fe7e8b68d3ff5fab2b53c4"
+    },
+    {
+      "name": "experiment/aosp-image-pr-111",
+      "sha": "6201f43dd9c54141c5e9c5ee45f13e1f82cdd07b"
+    },
+    {
+      "name": "experiment/authz-executable-model",
+      "sha": "52b0f04673d3beba01604f4d595b60613c1db720"
+    },
+    {
+      "name": "experiment/ci-case-cost-shadow",
+      "sha": "aae58e326892b25a36def99b8b8610738b12b3e0"
+    },
+    {
+      "name": "experiment/interactive-duplicate-negative",
+      "sha": "5e2daf7d8cb3b1c8f99380ebd849b52f6ab58e86"
+    },
+    {
+      "name": "experiment/model-evidence-calibration",
+      "sha": "0121136fb8b381170ab33b675a08589fed9f8555"
+    },
+    {
+      "name": "experiment/release-multipath-diagnosis-v063",
+      "sha": "95ebb8e15907885a75c0c2bbbcd93d451099827e"
+    },
+    {
+      "name": "experiment/sched-bench-retest",
+      "sha": "74c972cd38cbdc3e106947d767d78d20aa993c7c"
+    },
+    {
+      "name": "experiment/unified-single-engine-20261206",
+      "sha": "9773d0e81225e6a84c04c83310472ce8646fc012"
+    },
+    {
+      "name": "feat/android-vpn-issue-43",
+      "sha": "8198066f8f435e90ca27f26898852ba730dd4bf5"
+    },
+    {
+      "name": "feat/ci-evidence-offline-catalog",
+      "sha": "6813c4f642817424fa23a9ae044713393ac7ca34"
+    },
+    {
+      "name": "feat/ci-nightly-full-main-impact-optin",
+      "sha": "9add71f207608632f16cb11d55c4f5fe39e66543"
+    },
+    {
+      "name": "feat/join-code-approve-ui",
+      "sha": "aebc732bc662e3863086accde2a106c2ff6266a7"
+    },
+    {
+      "name": "feat/m9.1-temp-share",
+      "sha": "f78a8ed28ddb8c7028525d47947b5bc72b153715"
+    },
+    {
+      "name": "fix/android-test-baseline-ui",
+      "sha": "02cf00afe69d237bd56c5f52b401e6b4ec079cd6"
+    },
+    {
+      "name": "fix/dataplane-stats-publication",
+      "sha": "9de78c37079625a1b4e627b2690cfaaa23c67738"
+    },
+    {
+      "name": "fix/field-issues-f6-f19-f22",
+      "sha": "1d45c500accaf0e010bbe573e6c9c4aae2f91698"
+    },
+    {
+      "name": "fix/pr-207-windows-boot-id",
+      "sha": "3984950dfc3bcc46ace876bc9d6d3facdaac4216"
+    },
+    {
+      "name": "fix/r141-fixture-isolation",
+      "sha": "c5d86d52abbf3ce34dedb6aa1493a5a11c70fbc3"
+    },
+    {
+      "name": "fix/r197-r208",
+      "sha": "4a6468d8b08e767f683ddeb9cc8bd182b27b8b4f"
+    },
+    {
+      "name": "fix/release-interactive-duplicate-path",
+      "sha": "b4b6430eb84e2482e3ac29b5f847a851a53ebe7c"
+    },
+    {
+      "name": "fix/sandbox-relay-probe-egress",
+      "sha": "ea2e30be19da70ba66955ecc31f8c2a5099dc9fd"
+    },
+    {
+      "name": "fix/test-baseline-p0-p1",
+      "sha": "e336bf2809ebd287eaaebfc1c04bbac4ae7d4764"
+    },
+    {
+      "name": "fix/v050-core-validation-auth-runtime",
+      "sha": "252a88909f10d892fb545b4d072088af89629daa"
+    },
+    {
+      "name": "fix/v050-management-ui",
+      "sha": "cf394ad2960b905538de8f773e30e8d10000b3ce"
+    },
+    {
+      "name": "integrate/android-overview-terminal-20261208",
+      "sha": "765cc26083791682a7b6db1e173eb40628f7830b"
+    },
+    {
+      "name": "m2.4-anchor",
+      "sha": "fb271eadb7738aeed8df8f7129a5257c0b9ef9ef"
+    },
+    {
+      "name": "m2.5",
+      "sha": "b6beaa4e2f46dac657e9fd2a806b8c9610aeafbc"
+    },
+    {
+      "name": "m8.1-web-drive",
+      "sha": "0f51f29b15a32fc62706d5f4fafdcdeb8331682e"
+    },
+    {
+      "name": "release/kickoff-v0.6.3",
+      "sha": "74c644f0b2176e7c57d9bd20538e3638110e897c"
+    },
+    {
+      "name": "release/kickoff-v0.6.4",
+      "sha": "b4cf62fe81f78a2e6b4be41ba3e32b99b38a03a9"
+    },
+    {
+      "name": "release/kickoff-v0.6.5",
+      "sha": "e185501ea4692fe2ad899e86bbe1fac88fc6c3c6"
+    },
+    {
+      "name": "release/v0.6.10",
+      "sha": "c8b57b82300f5b04648de5f684459ff70cb216dd"
+    },
+    {
+      "name": "release/v0.6.11",
+      "sha": "1d8a879da06021241e25d024c8351b4cdab6cd99"
+    },
+    {
+      "name": "release/v0.6.3",
+      "sha": "2d2c1300e835872ac33db71d6658820601e2558b"
+    },
+    {
+      "name": "release/v0.6.4",
+      "sha": "a1c0f24de04cad52ad2e708964c41056e5814671"
+    },
+    {
+      "name": "review/mesh-v2-pr355-022601c8",
+      "sha": "fa6c7bf30e424a0718e34ee667f1c0df2dde85c4"
+    },
+    {
+      "name": "test/android-publication-guard-actual",
+      "sha": "eaeecbd2a4c5aa5d2d9d660e7fd32bfdcbe12045"
+    },
+    {
+      "name": "test/android-scope-leaf-pin-actual",
+      "sha": "f6f7e62ed4330a534231fc2538803c611cd8535c"
+    },
+    {
+      "name": "test/ci-cargo-evidence-hosted-safe-microfixture",
+      "sha": "8f8260cac9a298799f2eb60f4c564451ec4b0590"
+    },
+    {
+      "name": "test/ci-evidence-grouped-shadow",
+      "sha": "8507a1894878e3f8cfc33b49bd64fe5efee7634e"
+    },
+    {
+      "name": "test/ci-evidence-local-warm-shadow",
+      "sha": "9f898dbaffa3aeb2867aaac12758014ada750840"
+    },
+    {
+      "name": "test/ci-protected-artifact-ab-current",
+      "sha": "617ea904c3e099d4073728be9648a37c0efed9c4"
+    },
+    {
+      "name": "test/ci-protected-artifact-pilot-v4",
+      "sha": "a5877e23dd7df407605ab549c48bb723ea98d2f0"
+    },
+    {
+      "name": "test/integrate-341-342-exact-green",
+      "sha": "f4e14b6c218c1cd0618d08d0671c1bc086edf6ef"
+    },
+    {
+      "name": "test/integrate-353-359-361-exact-green",
+      "sha": "eb9585ae122555bd04d5634f12d94503deeba3ba"
+    },
+    {
+      "name": "test/mobile-enrollment-notification-20261206",
+      "sha": "3d52d4ba6c1ebede43ca7fedb22d8f3b8ed0e466"
+    },
+    {
+      "name": "test/portal-guest-attached-before-logout-20261226",
+      "sha": "f9ec21dce02d339cbfcf3a8f12553bb85a3e7761"
+    },
+    {
+      "name": "test/r57-isolated-diagnostic",
+      "sha": "bfb1e45a68903ab438ef5e01810fd0cda00bb833"
+    },
+    {
+      "name": "test/r86-prepost-363-diagnostic",
+      "sha": "4058b05e8aca11b2bec605b6aabea82aa85e14e5"
+    },
+    {
+      "name": "test/relay-continuity-timing",
+      "sha": "b25b3b497293050102c3068860c1c6c09645951b"
+    },
+    {
+      "name": "test/trojan-external-interop",
+      "sha": "fe1a3a6677764fe1fa44a4742e3d4b90c27eb9b5"
+    },
+    {
+      "name": "test/udp-egress-identity-actual",
+      "sha": "131859cf033a95b97ae97ef00efb27f6cea81167"
+    },
+    {
+      "name": "test/udp-egress-identity-differential",
+      "sha": "fa102b23ca4c8fb256b0f62701a02828845ab86e"
+    },
+    {
+      "name": "verify/v0.6.12-aosp",
+      "sha": "596df72dda44e848ff93cf4f8efc212dfb9116cc"
+    }
+  ],
+  "retained": [
+    {
+      "name": "claude/drive-gc-purge",
+      "sha": "3eded6a2a24f4913edcbcce08a355e29f0768a27"
+    },
+    {
+      "name": "diagnostic/android-registered-lifecycle-actual",
+      "sha": "9fe4e5c0a2ea3eaae6e606bb5c1a35af67477620"
+    },
+    {
+      "name": "diagnostic/android-registered-source-actual-jni",
+      "sha": "78e958376dde89b9e8d888269fad445e6aa7da55"
+    },
+    {
+      "name": "diagnostic/android-source-confirmation-clean",
+      "sha": "8d7c079a867231c35a975f209bb55ef25bd954f8"
+    },
+    {
+      "name": "diagnostic/ci-complete-shard",
+      "sha": "e59d6ff1bb0bf7e235504b8d40f1769b299b7b71"
+    },
+    {
+      "name": "diagnostic/ci-complete-shard-real",
+      "sha": "d6e1e73d9c2b84c0a33a551ee6de5a804b489ff6"
+    },
+    {
+      "name": "diagnostic/ci-grouped-three",
+      "sha": "ae070ae58cf353024e4a9314196cfead19a2f342"
+    },
+    {
+      "name": "diagnostic/ci-shard-reference-order",
+      "sha": "90cc078dd3ed6494eedcfe2e7faeabb6d5a1cc2d"
+    },
+    {
+      "name": "diagnostic/ci-shared-ab",
+      "sha": "12d04a80b44db19ea7fc0d63448fb7ef512979d6"
+    },
+    {
+      "name": "diagnostic/ci-shared-subset",
+      "sha": "b90d3488eaa87ac7818f7eb9417e7ab9ae19e30e"
+    },
+    {
+      "name": "diagnostic/ci-unit-timings",
+      "sha": "bb138eed1529957c0884c42d2aed9619226ba2e1"
+    },
+    {
+      "name": "diagnostic/ospf-exact-noop",
+      "sha": "512b0b722ac17a798bed3671146ced682d30b033"
+    },
+    {
+      "name": "diagnostic/pr392-relay-budget",
+      "sha": "a2d964294775b6af71af7547e0eb152ee5c8f400"
+    },
+    {
+      "name": "diagnostic/r57-deferred-stream-regression",
+      "sha": "f3f7931a97dbd8a2da2b0580e2f90152c12785aa"
+    },
+    {
+      "name": "diagnostic/r86-current-main",
+      "sha": "330feb0271083a63e424e37fa450f688bb121477"
+    },
+    {
+      "name": "diagnostic/task-authority-confirmation-native",
+      "sha": "232c3a7312a2359dc931b09108630e0003f9ac78"
+    },
+    {
+      "name": "diagnostic/task-authority-integrated-main",
+      "sha": "9201e68e69d3cadc60ca7ff6f4fe950046a32d6a"
+    },
+    {
+      "name": "diagnostic/task-authority-real-bound-dispatch",
+      "sha": "327b7fffda36ac4108e3edc931f4dce66987ce67"
+    },
+    {
+      "name": "docs/mobile-forest-design-baseline",
+      "sha": "96f3b998efb081946586ff518209ee1acf44e9e3"
+    },
+    {
+      "name": "docs/sync-requirements-matrix-20261226",
+      "sha": "f890470145f0b3e7221d8da8e77073d25a597816"
+    },
+    {
+      "name": "feat/android-registered-workspace-delivery",
+      "sha": "50d24330c6176f8ff6f9acfb3b7f637cf5008ae7"
+    },
+    {
+      "name": "feat/mesh-v2-optin-daemon-integration",
+      "sha": "26d2bdc4a7916a58ec77a905ed8be460939a5f60"
+    },
+    {
+      "name": "feat/r275-official-discovery-default",
+      "sha": "bb0dc92d4d41730572ef6d4caad59b0f34e14829"
+    },
+    {
+      "name": "feat/r278-privacy-verification",
+      "sha": "f9bfaef0eaa99eaba0bc952ecbd249cb5cedbee7"
+    },
+    {
+      "name": "feat/r303-android-forest-compose",
+      "sha": "c4e4cd6f9eb03576873983a6245408882258a709"
+    },
+    {
+      "name": "fix/rebuild-debounce",
+      "sha": "2c3a28291a8f5e422b40fa16bd78eb5531b9a0ab"
+    },
+    {
+      "name": "fix/relay-rate-limit",
+      "sha": "66ddafadc43ca342e3feac5184ec72d538bce7fa"
+    },
+    {
+      "name": "integrate/requirements-portal-349-350-20261226",
+      "sha": "a05ea5b095b6f45ebbc7645b2ac6e7fa8c554689"
+    },
+    {
+      "name": "main",
+      "sha": "ec42b9fad85dabbdfaa388f491940ae821df113b"
+    },
+    {
+      "name": "release/v0.6.12",
+      "sha": "768a4b13f2b005146df84b90c10b74e66b21065d"
+    },
+    {
+      "name": "test/ci-evidence-artifact-pilot",
+      "sha": "4ee735492fab9e3fd84a1e055969feec389cad06"
+    },
+    {
+      "name": "test/workspace-bound-directory-hedge",
+      "sha": "f3722dd2c7ee165644b13577ef9f03d728c2be01"
+    },
+    {
+      "name": "test/workspace-explicit-http-nic-bound-paths",
+      "sha": "c21a3f8ab41460eb0c66be9a73b695b829a0eedc"
+    },
+    {
+      "name": "test/workspace-renamed-baseline-actual",
+      "sha": "e20755debc2e01a177bafc030257f7172312fb6d"
+    },
+    {
+      "name": "test/workspace-rust-http-bound-connector",
+      "sha": "368bd0d78815ea17257bd3d152636a25c61a4e8f"
+    }
+  ]
+}
