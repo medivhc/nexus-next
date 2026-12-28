@@ -63,10 +63,10 @@ async fn phone_ticket(w: &World, available: &str) -> Value {
     panic!("phone 上一直没有出现审批单");
 }
 
-fn temp_file(name: &str, bytes: &[u8]) -> String {
-    let dir = std::env::temp_dir().join(format!("nexus-r141-{}-{name}", std::process::id()));
-    std::fs::write(&dir, bytes).unwrap();
-    dir.display().to_string()
+fn temp_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.display().to_string()
 }
 
 async fn sensor_audit(w: &World, label: &str) -> Vec<(String, String, Option<String>)> {
@@ -202,8 +202,10 @@ scenario! {
         assert!(w.cli_ok("phone", &["approval", "ls"]).await["approvals"].as_array().unwrap().is_empty());
 
         // MCP 拍照：照片作为 image 内容交回。
+        // 仿真与真实用例可在同一进程并行运行，每次场景都需要独立文件目录。
+        let fixture_dir = tempfile::Builder::new().prefix("nexus-r141-").tempdir().unwrap();
         let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
-        let photo = temp_file("photo.jpg", &jpeg);
+        let photo = temp_file(fixture_dir.path(), "photo.jpg", &jpeg);
         let input = format!(
             "{}\n{}\n",
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
@@ -242,7 +244,7 @@ scenario! {
             w.cli_ok("phone", &["approval", "approve", t["id"].as_str().unwrap()]).await;
             let job = host_take(&w, "photo,audio").await;
             assert_eq!(job["maxMs"], 2000, "{job}");
-            let clip = temp_file("clip.m4a", &[0, 0, 0, 24]);
+            let clip = temp_file(fixture_dir.path(), "clip.m4a", &[0, 0, 0, 24]);
             let out = w.cli("phone", &["sensor", "host", "fulfil", job["id"].as_str().unwrap(), "--file", &clip, "--mime", "audio/mp4", "--duration-ms", "9000"]).await;
             assert_eq!(out.code, 107, "{}", out.stderr);
         };
