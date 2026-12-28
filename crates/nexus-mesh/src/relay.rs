@@ -121,12 +121,10 @@ fn select_udp_forward(
     for e in table.values_mut().filter(|e| e.sink.same_connection(&PeerSink::Udp(src))) {
         e.last_seen = now;
     }
-    let target = table.get_mut(&dst)?;
-    if matches!(target.sink, PeerSink::Udp(_)) {
-        // A receive-only peer is active while relayed traffic is being sent to it.
-        target.last_seen = now;
-    }
-    Some(target.sink.clone())
+    // A send attempt is not proof of destination liveness. MeshNode
+    // maintenance sends signed registration every 25 ticks (1.25s Router /
+    // 5s Leaf), even while receive-only; only inbound activity extends TTL.
+    table.get(&dst).map(|target| target.sink.clone())
 }
 
 fn wall_time_secs() -> u64 {
@@ -309,6 +307,27 @@ fn register_signed_peer(
         RegisteredEntry { owner_id, sink, last_seen: Instant::now() },
     );
     true
+}
+
+/// A stream can replace its own current registration without evicting a
+/// different peer when the table is full. Only remove the old record if its
+/// owner and connection still match; never remove a newer owner's record.
+fn register_stream_peer(
+    table: &mut HashMap<NodeId, RegisteredEntry>,
+    old: Option<NodeId>,
+    id: NodeId,
+    owner_id: u64,
+    sink: PeerSink,
+) -> bool {
+    if let Some(old_id) = old {
+        if old_id != id && table.get(&old_id).is_some_and(|e| {
+            e.owner_id == owner_id && e.sink.same_connection(&sink)
+        }) {
+            // Removing this owned slot guarantees room for the new registration.
+            table.remove(&old_id);
+        }
+    }
+    register_signed_peer(table, id, owner_id, sink)
 }
 
 /// Local experimental relay; not suitable for production.
@@ -543,23 +562,14 @@ async fn serve_stream_peer(
                 match decode_relay_packet(&frame) {
                     Some(RelayPacket::RegisterSigned { node_id, ts_secs, signature }) => {
                         if verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
-                            {
-                                let mut guard = table.write().await;
-                                if !register_signed_peer(
-                                    &mut guard,
-                                    node_id,
-                                    owner_id,
-                                    PeerSink::Stream(tx.clone()),
-                                ) {
-                                    break;
-                                }
-                                // One stream has one current registration. Never retain a
-                                // protected stale entry if this stream switches identities.
-                                if let Some(old) = registered {
-                                    if old != node_id && guard.get(&old).is_some_and(|e| e.owner_id == owner_id) {
-                                        guard.remove(&old);
-                                    }
-                                }
+                            if !register_stream_peer(
+                                &mut *table.write().await,
+                                registered,
+                                node_id,
+                                owner_id,
+                                PeerSink::Stream(tx.clone()),
+                            ) {
+                                break;
                             }
                             registered = Some(node_id);
                             let ack = [RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK];
@@ -575,7 +585,7 @@ async fn serve_stream_peer(
                     }
                     Some(RelayPacket::Forward { dst, payload }) => {
                         let sink = {
-                            let mut guard = table.write().await;
+                            let guard = table.read().await;
                             if !registered.is_some_and(|id| {
                                 guard
                                     .get(&id)
@@ -583,12 +593,7 @@ async fn serve_stream_peer(
                             }) {
                                 continue;
                             }
-                            guard.get_mut(&dst).map(|e| {
-                                if matches!(e.sink, PeerSink::Udp(_)) {
-                                    e.last_seen = Instant::now();
-                                }
-                                e.sink.clone()
-                            })
+                            guard.get(&dst).map(|e| e.sink.clone())
                         };
                         if let Some(target) = sink {
                             dispatch_to_sink(&udp_socket, target, payload).await;
@@ -707,9 +712,16 @@ mod tests {
             e.last_seen = now - Duration::from_secs(1);
         }
         assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
-        for id in [ids[0], ids[1], dst] {
+        for id in ids {
             assert_eq!(table[&id].last_seen, now);
         }
+        assert_eq!(table[&dst].last_seen, now - Duration::from_secs(1));
+        // Outbound traffic alone must not keep a dead destination registered.
+        table.get_mut(&dst).unwrap().last_seen = now - PEER_ENTRY_TTL;
+        assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
+        sweep_expired_peers(&mut table, now);
+        assert!(!table.contains_key(&dst));
+        assert!(register_signed_peer(&mut table, dst, 1, PeerSink::Udp(dst_addr)));
         for port in 6000..7000 {
             let src = SocketAddr::from(([127, 0, 0, 1], port));
             assert!(register_signed_peer(&mut table, ids[0], 4, PeerSink::Udp(src)));
@@ -722,6 +734,34 @@ mod tests {
     fn stream_sink() -> PeerSink {
         let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
         PeerSink::Stream(tx)
+    }
+
+    #[test]
+    fn stream_replaces_own_slot_at_capacity_without_eviction() {
+        let mut table = HashMap::new();
+        let old = NodeId([1; 32]);
+        let new = NodeId([2; 32]);
+        let stream = stream_sink();
+        assert!(register_stream_peer(&mut table, None, old, 1, stream.clone()));
+        for i in 0..MAX_PEERS - 1 {
+            let mut bytes = [0; 32];
+            bytes[0] = i as u8;
+            assert!(register_signed_peer(
+                &mut table,
+                NodeId(bytes),
+                i as u64 + 2,
+                PeerSink::Udp(SocketAddr::from(([127, 0, 0, 1], 9000 + i as u16))),
+            ));
+        }
+        assert_eq!(table.len(), MAX_PEERS);
+        assert!(register_stream_peer(&mut table, Some(old), new, 1, stream));
+        assert!(!table.contains_key(&old));
+        assert_eq!(table.len(), MAX_PEERS);
+        assert_eq!(table[&new].owner_id, 1);
+        // An older stream cannot clear the new owner's slot.
+        let stranger = stream_sink();
+        assert!(!register_stream_peer(&mut table, Some(new), NodeId([3; 32]), 999, stranger));
+        assert_eq!(table[&new].owner_id, 1);
     }
 
     #[test]
