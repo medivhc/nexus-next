@@ -29,6 +29,7 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "L0 检查脚本自检",
         "L0 clippy",
         "vendor iroh 路径选择单测",
+        "vendor noq-proto 交互冗余回归",
     ),
     "l1-core": (
         "L1 纯逻辑",
@@ -139,6 +140,25 @@ def should_run(group: str, step: str) -> bool:
     return STEP_TO_SHARD[step] == group
 
 
+def vendor_noq_required(groups_json: str) -> bool:
+    """Full or uncertain impact requires the excluded vendor test.
+
+    The current impact map always selects every shard for vendor, wire and
+    other unknown/global changes. Only a known strict subset may skip here.
+    """
+    known = set(SHARD_NAMES) - {"build", "l0"}
+    try:
+        groups = json.loads(groups_json)
+        if type(groups) is not list or any(type(g) is not str for g in groups):
+            return True
+        selected = set(groups)
+        if len(selected) != len(groups) or not selected <= known:
+            return True
+        return selected == known
+    except (TypeError, ValueError):
+        return True
+
+
 def record(path: str, name: str, seconds: float, status: int, command: list[str]) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--status", required=True, type=int)
     p_rec.add_argument("command", nargs=argparse.REMAINDER)
 
+    p_vendor = sub.add_parser("vendor-noq", help="full/unknown impact requires excluded vendor test")
+    p_vendor.add_argument("groups_json")
     sub.add_parser("verify-coverage", help="fail if ci.sh steps and shard map drift")
     sub.add_parser("list", help="print shard names")
 
@@ -177,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
+        return 0
+    if args.cmd == "vendor-noq":
+        print("run" if vendor_noq_required(args.groups_json) else "skip")
         return 0
     if args.cmd == "record":
         command = list(args.command)
