@@ -5510,8 +5510,8 @@ async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str,
         Ok(a) if a.ip().is_loopback() => a,
         _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel requires a loopback address"),
     };
-    // Side-effect-free local capability check; no producer TCP connection
-    // is opened until an actual downloader connects to this listener.
+    // Local capability check only. Actual remote protocol support and HTTP
+    // registration are established by the first typed connection; no probe.
     match call(ctl, CtlRequest::WorkspaceHttpCapability { node: node.to_string(), name: name.to_string() }).await {
         Ok(CtlResponse::Ok) => {}
         Ok(CtlResponse::Error(e)) => {
@@ -5533,12 +5533,25 @@ async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str,
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_workspace_http(ctl, node, name).await else { return };
+                    let started=std::time::Instant::now();
+                    let opened=open_workspace_http(ctl, node, name).await;
+                    if std::env::var_os("NEXUS_DIAG_HTTP_FORWARD_OPEN").as_deref()==Some(std::ffi::OsStr::new("1")) {
+                        eprintln!("NX_HTTP_FORWARD_OPEN {} {}",started.elapsed().as_micros(),u8::from(opened.is_ok()));
+                    }
+                    let mut session = opened.map_err(|(code,kind,_)| (code,kind))?;
                     let (mut rd, mut wr) = socket.into_split();
                     workspace_http_pipe(&mut session, &mut rd, &mut wr).await;
+                    Ok::<(), (i32, &'static str)>(())
                 });
             }
-            Some(()) = futures_util::StreamExt::next(&mut conns), if !conns.is_empty() => {}
+            Some(result) = futures_util::StreamExt::next(&mut conns), if !conns.is_empty() => {
+                if let Err((code, kind)) = result {
+                    // No raw URLs or peer messages; explicit version failure
+                    // ends this opt-in listener, never silently opens generic.
+                    sink.err(format!("Workspace HTTP connection failed: {kind}\n").as_bytes());
+                    if code == EXIT_VERSION { return code; }
+                }
+            }
         }
     }
 }
@@ -5669,7 +5682,12 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let Ok(mut session) = open_connect(ctl, node, name, port).await else { return };
+                    let started=std::time::Instant::now();
+                    let opened=open_connect(ctl, node, name, port).await;
+                    if std::env::var_os("NEXUS_DIAG_HTTP_FORWARD_OPEN").as_deref()==Some(std::ffi::OsStr::new("1")) {
+                        eprintln!("NX_HTTP_FORWARD_OPEN {} {}",started.elapsed().as_micros(),u8::from(opened.is_ok()));
+                    }
+                    let Ok(mut session) = opened else { return };
                     let (mut rd, mut wr) = socket.into_split();
                     pipe(&mut session, &mut rd, &mut wr).await;
                 });
@@ -7333,6 +7351,64 @@ mod tests {
         let mut sink=super::Captured::default();
         assert_ne!(super::workspace_http_listen(&old,"home","web","127.0.0.1:0",&mut sink).await,0);
         assert_eq!(old.0.get(),2); // capability only, never an upstream connect probe
+    }
+
+    #[tokio::test]
+    async fn workspace_http_old_remote_version_ends_listener_without_generic_fallback() {
+        use super::{Ctl,Sink};
+        use nexus_runtime::{CtlClient,ctl_session};
+        use nexus_wire::{CtlRequest,CtlResponse,ErrorCode,WireError};
+        use std::cell::{Cell,RefCell};
+        use std::rc::Rc;
+        use tokio::io::AsyncReadExt;
+        struct OldRemote { capabilities:Cell<u32>, typed:Cell<u32> }
+        impl Ctl for OldRemote {
+            async fn open(&self, req:CtlRequest)->std::io::Result<CtlClient> {
+                let response=match &req {
+                    CtlRequest::WorkspaceHttpCapability { .. } => {
+                        self.capabilities.set(self.capabilities.get()+1);CtlResponse::Ok
+                    }
+                    CtlRequest::WorkspaceHttpConnect { .. } => {
+                        self.typed.set(self.typed.get()+1);
+                        CtlResponse::Error(WireError::new(ErrorCode::UnsupportedVersion,"old remote"))
+                    }
+                    _ => panic!("unexpected generic fallback"),
+                };
+                let ((_,_,server),client)=ctl_session(req,None);
+                server.tx.try_send(response).unwrap();
+                Ok(client)
+            }
+        }
+        struct Capture { address:Rc<RefCell<Option<std::net::SocketAddr>>>, ready:Rc<tokio::sync::Notify>, errors:Vec<u8> }
+        impl Sink for Capture {
+            fn out(&mut self, bytes:&[u8]) {
+                let text=std::str::from_utf8(bytes).unwrap();
+                let addr=text.split(" → ").nth(1).unwrap().split('（').next().unwrap().parse().unwrap();
+                *self.address.borrow_mut()=Some(addr);
+                self.ready.notify_one();
+            }
+            fn err(&mut self, bytes:&[u8]) {self.errors.extend_from_slice(bytes);}
+        }
+        let old=OldRemote { capabilities:Cell::new(0),typed:Cell::new(0) };
+        let address=Rc::new(RefCell::new(None));
+        let ready=Rc::new(tokio::sync::Notify::new());
+        let mut sink=Capture {address:address.clone(),ready:ready.clone(),errors:vec![]};
+        let listen=super::workspace_http_listen(&old,"home","web","127.0.0.1:0",&mut sink);
+        let call=async {
+            ready.notified().await;
+            let addr=(*address.borrow()).unwrap();
+            let mut tcp=tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut data=Vec::new();
+            let _=tcp.read_to_end(&mut data).await;
+            assert!(data.is_empty(),"unsupported remote returned service data");
+        };
+        let (code,())=tokio::time::timeout(std::time::Duration::from_secs(3),async {tokio::join!(listen,call)}).await.unwrap();
+        assert_eq!(code,super::EXIT_VERSION);
+        assert_eq!(old.capabilities.get(),1);
+        assert_eq!(old.typed.get(),1);
+        assert!(std::str::from_utf8(&sink.errors).unwrap().contains("version"));
+        let addr=(*address.borrow()).unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err(),"unsupported remote left listener active");
     }
 
     #[tokio::test]
