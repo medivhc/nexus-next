@@ -98,19 +98,19 @@ class Device:
     def shell(self, *args, check=True, timeout=60):
         return self.adb("shell", shlex.join(map(str, args)), check=check, timeout=timeout)
 
-    def nexus_raw(self, *args, timeout=45, data_dir=DATA):
+    def nexus_raw(self, *args, timeout=45, data_dir=DATA, json_flag=True):
         return subprocess.run(
             [
                 self.adb_bin, "-s", self.serial, "shell",
-                shlex.join(["env", f"NEXUS_DATA_DIR={data_dir}", f"{self.remote}/nexus", *args, "--json"]),
+                shlex.join(["env", f"NEXUS_DATA_DIR={data_dir}", f"{self.remote}/nexus", *args, *(["--json"] if json_flag else [])]),
             ],
             capture_output=True,
             text=True,
             timeout=timeout,
         )
 
-    def nexus(self, *args, check=True, timeout=45, data_dir=DATA):
-        p = self.nexus_raw(*args, timeout=timeout, data_dir=data_dir)
+    def nexus(self, *args, check=True, timeout=45, data_dir=DATA, json_flag=True):
+        p = self.nexus_raw(*args, timeout=timeout, data_dir=data_dir, json_flag=json_flag)
         if check and p.returncode != 0:
             raise RuntimeError(
                 f"Android nexus {' '.join(args)} 失败（{p.returncode}）\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}"
@@ -764,9 +764,28 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
                 return value if value["state"]=="authority_confirmed_not_executed" else None
             receipt=wait_for("authority receipt in Android record",receipt_view,timeout=70)
             job=receipt["authority_receipt_job_id"]
-            remote=device.nexus("job","authority","status","--authority",target,job,data_dir=staged_dir)
-            assert remote["job"]["id"]==job and remote["job"]["status"]=="queued"
-            assert bytes(remote["job"]["input"])==b"native-screen-echo"
+            # Authority status always emits JSON; it does not accept --json.
+            remote=device.nexus("job","authority","status","--authority",target,
+                "--reason","verify disposable Android task receipt",job,data_dir=staged_dir,json_flag=False)
+            assert remote["schema"]=="nexus.task-authority.receipt.v1"
+            assert bytes(remote["authority"]).hex()==target and bytes(remote["target"]).hex()==target
+            record=remote["job"]
+            assert record["id"]==job and record["status"]=="queued" and record["owner"]==owner
+            assert record["capability"]=="echo" and record["input_bytes"]==len(b"native-screen-echo")
+            assert receipt["input_hex"]==b"native-screen-echo".hex()
+            # Status deliberately redacts the input bytes. Independently check the
+            # exact queued Job prefix in the isolated authority's persisted postcard
+            # snapshot, without logging or decoding any claim token. This prefix is
+            # pinned to core Job field order and Queued enum index 0; all fixture
+            # strings are short ASCII, so their postcard length is one byte.
+            def short_field(value):
+                assert isinstance(value, bytes) and len(value)<128
+                return bytes([len(value)])+value
+            prefix=(short_field(job.encode("ascii"))+short_field(b"echo")+
+                    short_field(owner.encode("ascii"))+b"\x00"+
+                    short_field(b"native-screen-echo"))
+            snapshot=(directory/"admin"/"authority-jobs-v1.bin").read_bytes()
+            assert snapshot.count(prefix)==1, "authority must durably persist the exact queued input for this job"
             device.shell("input","keyevent","KEYCODE_BACK")
             print("TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_RECEIPT_PASS")
     device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
