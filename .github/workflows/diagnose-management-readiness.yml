@@ -1,0 +1,86 @@
+# Diagnostic only. Never a required/merge gate; remove diagnostic branch after use.
+name: Diagnose management owner readiness
+on:
+  push:
+    branches: [diagnostic/management-readiness]
+    paths: ['.github/workflows/diagnose-management-readiness.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact fixture and base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = c4115c1403cf5c50ac9315e72cb59aa4a08153ca
+          test "$(git rev-parse HEAD^^)" = ec42b9fad85dabbdfaa388f491940ae821df113b
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/diagnose-management-readiness.yml
+          git rev-parse HEAD HEAD^ HEAD^^
+          git diff --stat HEAD^^ HEAD
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Restore Cargo registry and git
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Install compiler object cache
+        id: compiler-cache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Probe compiler cache
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
+      - name: Run independent repetitions and full CI management step
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/management-readiness"
+          mkdir -p "$logs"
+          # Match the normal CI test environment: no simulation seed override
+          # and no test-thread override, no ignored tests enabled.
+          rustc -vV | tee "$logs/toolchain.log"
+          cargo -V | tee -a "$logs/toolchain.log"
+          printf 'checkout=%s\nfixture=%s\nbase=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^)" "$(git rev-parse HEAD^^)" | tee "$logs/commits.log"
+          status=0
+          for n in 1 2 3 4 5; do
+            echo "::group::Fresh real scenario $n"
+            rc=0
+            cargo test --locked --quiet -p nexus-cli --test management -- native_http_fault_changes_are_confirmed_scoped_and_atomic::real --exact --nocapture 2>&1 | tee "$logs/target-$n.log" || rc=$?
+            printf 'target-%s=%s\n' "$n" "$rc" | tee -a "$logs/status.log"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then status=1; fi
+          done
+          # Exact, unfiltered command from tools/ci.sh "Product V1 ...";
+          # includes the full management integration binary and its peers.
+          rc=0
+          cargo test --locked --quiet -p nexus-cli --test service_health --test flow_diagnostics --test management --test management_settings 2>&1 | tee "$logs/full-management.log" || rc=$?
+          printf 'full-management=%s\n' "$rc" | tee -a "$logs/status.log"
+          if [ "$rc" -ne 0 ]; then status=1; fi
+          exit "$status"
+      - name: Upload all diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: management-readiness-diagnostic
+          path: ${{ runner.temp }}/management-readiness/
+          retention-days: 7
+          if-no-files-found: warn
