@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -19,7 +20,7 @@ use nexus_mesh_core::ospf::{
 };
 use nexus_mesh_core::types::{NetworkId, NodeId, NodeRole};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::engine::MultiTransportPeer;
 
@@ -187,6 +188,8 @@ pub struct OspfControlPlane {
     device_names: RwLock<BTreeMap<NodeId, String>>,
     static_overrides: RwLock<StaticOverrideMap>,
     snapshot: RwLock<TopologySnapshot>,
+    topology_update: Mutex<()>,
+    topology_dirty: AtomicBool,
 }
 
 impl OspfControlPlane {
@@ -221,6 +224,8 @@ impl OspfControlPlane {
             device_names: RwLock::new(BTreeMap::new()),
             static_overrides: RwLock::new(BTreeMap::new()),
             snapshot: RwLock::new(snapshot),
+            topology_update: Mutex::new(()),
+            topology_dirty: AtomicBool::new(false),
         })
     }
 
@@ -257,6 +262,10 @@ impl OspfControlPlane {
     }
 
     pub async fn snapshot(&self) -> TopologySnapshot {
+        if self.topology_dirty.load(Ordering::Acquire) {
+            let _update = self.topology_update.lock().await;
+            self.rebuild_if_dirty().await;
+        }
         self.snapshot.read().await.clone()
     }
 
@@ -265,8 +274,15 @@ impl OspfControlPlane {
     }
 
     pub async fn register_device_name(&self, node_id: NodeId, name: String) {
-        self.device_names.write().await.insert(node_id, name);
-        self.rebuild_snapshot().await;
+        let _update = self.topology_update.lock().await;
+        let mut names = self.device_names.write().await;
+        if names.get(&node_id) == Some(&name) {
+            return;
+        }
+        self.topology_dirty.store(true, Ordering::Release);
+        names.insert(node_id, name);
+        drop(names);
+        self.rebuild_if_dirty().await;
     }
 
     /// 更新本机邻接链路或子网宣告，递增 LSA 序号并广播给所有直连邻居。
@@ -275,14 +291,16 @@ impl OspfControlPlane {
         neighbors: Vec<NeighborLink>,
         proxy_subnets: Vec<SubnetAnnouncement>,
     ) -> io::Result<LinkStateAdvertisement> {
-        *self.local_neighbors.write().await = neighbors.clone();
-        *self.local_subnets.write().await = proxy_subnets.clone();
-
-        let next_seq = {
-            let mut s = self.seq.write().await;
-            *s += 1;
-            *s
-        };
+        let update = self.topology_update.lock().await;
+        let mut local_neighbors = self.local_neighbors.write().await;
+        let mut local_subnets = self.local_subnets.write().await;
+        let mut seq = self.seq.write().await;
+        let mut last_lsa_seq = self.last_lsa_seq.write().await;
+        let mut lsdb = self.lsdb.write().await;
+        *local_neighbors = neighbors.clone();
+        *local_subnets = proxy_subnets.clone();
+        *seq += 1;
+        let next_seq = *seq;
         if let Some(store) = &self.seq_store {
             store.save(next_seq);
         }
@@ -294,9 +312,20 @@ impl OspfControlPlane {
             neighbors,
             proxy_subnets,
         };
-        let _ = self.lsdb.write().await.apply_lsa(lsa.clone());
-        self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
-        self.rebuild_snapshot().await;
+        let (accepted, _, changed) = lsdb.apply_lsa_update(lsa.clone());
+        if changed {
+            self.topology_dirty.store(true, Ordering::Release);
+        }
+        if accepted {
+            last_lsa_seq.insert(lsa.origin, lsa.seq);
+        }
+        drop(lsdb);
+        drop(last_lsa_seq);
+        drop(seq);
+        drop(local_subnets);
+        drop(local_neighbors);
+        self.rebuild_if_dirty().await;
+        drop(update);
 
         // 将本机 LSA 发给直连邻居（若配置签名种子则发送 SignedLsa，支持安全多跳泛洪）。
         if let Some(ref seed) = self.local_seed {
@@ -328,15 +357,24 @@ impl OspfControlPlane {
                 if !verify_lsa_signature(&lsa, &sig_lo, &sig_hi) {
                     return Ok(false);
                 }
-                let last_seq = self.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                let update = self.topology_update.lock().await;
+                let mut last_lsa_seq = self.last_lsa_seq.write().await;
+                let last_seq = last_lsa_seq.get(&lsa.origin).copied();
                 if !check_lsa_seq_safe(last_seq, lsa.seq) {
                     return Ok(false);
                 }
-                let should_flood = self.lsdb.write().await.apply_lsa(lsa.clone());
-                if should_flood {
-                    self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                let mut lsdb = self.lsdb.write().await;
+                let (accepted, should_flood, changed) = lsdb.apply_lsa_update(lsa.clone());
+                if changed {
+                    self.topology_dirty.store(true, Ordering::Release);
                 }
-                self.rebuild_snapshot().await;
+                if accepted {
+                    last_lsa_seq.insert(lsa.origin, lsa.seq);
+                }
+                drop(lsdb);
+                drop(last_lsa_seq);
+                self.rebuild_if_dirty().await;
+                drop(update);
                 if should_flood && self.role == NodeRole::Router {
                     let env_bytes = ControlEnvelope::SignedLsa {
                         lsa: lsa.clone(),
@@ -350,21 +388,31 @@ impl OspfControlPlane {
             }
             ControlEnvelope::Lsa(lsa) => {
                 // 未签名 LSA 仅允许单跳来源自报（lsa.origin == from_peer），防止任意 peer 伪造其他节点 origin。
-                let last_seq = self.last_lsa_seq.read().await.get(&lsa.origin).copied();
+                let update = self.topology_update.lock().await;
+                let mut last_lsa_seq = self.last_lsa_seq.write().await;
+                let last_seq = last_lsa_seq.get(&lsa.origin).copied();
                 if lsa.origin != from_peer || !check_lsa_seq_safe(last_seq, lsa.seq) {
                     return Ok(false);
                 }
-                let should_flood = self.lsdb.write().await.apply_lsa(lsa.clone());
-                if should_flood {
-                    self.last_lsa_seq.write().await.insert(lsa.origin, lsa.seq);
+                let mut lsdb = self.lsdb.write().await;
+                let (accepted, should_flood, changed) = lsdb.apply_lsa_update(lsa.clone());
+                if changed {
+                    self.topology_dirty.store(true, Ordering::Release);
                 }
-                self.rebuild_snapshot().await;
+                if accepted {
+                    last_lsa_seq.insert(lsa.origin, lsa.seq);
+                }
+                drop(lsdb);
+                drop(last_lsa_seq);
+                self.rebuild_if_dirty().await;
+                drop(update);
                 if should_flood && self.role == NodeRole::Router {
                     self.flood_lsa(&lsa, Some(from_peer)).await;
                 }
                 Ok(should_flood)
             }
             ControlEnvelope::SyncRequest => {
+                let update = self.topology_update.lock().await;
                 let lsa = LinkStateAdvertisement {
                     origin: self.local_id,
                     seq: *self.seq.read().await,
@@ -373,6 +421,7 @@ impl OspfControlPlane {
                     neighbors: self.local_neighbors.read().await.clone(),
                     proxy_subnets: self.local_subnets.read().await.clone(),
                 };
+                drop(update);
                 if lsa.seq > 0 {
                     if let Some(peer) = self.peers.read().await.get(&from_peer).cloned() {
                         if let Ok(bytes) = ControlEnvelope::Lsa(lsa).encode() {
@@ -412,6 +461,14 @@ impl OspfControlPlane {
         }
     }
 
+    // Called only under topology_update; leave dirty set if the await is cancelled.
+    async fn rebuild_if_dirty(&self) {
+        if self.topology_dirty.load(Ordering::Acquire) {
+            self.rebuild_snapshot().await;
+            self.topology_dirty.store(false, Ordering::Release);
+        }
+    }
+
     async fn rebuild_snapshot(&self) {
         let routing = Arc::new(self.lsdb.read().await.compute_routing_table());
         let names = self.device_names.read().await.clone();
@@ -444,7 +501,7 @@ impl OspfControlPlane {
     }
 
     pub async fn local_address(&self) -> Option<NodeAddress> {
-        self.snapshot.read().await.ipam.get(&self.local_id)
+        self.snapshot().await.ipam.get(&self.local_id)
     }
 }
 
@@ -554,5 +611,188 @@ mod lsa_seq_restart_tests {
             .await
             .expect("publish");
         assert_eq!(lsa.seq, 1, "未挂载持久化时保持原有首次冷启动语义");
+    }
+}
+
+#[cfg(test)]
+mod topology_update_tests {
+    use super::*;
+    use nexus_mesh_core::ospf::{Ipv4Cidr, SubnetRouteDecision};
+    use std::collections::BTreeSet;
+
+    fn id(n: u8) -> NodeId {
+        NodeId([n; 32])
+    }
+
+    fn plane() -> OspfControlPlane {
+        OspfControlPlane::new(
+            id(1),
+            NodeRole::Router,
+            false,
+            NetworkId([9; 32]),
+            vec![id(1), id(2)],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn identical_new_sequence_does_not_rebuild_but_acl_is_immediate() {
+        let cp = plane();
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        let allowed = SubnetAnnouncement {
+            cidr,
+            allowed_sources: None,
+        };
+        let denied = SubnetAnnouncement {
+            cidr,
+            allowed_sources: Some(BTreeSet::new()),
+        };
+        cp.publish_local_state(vec![], vec![allowed.clone()])
+            .await
+            .unwrap();
+        let first = cp.snapshot().await;
+        for _ in 0..32 {
+            cp.publish_local_state(vec![], vec![allowed.clone()])
+                .await
+                .unwrap();
+            let same = cp.snapshot().await;
+            assert!(Arc::ptr_eq(&first.routing, &same.routing));
+            assert!(Arc::ptr_eq(&first.ipam, &same.ipam));
+            assert!(Arc::ptr_eq(&first.dns, &same.dns));
+        }
+        assert_eq!(cp.current_lsa_seq().await, 33);
+        assert!(matches!(
+            first.routing.lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::Forward { .. }
+        ));
+        cp.publish_local_state(vec![], vec![denied]).await.unwrap();
+        let denied = cp.snapshot().await;
+        assert!(!Arc::ptr_eq(&first.routing, &denied.routing));
+        assert!(matches!(
+            denied.routing.lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::DeniedByAcl { .. }
+        ));
+    }
+
+    async fn wait_for_dirty(cp: &OspfControlPlane) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !cp.topology_dirty.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_newer_version_cannot_be_overwritten_by_old() {
+        let cp = Arc::new(plane());
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        let lsa = |seq, allowed_sources| {
+            ControlEnvelope::Lsa(LinkStateAdvertisement {
+                origin: id(2),
+                seq,
+                role: NodeRole::Router,
+                public_backbone: false,
+                neighbors: vec![],
+                proxy_subnets: vec![SubnetAnnouncement {
+                    cidr,
+                    allowed_sources,
+                }],
+            })
+            .encode()
+            .unwrap()
+        };
+        let older = lsa(1, None);
+        let newer = lsa(2, Some(BTreeSet::new()));
+        // Stall the older rebuild before publication, then submit the newer
+        // version concurrently. It must not publish before the older one.
+        let blocked = cp.snapshot.write().await;
+        let a = Arc::clone(&cp);
+        let old_for_task = older.clone();
+        let first = tokio::spawn(async move {
+            a.on_control_payload(id(2), &old_for_task).await.unwrap()
+        });
+        wait_for_dirty(&cp).await;
+        let b = Arc::clone(&cp);
+        let second =
+            tokio::spawn(async move { b.on_control_payload(id(2), &newer).await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "newer update must wait for older publication"
+        );
+        drop(blocked);
+        assert!(first.await.unwrap());
+        assert!(second.await.unwrap());
+        assert!(!cp.on_control_payload(id(2), &older).await.unwrap());
+        assert_eq!(cp.last_lsa_seq.read().await.get(&id(2)), Some(&2));
+        let snapshot = cp.snapshot().await;
+        assert_eq!(snapshot.routing.subnet_gateways.len(), 1);
+        assert_eq!(
+            snapshot.routing.subnet_gateways[0].1.allowed_sources,
+            Some(BTreeSet::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_publication_rebuilds_before_next_read() {
+        let cp = Arc::new(plane());
+        let cidr = Ipv4Cidr::new([10, 21, 0, 0], 16).unwrap();
+        cp.publish_local_state(
+            vec![],
+            vec![SubnetAnnouncement {
+                cidr,
+                allowed_sources: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let blocked = cp.snapshot.write().await;
+        let worker = Arc::clone(&cp);
+        let task = tokio::spawn(async move {
+            worker
+                .publish_local_state(
+                    vec![],
+                    vec![SubnetAnnouncement {
+                        cidr,
+                        allowed_sources: Some(BTreeSet::new()),
+                    }],
+                )
+                .await
+                .unwrap();
+        });
+        wait_for_dirty(&cp).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(blocked);
+        assert!(matches!(
+            cp.snapshot()
+                .await
+                .routing
+                .lookup_subnet([10, 21, 0, 1], &id(2)),
+            SubnetRouteDecision::DeniedByAcl { .. }
+        ));
+        assert!(!cp.topology_dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn leaf_updates_advance_replay_protection_without_flooding() {
+        let cp = plane();
+        let raw = ControlEnvelope::Lsa(LinkStateAdvertisement {
+            origin: id(2),
+            seq: 1,
+            role: NodeRole::Leaf,
+            public_backbone: false,
+            neighbors: vec![],
+            proxy_subnets: vec![],
+        })
+        .encode()
+        .unwrap();
+        assert!(!cp.on_control_payload(id(2), &raw).await.unwrap());
+        assert_eq!(cp.last_lsa_seq.read().await.get(&id(2)), Some(&1));
+        let first = cp.snapshot().await;
+        assert!(!cp.on_control_payload(id(2), &raw).await.unwrap());
+        assert!(Arc::ptr_eq(&first.routing, &cp.snapshot().await.routing));
     }
 }
