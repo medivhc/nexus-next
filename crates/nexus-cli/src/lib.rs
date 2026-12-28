@@ -5510,16 +5510,15 @@ async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str,
         Ok(a) if a.ip().is_loopback() => a,
         _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel requires a loopback address"),
     };
-    // The internal helper is only for a published HTTP service (not arbitrary TCP).
-    // This does not grant access; the typed connect uses the normal service authorization.
-    match call(ctl, CtlRequest::Services { node: node.to_string() }).await {
-        Ok(CtlResponse::Services { services, .. }) if services.iter().any(|s| s.name == name && s.proto == "http") => {}
-        _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel requires a published HTTP service"),
-    }
-    // Fail before binding if the daemon cannot negotiate the scoped local request.
-    match open_workspace_http(ctl, node, name).await {
-        Ok(probe) => { let _ = tokio::time::timeout(std::time::Duration::from_secs(2), probe.tx.send(Input::Cancel)).await; }
-        Err((code, kind, msg)) => return fail(sink, code, kind, &msg),
+    // Side-effect-free local capability check; no producer TCP connection
+    // is opened until an actual downloader connects to this listener.
+    match call(ctl, CtlRequest::WorkspaceHttpCapability { node: node.to_string(), name: name.to_string() }).await {
+        Ok(CtlResponse::Ok) => {}
+        Ok(CtlResponse::Error(e)) => {
+            let (code,kind)=exit_for(e.code);
+            return fail(sink,code,kind,&e.message);
+        }
+        _ => return fail(sink,EXIT_INTERNAL,"internal","Workspace HTTP capability unavailable; update local daemon"),
     }
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -7322,7 +7321,7 @@ mod tests {
         impl Ctl for Old {
             async fn open(&self, req: CtlRequest) -> std::io::Result<CtlClient> {
                 self.0.set(self.0.get()+1);
-                assert!(matches!(req, CtlRequest::WorkspaceHttpConnect { .. }));
+                assert!(matches!(req, CtlRequest::WorkspaceHttpConnect { .. } | CtlRequest::WorkspaceHttpCapability { .. }));
                 let (call, client)=ctl_session(req,None);
                 drop(call); // old decoder closes the unknown local request
                 Ok(client)
@@ -7331,6 +7330,9 @@ mod tests {
         let old=Old(std::cell::Cell::new(0));
         assert!(open_workspace_http(&old,"home","web").await.is_err());
         assert_eq!(old.0.get(),1);
+        let mut sink=super::Captured::default();
+        assert_ne!(super::workspace_http_listen(&old,"home","web","127.0.0.1:0",&mut sink).await,0);
+        assert_eq!(old.0.get(),2); // capability only, never an upstream connect probe
     }
 
     #[tokio::test]

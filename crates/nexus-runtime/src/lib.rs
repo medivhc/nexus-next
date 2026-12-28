@@ -2186,6 +2186,7 @@ impl<T: Transport, S: System> Node<T, S> {
             CtlRequest::Connect { node, name } => return self.connect(&node, &name, None, agent, server, false).await,
             CtlRequest::ConnectGroup { node, name, port } => return self.connect(&node, &name, Some(port), agent, server, false).await,
             CtlRequest::WorkspaceHttpConnect { node, name } => return self.connect(&node, &name, None, agent, server, true).await,
+            CtlRequest::WorkspaceHttpCapability { node, name } => self.workspace_http_validate(&node, &name, agent.as_ref()).await.map(|_| CtlResponse::Ok),
             CtlRequest::PublishGroup { name, host, ports } => self.publish_group(name, host, ports).map(|path| CtlResponse::Published { path }),
             CtlRequest::ServiceGroups { node } => {
                 self.remote_groups(&node, agent_ref).await.map(|(node, groups)| CtlResponse::ServiceGroups { node, groups })
@@ -2356,7 +2357,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 带凭据的控制调用：凭据必须属于本网络，而且 agent 不能做管理操作。
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
-        if matches!(req, CtlRequest::WorkspaceHttpConnect { .. }) {
+        if matches!(req, CtlRequest::WorkspaceHttpConnect { .. } | CtlRequest::WorkspaceHttpCapability { .. }) {
             return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires local owner"));
         }
         if matches!(req, CtlRequest::TaskAuthorityOwner { .. } | CtlRequest::TaskAuthorityTarget { .. }) {
@@ -3952,11 +3953,36 @@ impl<T: Transport, S: System> Node<T, S> {
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await;
     }
 
+    /// Local-only negotiation and registration preflight; no upstream TCP
+    /// connection. Remote metadata is authenticated but may change later, so
+    /// each actual scoped connect rechecks it (not a remote atomic guarantee).
+    async fn workspace_http_validate(&self, node: &str, name: &str, agent: Option<&AgentCredential>) -> Result<(), WireError> {
+        if agent.is_some() {
+            return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires local owner"));
+        }
+        let device = self.resolve_for(node, None)?;
+        if device.node_id != self.me() && !<T::Conn as Connection>::supports_stream_abort() {
+            return Err(err(ErrorCode::UnsupportedVersion, "Workspace HTTP tunnel requires explicit transport abort support"));
+        }
+        let (_, services) = self.remote_services(node, None).await?;
+        if !services.iter().any(|service| service.name == name && service.proto == "http") {
+            return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires a published HTTP service"));
+        }
+        Ok(())
+    }
+
     /// `nexus connect`：调用方一侧把命令行的输入送到服务，把服务的输出送回命令行。
     async fn connect(&self, node: &str, name: &str, port: Option<u16>, agent: Option<AgentCredential>, server: CtlServer, abortable: bool) {
-        if abortable && (agent.is_some() || port.is_some()) {
-            let _ = server.tx.send(CtlResponse::Error(err(ErrorCode::Denied, "Workspace HTTP tunnel requires local owner and one service"))).await;
-            return;
+        if abortable {
+            let validated = if port.is_some() {
+                Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires one service"))
+            } else {
+                self.workspace_http_validate(node,name,agent.as_ref()).await
+            };
+            if let Err(e)=validated {
+                let _ = server.tx.send(CtlResponse::Error(e)).await;
+                return;
+            }
         }
         let body = match port {
             None => Request::SvcConnect { name: name.to_string() },
@@ -3975,6 +4001,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(e) => Err(e),
             };
             let addr = check.and_then(|()| match port {
+                None if abortable => self.services.borrow().iter().find(|s| s.name==name && s.proto=="http").map(|s|s.addr).ok_or_else(|| err(ErrorCode::Denied,"Workspace HTTP registration changed")),
                 None => self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))),
                 Some(port) => self.group_target(&device.name, name, nexus_net_core::port_group::PortProto::Tcp, port),
             });
@@ -3990,7 +4017,8 @@ impl<T: Transport, S: System> Node<T, S> {
             let client = async {
                 let mut near = near;
                 match read_response(&mut near).await {
-                    Ok(Response::Ok) => self.pump_pipe(near, server, abortable, |_| {}).await,
+                    Ok(Response::Ok) if abortable => self.pump_workspace_http(near, server, |_| {}).await,
+                    Ok(Response::Ok) => { self.pump_pipe(near, server).await; false },
                     Ok(Response::Error(e)) => {
                         let _ = server.tx.send(CtlResponse::Error(e)).await;
                         false
@@ -4017,14 +4045,11 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             return;
         }
-        if abortable && !<T::Conn as Connection>::supports_stream_abort() {
-            let _ = server.tx.send(CtlResponse::Error(err(ErrorCode::UnsupportedVersion, "Workspace HTTP tunnel requires explicit transport abort support"))).await;
-            return;
-        }
         for attempt in 0..2 {
             let failure = match self.open_stream(&device, body.clone(), agent.as_ref()).await {
                 Ok(stream) => {
-                    self.pump_pipe(stream, server, abortable, <T::Conn as Connection>::abort_stream).await;
+                    if abortable { self.pump_workspace_http(stream,server,<T::Conn as Connection>::abort_stream).await; }
+                    else { self.pump_pipe(stream,server).await; }
                     return;
                 }
                 Err(OpenError::StaleRoster) if attempt == 0 => {
@@ -4040,30 +4065,77 @@ impl<T: Transport, S: System> Node<T, S> {
         }
     }
 
-    async fn pump_pipe<St: AsyncRead + AsyncWrite + Unpin>(
-        &self, stream: St, mut server: CtlServer, abortable: bool, abort: impl FnOnce(&mut St),
+    /// Dedicated download-only pipe. The generic pump_pipe below is byte-for-byte
+    /// unchanged. Keep cancellation selectable while either direction is
+    /// backpressured. The caller owns a bounded HTTP request, not a TCP upload.
+    async fn pump_workspace_http<St: AsyncRead + AsyncWrite + Unpin>(
+        &self, stream: St, mut server: CtlServer, abort: impl FnOnce(&mut St),
     ) -> bool {
         if server.tx.send(CtlResponse::Ok).await.is_err() {
-            if abortable { let mut stream = stream; abort(&mut stream); }
-            return abortable;
+            let mut stream=stream;
+            abort(&mut stream);
+            return true;
+        }
+        let (mut rd,mut wr)=tokio::io::split(stream);
+        let mut request=Vec::<u8>::new();
+        let mut total=0usize;
+        const MAX_REQUEST:usize=256*1024;
+        let mut buf=vec![0u8;64*1024];
+        let mut pending:Option<CtlResponse>=None;
+        let cancelled=loop {
+            tokio::select! {
+                biased;
+                // Always poll control, even if pending request or body cannot move.
+                input=server.rx.recv()=>match input {
+                    Some(Input::Stdin(b)) if b.len()<=MAX_REQUEST.saturating_sub(total) => {
+                        total+=b.len();
+                        request.extend_from_slice(&b);
+                    }
+                    _=>break true,
+                },
+                n=wr.write(&request), if !request.is_empty()=>match n {
+                    Ok(n) if n>0=>{ drop(request.drain(..n)); }
+                    _=>break true,
+                },
+                permit=server.tx.reserve(), if pending.is_some()=>match permit {
+                    Ok(permit)=>{
+                        let value=pending.take().expect("guarded pending response");
+                        let end=matches!(value,CtlResponse::PipeEnd);
+                        permit.send(value);
+                        if end { break false; }
+                    }
+                    Err(_)=>break true,
+                },
+                n=rd.read(&mut buf), if pending.is_none()=>match n {
+                    Ok(n) if n>0=>pending=Some(CtlResponse::PipeData(buf[..n].to_vec())),
+                    Ok(_)=>pending=Some(CtlResponse::PipeEnd),
+                    Err(_)=>break true,
+                }
+            }
+        };
+        if cancelled {
+            let mut stream=rd.unsplit(wr);
+            abort(&mut stream);
+        }
+        cancelled
+    }
+
+    async fn pump_pipe<St: AsyncRead + AsyncWrite + Unpin>(&self, stream: St, mut server: CtlServer) {
+        if server.tx.send(CtlResponse::Ok).await.is_err() {
+            return;
         }
         let (mut rd, mut wr) = tokio::io::split(stream);
         let mut buf = vec![0u8; 64 * 1024];
         let (mut reading, mut writing) = (true, true);
-        let mut cancelled = false;
         while reading || writing {
             tokio::select! {
                 n = rd.read(&mut buf), if reading => match n {
                     Ok(0) | Err(_) => {
                         reading = false;
-                        if server.tx.send(CtlResponse::PipeEnd).await.is_err() && abortable {
-                            cancelled = true;
-                            break;
-                        }
+                        let _ = server.tx.send(CtlResponse::PipeEnd).await;
                     }
                     Ok(n) => {
                         if server.tx.send(CtlResponse::PipeData(buf[..n].to_vec())).await.is_err() {
-                            cancelled = abortable;
                             break;
                         }
                     }
@@ -4071,13 +4143,9 @@ impl<T: Transport, S: System> Node<T, S> {
                 input = server.rx.recv(), if writing => match input {
                     Some(Input::Stdin(b)) => {
                         if wr.write_all(&b).await.is_err() {
-                            if abortable { cancelled = true; break; }
                             writing = false;
                         }
                     }
-                    // Only the negotiated dedicated HTTP session changes EOF.
-                    // No generic Connect caller's half-close semantics change.
-                    _ if abortable => { cancelled = true; break; }
                     Some(_) | None => {
                         writing = false;
                         let _ = wr.shutdown().await;
@@ -4085,11 +4153,6 @@ impl<T: Transport, S: System> Node<T, S> {
                 },
             }
         }
-        if cancelled {
-            let mut stream = rd.unsplit(wr);
-            abort(&mut stream);
-        }
-        cancelled
     }
 
     // ------------------------------------------------------------ 统一入口与路由（M3.2）
@@ -6132,6 +6195,8 @@ mod tests {
             node.publish("web".into(),addr,"http".into(),vec![]).unwrap();
             let (local,mut producer)=tokio::io::duplex(4096);
             state.tcp_targets.borrow_mut().insert(addr,local);
+            node.workspace_http_validate("home","web",None).await.unwrap();
+            assert!(state.tcp_targets.borrow().contains_key(&addr),"capability check opened upstream");
             let ((_,_,server),mut client)=ctl_session(CtlRequest::Connect { node:"home".into(),name:"web".into() },None);
             let connect=node.connect("home","web",None,None,server,abortable);
             let producer_task=async {
@@ -6175,6 +6240,41 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(3),async { tokio::join!(connect,producer_task,client_task); }).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_http_capability_rejects_non_http_without_open() {
+        let state=Rc::new(TestState::default());
+        let node=Node::new(TestTransport::default(),TestSystem(state.clone()),"home").unwrap();
+        node.init(None).unwrap();
+        let addr="127.0.0.1:19192".parse().unwrap();
+        node.publish("tcp".into(),addr,"tcp".into(),vec![]).unwrap();
+        let (local,_peer)=tokio::io::duplex(128);
+        state.tcp_targets.borrow_mut().insert(addr,local);
+        assert!(node.workspace_http_validate("home","tcp",None).await.is_err());
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"tcp".into()},None);
+        node.connect("home","tcp",None,None,server,true).await;
+        assert!(matches!(client.rx.recv().await,Some(CtlResponse::Error(_))));
+        assert!(state.tcp_targets.borrow().contains_key(&addr),"typed denial opened non-HTTP upstream");
+    }
+
+    #[tokio::test]
+    async fn workspace_http_cancel_preempts_backpressured_response() {
+        let node=Node::new(TestTransport::default(),TestSystem(Rc::default()),"home").unwrap();
+        let (stream,mut producer)=tokio::io::duplex(64*1024);
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into()},None);
+        let aborted=Cell::new(false);
+        let pump=node.pump_workspace_http(stream,server,|_|aborted.set(true));
+        let writer=tokio::spawn(async move { producer.write_all(&vec![0u8;4*1024*1024]).await });
+        let cancel=async {
+            assert!(matches!(client.rx.recv().await,Some(CtlResponse::Ok)));
+            // Never consume body frames. Fill the 16-frame response channel.
+            while client.rx.len()<16 { tokio::task::yield_now().await; }
+            client.tx.send(Input::Cancel).await.unwrap();
+        };
+        let (cancelled,())=tokio::time::timeout(Duration::from_secs(3),async { tokio::join!(pump,cancel) }).await.unwrap();
+        assert!(cancelled && aborted.get());
+        assert!(writer.await.unwrap().is_err());
     }
 
     #[tokio::test]

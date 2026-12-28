@@ -1987,6 +1987,8 @@ pub enum CtlRequest {
     /// Local owner-only, disposable HTTP download tunnel. Unlike generic Connect, dropping or Cancel aborts this one stream.
     /// Appended for local-daemon capability negotiation; no remote Request variant changes.
     WorkspaceHttpConnect { node: String, name: String },
+    /// Side-effect-free local capability/HTTP registration check (no service socket opened).
+    WorkspaceHttpCapability { node: String, name: String },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2875,6 +2877,9 @@ mod tests {
         assert_eq!(&bytes[..2],&[0xb3,0x01]);
         assert!(matches!(postcard::from_bytes::<super::CtlRequest>(&bytes).unwrap(),
             super::CtlRequest::WorkspaceHttpConnect {node,name} if node=="home" && name=="web"));
+        let cap=super::CtlRequest::WorkspaceHttpCapability {node:"home".into(),name:"web".into()};
+        let cap_bytes=postcard::to_allocvec(&cap).unwrap();
+        assert_eq!(&cap_bytes[..2],&[0xb4,0x01]);
     }
 
     use super::*;
