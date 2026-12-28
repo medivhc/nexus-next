@@ -86,7 +86,19 @@ fn start(
     if stop.is_some() {
         return Err("已经在运行".into());
     }
+    // START/STOP is the actual native runtime serialization point. Retire
+    // before attempting any new runtime activation, and pin the selected
+    // app-private directory (never a task/JNI submit-supplied path).
+    #[cfg(target_os = "android")]
+    let _ = nexus_cli::retire_android_owner_runtime();
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    #[cfg(target_os = "android")]
+    let owner_activation = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)
+            .open(&data_dir).and_then(nexus_cli::begin_android_owner_runtime).ok()
+    };
     redirect_stderr(&data_dir.join("daemon.log"));
     // 连接诊断日志（R174）：核心线程崩溃时也要留下记录。
     nexus_fabric::diag::init(data_dir.join(nexus_fabric::diag::FILE_NAME), false);
@@ -112,6 +124,12 @@ fn start(
                 .map_err(|e| e.to_string())
                 .and_then(|rt| {
                     rt.block_on(async {
+                        // The control socket is installed during daemon startup.
+                        // This task can complete only the ticket reserved above.
+                        #[cfg(target_os = "android")]
+                        if let Some(ticket)=owner_activation {
+                            tokio::spawn(async move { let _=ticket.ready().await; });
+                        }
                         // 网卡要在运行时里注册到事件循环。
                         // SAFETY: VpnService.establish() 给出的描述符，所有权交给我们（Java 一侧 detachFd）。
                         let device = unsafe { tun_rs::AsyncDevice::from_fd(tun_fd.into_raw_fd()) }
@@ -168,7 +186,10 @@ fn start(
                     });
                 }
                 #[cfg(target_os = "android")]
-                egress::android_jni::clear();
+                {
+                    let _=nexus_cli::retire_android_owner_runtime();
+                    egress::android_jni::clear();
+                }
                 *s = None;
             }
             if let (Err(error), Some((generation, service))) = (result, activation) {
@@ -177,7 +198,10 @@ fn start(
         })
     {
         #[cfg(target_os = "android")]
-        egress::android_jni::clear();
+        {
+            let _=nexus_cli::retire_android_owner_runtime();
+            egress::android_jni::clear();
+        }
         *stop = None;
         return Err(format!("无法启动线程：{e}"));
     }
@@ -265,6 +289,8 @@ pub fn stop() {
     // 手机上打开服务时起的本机回环端口也跟着关掉（R209）。
     local_forward::stop_all();
     if let Ok(mut s) = STOP.lock() {
+        #[cfg(target_os = "android")]
+        let _=nexus_cli::retire_android_owner_runtime();
         if let Some(tx) = s.as_mut().and_then(|daemon| daemon.signal.take()) {
             let _ = tx.send(());
         }
@@ -472,6 +498,15 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStop(_env: JNIEnv, _class: JClass) {
     stop();
+}
+
+// No request bytes or identity inputs cross this lifecycle-only JNI boundary.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeRetireTaskOwner(_env: JNIEnv, _class: JClass) {
+    #[cfg(target_os = "android")]
+    if let Ok(s)=STOP.lock() {
+        if s.is_none() { let _=nexus_cli::retire_android_owner_runtime(); }
+    }
 }
 
 /// 核心运行时现在的状况（R147）。

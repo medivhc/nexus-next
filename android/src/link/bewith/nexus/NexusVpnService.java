@@ -236,6 +236,7 @@ public class NexusVpnService extends VpnService {
                                    String powerMode, boolean fullCapture, boolean strictAppMode, boolean adaptiveCellular,
                                    long activationGeneration, String nativeLibDir);
     private static native void nativeStop();
+    private static native void nativeRetireTaskOwner();
     private static native boolean nativeStopping();
     private static native void nativeSetNetworks(String[] names, boolean[] metered);
     private static native String[] nativeManagedCapturePackages(String dataDir);
@@ -532,6 +533,7 @@ public class NexusVpnService extends VpnService {
                     if (isManagedProfile(current.dataDir.toString()) || isManagedProfile(destination.getAbsolutePath())) {
                         error = "受管理的 VPN 不支持在这里切换，请联系网络管理员";
                     } else {
+                        nativeRetireTaskOwner();
                         store.commitActive(expected, target);
                         profile = null;
                         approvals = null;

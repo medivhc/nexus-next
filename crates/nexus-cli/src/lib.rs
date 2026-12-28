@@ -21,6 +21,9 @@ pub mod task_intent_store;
 pub mod task_owner_context;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod task_profile_activation;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime};
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;

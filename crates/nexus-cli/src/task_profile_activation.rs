@@ -113,13 +113,62 @@ impl Activation {
     pub(crate) async fn finish(self)->io::Result<Lease> {
         let id=stable_id(&self.profile)?;
         let context=PinnedOwnerContext::open(self.profile.try_clone()?).await?;
-        let initial=context.initial();
         context.current().await?;
+        self.publish(id,context)
+    }
+    fn publish(self,id:[u8;32],context:PinnedOwnerContext)->io::Result<Lease> {
+        let initial=context.initial();
         let mut m=manager().lock().map_err(|_|denied())?;
         if !m.gate.valid(&self.epoch) || m.bound.is_some() {return Err(denied());}
         let session=Session{profile:Profile{id,root:initial.root(),owner:initial.owner()},generation:self.epoch.generation};
         m.bound=Some(Bound{_profile:self.profile,session,context:Arc::new(context)});
         Ok(Lease{epoch:self.epoch})
+    }
+}
+
+// Narrow trusted app-runtime bridge. It cannot mint a new ticket from an async
+// callback, expose a request, or claim the active profile from a task input.
+// The caller supplies an already opened private directory descriptor taken
+// from the actual application lifecycle; same-UID native code is trusted.
+#[doc(hidden)]
+pub struct AndroidOwnerActivation(Activation);
+
+#[doc(hidden)]
+pub fn begin_android_owner_runtime(profile:fs::File)->io::Result<AndroidOwnerActivation> {
+    reserve(profile).map(AndroidOwnerActivation)
+}
+#[doc(hidden)]
+pub fn retire_android_owner_runtime()->io::Result<()> {
+    deactivate()
+}
+impl AndroidOwnerActivation {
+    /// The daemon socket appears asynchronously after runtime startup. Keep
+    /// only the original opaque ticket, retry reads (never a mutation), and
+    /// stop on retirement or deadline. An unenrolled runtime fails closed.
+    pub async fn ready(self)->io::Result<()> {
+        let ticket=self.0;
+        let id={
+            let m=manager().lock().map_err(|_|denied())?;
+            if !m.gate.valid(&ticket.epoch) {return Err(denied());}
+            stable_id(&ticket.profile)?
+        };
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(20);
+        loop {
+            {
+                let m=manager().lock().map_err(|_|denied())?;
+                if !m.gate.valid(&ticket.epoch) { return Err(denied()); }
+            }
+            let attempt=async {
+                let ctx=PinnedOwnerContext::open(ticket.profile.try_clone()?).await?;
+                ctx.current().await?;
+                Ok::<_,io::Error>(ctx)
+            };
+            if let Ok(Ok(ctx))=tokio::time::timeout(std::time::Duration::from_secs(1),attempt).await {
+                return ticket.publish(id,ctx).map(|_| ());
+            }
+            if tokio::time::Instant::now()>=deadline {return Err(denied());}
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 }
 impl Lease {
@@ -236,6 +285,60 @@ fn write_bound_frame(stream:&tokio::net::UnixStream,mut bytes:&[u8])->io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn android_owner_runtime_retires_pending_and_same_profile_restart() {
+        use nexus_wire::{CtlHello,CtlRequest,CtlResponse};
+        let tmp=tempfile::tempdir().unwrap();
+        let profile=dir(tmp.path());
+        let listener=tokio::net::UnixListener::bind(tmp.path().join("ctl.sock")).unwrap();
+        let old=begin_android_owner_runtime(profile.try_clone().unwrap()).unwrap();
+        retire_android_owner_runtime().unwrap();
+        let pending=begin_android_owner_runtime(profile.try_clone().unwrap()).unwrap();
+        assert!(old.ready().await.is_err()); // no old request can bind
+        // Retire after the first real context response but before the pending
+        // activation publishes. A same-directory replacement gets new ticket.
+        let switched=async {
+            let (mut stream,_)=listener.accept().await.unwrap();
+            let _:CtlHello=nexus_fabric::read_msg(&mut stream).await.unwrap();
+            let response=CtlResponse::TaskAuthorityOwnerContext {
+                root:PublicKey([1;32]),owner:NodeId([2;32]),boot:[3;16],roster_generation:4 };
+            nexus_fabric::write_msg(&mut stream,&response).await.unwrap();
+            let (mut stream,_)=listener.accept().await.unwrap();
+            let _:CtlHello=nexus_fabric::read_msg(&mut stream).await.unwrap();
+            retire_android_owner_runtime().unwrap();
+            let next=begin_android_owner_runtime(profile.try_clone().unwrap()).unwrap();
+            nexus_fabric::write_msg(&mut stream,&response).await.unwrap();
+            next
+        };
+        let (stale,current)=tokio::join!(pending.ready(),switched);
+        assert!(stale.is_err());
+        assert!(manager().lock().unwrap().bound.is_none());
+        let server=|| async {
+            for _ in 0..2 {
+                let (mut stream,_)=listener.accept().await.unwrap();
+                let hello=nexus_fabric::read_msg::<_,CtlHello>(&mut stream).await.unwrap();
+                assert!(hello.agent.is_none() && matches!(hello.request,CtlRequest::TaskAuthorityOwnerContext));
+                nexus_fabric::write_msg(&mut stream,&CtlResponse::TaskAuthorityOwnerContext {
+                    root:PublicKey([1;32]),owner:NodeId([2;32]),boot:[3;16],roster_generation:4 }).await.unwrap();
+            }
+        };
+        let (result,())=tokio::join!(current.ready(),server());
+        result.unwrap();
+        let (epoch,session)={
+            let m=manager().lock().unwrap();
+            (m.gate.active.clone().unwrap(),m.bound.as_ref().unwrap().session)
+        };
+        retire_android_owner_runtime().unwrap();
+        let next=begin_android_owner_runtime(profile).unwrap();
+        let (result,())=tokio::join!(next.ready(),server());
+        result.unwrap();
+        let m=manager().lock().unwrap();
+        assert!(!m.gate.valid(&epoch));
+        assert_eq!(m.bound.as_ref().unwrap().session.profile.id,session.profile.id);
+        assert_ne!(m.bound.as_ref().unwrap().session.generation,session.generation);
+        drop(m);
+        retire_android_owner_runtime().unwrap();
+    }
     #[tokio::test]
     async fn bound_frame_is_exact_native_hello() {
         use tokio::io::AsyncReadExt;
