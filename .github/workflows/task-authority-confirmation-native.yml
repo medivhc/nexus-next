@@ -1,4 +1,4 @@
-name: Native Task Authority exact owner confirmation diagnostic
+name: Native Task Authority Android foreground receipt diagnostic
 on:
   push:
     branches: [diagnostic/task-authority-confirmation-native]
@@ -28,14 +28,21 @@ jobs:
       - name: Exact private adapter and scenario
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 9f0a955ac0505854b9f3dd08d2fbcf3e3c820186
+          test "$(git rev-parse HEAD^)" = 19a6bfaa8cd0bc6420da57232aa6dba92762c862
+          test "$(git rev-parse HEAD^^)" = f8417fab53363f170a48015967f202e4ba7035f2
+          test "$(git rev-parse HEAD^^^)" = 618103d5f82d9d7a45cb25777dacf8f6e5d00e2d
+          test "$(git rev-parse HEAD~1^{tree})" = 6d5fa4136526f471b2621190e861a4f4820e6fa0
+          test "$(git rev-parse HEAD~2^{tree})" = 5cf2dff6fab1d5756b3a3a57a2ca0ff1fecee398
           test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/task-authority-confirmation-native.yml
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = 82584aff881e1e35a2db34a33051b45737166980
-          test "$(git rev-parse HEAD:crates/nexus-cli/tests/session_restart.rs)" = d8818d4c1057458e5b9c47e34c18748fcb04b96f
-          test "$(git rev-parse HEAD^^)" = 5edf4a18d9370d34ee6161ec45f9a7da3a06dae2
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/lib.rs)" = 25a46479c6b6878b683ff7842db8683a1eb1d81e
-          test "$(git rev-parse HEAD:crates/nexus-core-proto/src/task_authority_client.rs)" = 42f22c23e13032455b163c5fd4cef2b5dbdbd6fe
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = fa8e6e116b4a640d1ee12a4e81ba55db0b0daf5e
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = b0cdc0a84d8ce6282a28c809b322931d03bc831d
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = 1692cb4046c8a0b4d7adab434df36ccd18c39176
+          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = f23ff16ac57f7a93d0dc599538092def45fbb665
+          test "$(git rev-parse HEAD:crates/nexus-android/src/task_authority_screen.rs)" = 995bf845a55dab27e01973e4fc9c5a441cde88b6
+          test "$(git rev-parse HEAD:android/AndroidManifest.xml)" = 827e5a6379ee6530bd9a086cb7feeeb80287f53f
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/MainActivity.java)" = 3b589e0939fa5c09dc24f2c399cadb03005a1c15
+          test "$(git rev-parse HEAD:docs/design/task-authority-foreground-screen-v1.md)" = 43699a1d51cf164bc45783a5e2e64ab0e3dee0f6
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/TaskAuthorityActivity.java)" = cb0db769f3a9b6d0c23bc11ef2143c11b5a33078
+          test "$(git rev-parse HEAD:tools/android_enrollment_e2e.py)" = ec0aa31720a9ed8c793399c0117fc4bd00048e22
           export CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/bound-owner-target.XXXXXX")"
           cargo check --locked -p nexus-cli -p nexus-core-proto
           cargo test --locked -p nexus-core-proto --lib task_authority_client::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/intent-core.log"
@@ -63,9 +70,122 @@ jobs:
           "$helper" task_profile_activation::foreground_task_tests:: --test-threads=1 | tee "$RUNNER_TEMP/foreground-negative.log"
           test "$(grep -Ec '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/foreground-negative.log" || true)" = 1
           "$helper" task_intent_store::tests:: --test-threads=1 | tee "$RUNNER_TEMP/store-negative.log"
-          test "$(grep -Ec '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/store-negative.log" || true)" = 1
+          test "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/store-negative.log" || true)" = 1
           export NEXUS_OWNER_DISPATCH_TEST_BIN="$helper"
           cargo test --locked -p nexus-cli --test session_restart authority_offline_target_native_rpc_restart::real -- --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/bound-owner-real.log"
           test "$(grep -Fxc TASK_OWNER_REAL_BOUND_DISPATCH_PASS "$RUNNER_TEMP/bound-owner-real.log" || true)" = 1
           test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/bound-owner-real.log" || true)" = 1
           test "$(sha256sum "$helper" | cut -d' ' -f1)" = "$digest"
+
+  lifecycle:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/task-authority-confirmation-native' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Exact candidate and fixture syntax
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 19a6bfaa8cd0bc6420da57232aa6dba92762c862
+          test "$(git rev-parse HEAD^^)" = f8417fab53363f170a48015967f202e4ba7035f2
+          test "$(git rev-parse HEAD^^^)" = 618103d5f82d9d7a45cb25777dacf8f6e5d00e2d
+          test "$(git rev-parse HEAD~1^{tree})" = 6d5fa4136526f471b2621190e861a4f4820e6fa0
+          test "$(git rev-parse HEAD~2^{tree})" = 5cf2dff6fab1d5756b3a3a57a2ca0ff1fecee398
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/task-authority-confirmation-native.yml
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = b0cdc0a84d8ce6282a28c809b322931d03bc831d
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = 1692cb4046c8a0b4d7adab434df36ccd18c39176
+          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = f23ff16ac57f7a93d0dc599538092def45fbb665
+          test "$(git rev-parse HEAD:crates/nexus-android/src/task_authority_screen.rs)" = 995bf845a55dab27e01973e4fc9c5a441cde88b6
+          test "$(git rev-parse HEAD:android/AndroidManifest.xml)" = 827e5a6379ee6530bd9a086cb7feeeb80287f53f
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/MainActivity.java)" = 3b589e0939fa5c09dc24f2c399cadb03005a1c15
+          test "$(git rev-parse HEAD:docs/design/task-authority-foreground-screen-v1.md)" = 43699a1d51cf164bc45783a5e2e64ab0e3dee0f6
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/TaskAuthorityActivity.java)" = cb0db769f3a9b6d0c23bc11ef2143c11b5a33078
+          test "$(git rev-parse HEAD:tools/android_enrollment_e2e.py)" = ec0aa31720a9ed8c793399c0117fc4bd00048e22
+          python3 -m py_compile tools/android_enrollment_e2e.py
+      - name: Prepare Android 14 SDK
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          sdk_manager=
+          if test -d "$sdk_root/cmdline-tools"; then
+            sdk_manager=$(find -L "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          fi
+          if test -z "$sdk_manager"; then
+            sdk_root="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$sdk_root/cmdline-tools"
+            curl --fail --silent --show-error --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              --output "$RUNNER_TEMP/android-commandline-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-commandline-tools.zip" -d "$RUNNER_TEMP/android-commandline-tools"
+            mv "$RUNNER_TEMP/android-commandline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+            sdk_manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses > /dev/null)
+          # The API 34 default image on the runner lacks a working data APN.
+          # The Google APIs image keeps API 34/userdebug and passes real cellular handoff.
+          "$sdk_manager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-34' \
+            'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/product-v1-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "${sdk_manager%/*}/avdmanager" \
+            create avd -n Nexus_API34 -p "$ANDROID_AVD_HOME/Nexus_API34.avd" \
+            -k 'system-images;android-34;google_apis;x86_64' <<< no
+          "$sdk_root/emulator/emulator" -list-avds | grep -Fx Nexus_API34
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' \
+            "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: Build Android x86_64 APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          tools/build-android.sh x86_64
+      - name: Actual AVD profile enrollment and runtime restart
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              adb devices -l
+              tail -80 target/product-v1-emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+                test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
+          adb -s emulator-5554 shell settings put global captive_portal_mode 0
+          adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$relay_host"
+          NEXUS_OWNER_LIFECYCLE_FIXTURE=1 NEXUS_OWNER_TASK_SCREEN_FIXTURE=1 python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 --relay-host "$relay_host" --bin target/release/nexus --relay-bin target/release/examples/local_relay | tee "$RUNNER_TEMP/owner-actual.log"
+          test "$(grep -Fxc TASK_OWNER_ACTUAL_ANDROID_RESTART_PASS "$RUNNER_TEMP/owner-actual.log" || true)" = 1
+          test "$(grep -Fxc TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_RECEIPT_PASS "$RUNNER_TEMP/owner-actual.log" || true)" = 1
+          test "$(grep -Fxc TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_REOPEN_PASS "$RUNNER_TEMP/owner-actual.log" || true)" = 1
+          # Enrollment fixture removes its application; install independently and
+          # exercise the exact existing #396 registered-source/private Workspace flow.
+          adb -s emulator-5554 uninstall link.bewith.nexus || true
+          test -z "$(adb -s emulator-5554 shell pm path link.bewith.nexus | tr -d '\r')"
+          python3 -u tools/android_workspace_download_e2e.py --serial emulator-5554 --relay-host "$relay_host" --bin target/release/nexus --relay-bin target/release/examples/local_relay | tee "$RUNNER_TEMP/workspace-actual.log"
+          grep -F '"verified": "Android pinned Workspace file + directory;' "$RUNNER_TEMP/workspace-actual.log"
