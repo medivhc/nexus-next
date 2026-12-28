@@ -15,7 +15,12 @@ fn cli_requires_explicit_lab_acknowledgement() {
 #[test]
 fn release_build_cannot_enable_lab_with_flag() {
     let out = Command::new(env!("CARGO_BIN_EXE_nexus-mesh"))
-        .args(["--insecure-isolated-lab", "--listen", "0.0.0.0:0", "--no-tun"])
+        .args([
+            "--insecure-isolated-lab",
+            "--listen",
+            "0.0.0.0:0",
+            "--no-tun",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
