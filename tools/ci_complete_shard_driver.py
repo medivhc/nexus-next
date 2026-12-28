@@ -13,6 +13,8 @@ ROOT=r.ROOT
 HERE=Path(__file__).resolve()
 GROUP={"sim":"l2-sim-a","real":"l3-real-b"}
 REF="refs/heads/diagnostic/ci-complete-shard"
+REAL_DIAGNOSTIC_REF="refs/heads/diagnostic/ci-complete-shard-real"
+REAL_DIAGNOSTIC_PRODUCER="52263777642"
 HELPER=str(ROOT/"target/debug/nexus")
 def need(x,msg):
     if not x: raise ValueError(msg)
@@ -46,7 +48,7 @@ def source_identity(ref):
 def producer_args():
     return r.observe(m.test(list(dict.fromkeys(m.SIM+m.REAL)),"--quiet"),True)
 def check_bundle(p,ref,layout):
-    need(p["role"]=="producer" and p["attempt"]==1 and p["run_id"]==os.environ["GITHUB_RUN_ID"]
+    need(p["role"]=="producer" and p["attempt"]==1 and p["run_id"]==(REAL_DIAGNOSTIC_PRODUCER if os.environ["GITHUB_REF"]==REAL_DIAGNOSTIC_REF else os.environ["GITHUB_RUN_ID"])
          and p["identity"]==ref["l2-sim-a"]["identity"] and p["metadata"]==ref["l2-sim-a"]["metadata"]
          and p["cargo"]==[producer_args()] and p["diagnostic_only"] and not p["reuse_authorized"],"producer receipt mismatch")
     union=all_union(ref)
@@ -80,6 +82,13 @@ def produce(refdir,bundle,receipt):
     check_bundle(p,ref,layout)
     receipt.write_text(m.canonical(p))
 
+def prepare_target_tmp(root):
+    scratch=root/"target/tmp"
+    need(scratch.parent.resolve()==scratch.parent and scratch.parent.is_dir(),"unsafe target root")
+    scratch.mkdir(exist_ok=False)
+    need(scratch.resolve()==scratch and not scratch.is_symlink() and not any(scratch.iterdir()),"unsafe target tmp")
+    return scratch
+
 def install(bundle,p,ref,layout):
     union=check_bundle(p,ref,layout)
     need({x.name for x in bundle.iterdir()}==set(p["partitions"]),"unexpected downloaded partition set")
@@ -89,6 +98,9 @@ def install(bundle,p,ref,layout):
         need(q["sha256"]==r.sha(path) and q["bytes"]==path.stat().st_size,"partition transport mismatch")
         ab.unpack(path,{n:union[n] for n in q["members"]})
     for e in union.values():ab.file_check(e)
+    # Cargo creates CARGO_TARGET_TMPDIR for integration tests; direct execution must do likewise.
+    # R27 writes onboarding.json there without mkdir. Require an empty, plain directory.
+    prepare_target_tmp(ROOT)
 
 def no_result_inventory(item):
     return {k:v for k,v in item.items() if k not in ("results","summary")}
@@ -120,7 +132,16 @@ def shared_step(ctx,name,argv,reference,kind,old):
             need(r.listed(e,exp["args"])==exp,"pre-run exact inventory mismatch")
             runargv=[exe,*exp["args"],"--format","pretty"]
             proc=subprocess.run(runargv,cwd=exp["cwd"],env=os.environ,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-            need(proc.returncode==0,"fresh shared test binary failed")
+            if proc.returncode:
+                failure={"diagnostic_only":True,"reuse_authorized":False,"step":name,
+                         "group":ctx["group"],"argv":runargv,"cwd":exp["cwd"],
+                         "status":proc.returncode,"artifact":e["sha256"],"helper":helper["sha256"],
+                         "actual_prior_invocations":list(row["actual_invocations"]),
+                         "target_tmp_exists":(ROOT/"target/tmp").is_dir(),
+                         "stdout_stderr":proc.stdout}
+                Path(os.environ["SHARD_REFERENCE_FAILURE"]).write_text(m.canonical(failure))
+                print("COMPLETE_SHARD_FAILED_TARGET",exe,proc.returncode,flush=True)
+                raise ValueError("fresh shared test binary failed")
             results={};summary=None
             for line in proc.stdout.splitlines():
                 if match:=r.TEST.fullmatch(line):
@@ -219,6 +240,8 @@ def run(role,lane,refdir,dest,bundle=None,producer_receipt=None):
     receipt={"role":role,"group":group,"identity":ident,"metadata":ref[group]["metadata"],"rows":got,"timings":timing,"cargo":cargo,
              "partitions":p["partitions"] if p else {},"registry_cache_hit":ab.cache(),"wall_s":round(time.monotonic()-start,3),
              "run_id":os.environ["GITHUB_RUN_ID"],"attempt":1,"diagnostic_only":True,"reuse_authorized":False}
+    if os.environ["GITHUB_REF"]==REAL_DIAGNOSTIC_REF:
+        receipt.update(prior_producer_run_id=REAL_DIAGNOSTIC_PRODUCER,matched_performance=False,production_eligible=False)
     dest.write_text(m.canonical(receipt))
 
 def compare(refdir,producer,sim,real,trad_sim,trad_real):
@@ -260,7 +283,9 @@ def main():
     for n in ("refs","producer","sim","real","trad_sim","trad_real"):s.add_argument(n,type=Path)
     a=parser.parse_args()
     need(os.environ["GITHUB_REPOSITORY"]=="medivhc/nexus-next" and os.environ["GITHUB_EVENT_NAME"]=="push"
-         and os.environ["GITHUB_REF"]==REF and os.environ["GITHUB_RUN_ATTEMPT"]=="1","foreign diagnostic context")
+         and os.environ["GITHUB_REF"] in (REF,REAL_DIAGNOSTIC_REF) and os.environ["GITHUB_RUN_ATTEMPT"]=="1","foreign diagnostic context")
+    if os.environ["GITHUB_REF"]==REAL_DIAGNOSTIC_REF:
+        need(a.mode=="command" or (a.mode=="consume" and a.lane=="real"),"prior-artifact diagnostic cannot compare or produce")
     if a.mode=="command":step(a.name,a.argv)
     elif a.mode=="produce":produce(a.refs,a.bundle,a.receipt)
     elif a.mode=="traditional":run("traditional",a.lane,a.refs,a.receipt)

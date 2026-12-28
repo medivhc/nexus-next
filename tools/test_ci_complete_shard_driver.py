@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline receipt contract tests using authenticated historical inputs; no fresh execution claim."""
-import copy, json, os, sys
+import copy, json, os, sys, tempfile
 from pathlib import Path
 import ci_complete_shard_driver as d
 
@@ -10,6 +10,16 @@ def bad(fn):
     raise AssertionError("tampered evidence accepted")
 
 def tests(ref):
+    # R27 expects Cargo-created target/tmp to exist before a direct test run.
+    with tempfile.TemporaryDirectory() as directory:
+        root=Path(directory).resolve()
+        (root/"target/debug/deps").mkdir(parents=True)
+        scratch=d.prepare_target_tmp(root)
+        (scratch/"onboarding.json").write_text("{}")
+        assert (scratch/"onboarding.json").read_text()=="{}"
+        try:d.prepare_target_tmp(root)
+        except FileExistsError:pass
+        else:raise AssertionError("nonempty target tmp accepted")
     for group in d.GROUP.values():
         rows=ref[group]["rows"];ident=ref[group]["identity"]
         actual=d.verify_rows(rows,rows,group,"traditional",ident)
