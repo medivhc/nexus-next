@@ -1,0 +1,98 @@
+name: R86 current PR paired full multipath diagnostic
+on:
+  push:
+    branches: [diagnostic/r86-current-main]
+    paths: [.github/workflows/r86-pr399-paired.yml]
+permissions:
+  contents: read
+concurrency:
+  group: diagnostic-r86-recovery
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/r86-current-main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Verify exact diagnostic and pin two clean worktrees
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 330feb0271083a63e424e37fa450f688bb121477
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/r86-pr399-paired.yml
+          test "$(git rev-parse HEAD:tools/r86_recovery_summary.py)" = d48c0b0102e9aef9d7b824e8f4cf4f385705acf6
+          python3 -B tools/r86_recovery_summary.py --self-test
+          for pair in "base:7520940a89cf5a70f6b10caf17e0f80a91f6f977" "head:5dc14eea0184a767f3d32b94740e945e0f6ba2c4"; do
+            arm=${pair%%:*}
+            sha=${pair#*:}
+            git fetch --depth=1 --no-tags origin "$sha"
+            test "$(git rev-parse FETCH_HEAD)" = "$sha"
+            git worktree add --detach "$RUNNER_TEMP/r86-$arm" "$sha"
+            test "$(git -C "$RUNNER_TEMP/r86-$arm" rev-parse HEAD)" = "$sha"
+            test "$(git -C "$RUNNER_TEMP/r86-$arm" rev-parse HEAD:tools/multipath_check.py)" = cb99b8154033735c341695cb89358978aa8c3675
+            test -z "$(git -C "$RUNNER_TEMP/r86-$arm" status --porcelain --untracked-files=no)"
+          done
+          test "$(git diff --name-only 7520940a89cf5a70f6b10caf17e0f80a91f6f977 5dc14eea0184a767f3d32b94740e945e0f6ba2c4)" = "$(printf '%s\n' .github/workflows/product-v1.yml crates/nexus-cli/tests/management.rs tools/android_remote_management_e2e.py tools/test_android_flow_window.py)"
+      - name: Build each source in isolated cold target and build dirs
+        run: |
+          set -euo pipefail
+          for arm in base head; do
+            root="$RUNNER_TEMP/r86-$arm"
+            (
+              cd "$root"
+              export CARGO_TARGET_DIR="$RUNNER_TEMP/r86-target-$arm"
+              export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+              test ! -e "$CARGO_TARGET_DIR"
+              cargo build --locked --quiet -p nexus-cli --bin nexus
+              cargo build --locked --quiet -p nexus-fabric-iroh --example local_relay
+              test -x "$CARGO_TARGET_DIR/debug/nexus"
+              test -x "$CARGO_TARGET_DIR/debug/examples/local_relay"
+              sha256sum "$CARGO_TARGET_DIR/debug/nexus" "$CARGO_TARGET_DIR/debug/examples/local_relay"
+              test -z "$(git status --porcelain --untracked-files=no)"
+            )
+          done
+      - name: Original full default multipath four counterbalanced fresh trials
+        run: |
+          set -euo pipefail
+          private=$(mktemp -d "$RUNNER_TEMP/r86-pair-private.XXXXXXXX")
+          trap 'sudo rm -rf -- "$private"' EXIT
+          summary="$GITHUB_WORKSPACE/tools/r86_recovery_summary.py"
+          failures=0
+          trial=0
+          for arm in base head head base; do
+            trial=$((trial+1))
+            root="$RUNNER_TEMP/r86-$arm"
+            target="$RUNNER_TEMP/r86-target-$arm"
+            dir="$private/$trial"
+            mkdir -m700 "$dir" "$dir/tmp" "$dir/home"
+            echo "R86_PAIRED_TRIAL $trial $arm $(git -C "$root" rev-parse HEAD)"
+            # Same full default phases and original thresholds as failed L3 infra first step.
+            rc=0
+            sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME="$dir/home" TMPDIR="$dir/tmp" LANG=C.UTF-8 \
+              timeout -k 10s 1200s python3 -B "$root/tools/multipath_check.py" --require --bin "$target/debug/nexus" --relay-bin "$target/debug/examples/local_relay" --record "$dir/record.json" >"$dir/capture" 2>&1 || rc=$?
+            # All four are independent fresh fixtures; never publish raw capture or pass by retry.
+            sr=0
+            python3 -B "$summary" --capture "$dir/capture" --record "$dir/record.json" --exit "$rc" || sr=$?
+            if [ "$rc" != 0 ] || [ "$sr" != 0 ]; then failures=$((failures+1)); fi
+          done
+          echo "R86_PAIRED_TOTAL trials=$trial failed=$failures"
+          test "$trial" = 4
+          test "$failures" = 0
