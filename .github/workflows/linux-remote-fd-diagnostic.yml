@@ -1,4 +1,4 @@
-name: Exact Linux remote FD subtype diagnostic
+name: Exact Linux remote FD trace diagnostic
 on:
   push:
     branches: [diagnostic/task-authority-integrated-main]
@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 35
     env:
       SOURCE: 0907587731db80bfbef20720115b8d35b7ca8bd1
-      RETAINED: 4ffcc578ad75933341a1db4b82a0e402667d92ac
+      RETAINED: 642c126b4badfbbcea88c13b4966f07142f4e0fa
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,7 +38,7 @@ jobs:
           cargo build --locked --release -p nexus-fabric-iroh --example local_relay
           rustc --version
           printf 'source=%s\n' "$(git rev-parse HEAD)"
-      - name: Verify owned socket classifier and closure
+      - name: Verify owned socket and trace classifiers and closure
         run: PYTHONPATH="$PWD/tools" python3 -B "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" --self-test
       - name: Exact private Linux fixture with owned FD telemetry
         run: |

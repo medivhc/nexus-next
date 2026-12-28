@@ -100,18 +100,72 @@ def self_test():
     assert before==after
     print("NX_FD_SUBTYPE_SELF_TEST_PASS",flush=True)
 
+
+# Explicit allowlisted trace event families. Only counters leave the collector;
+# neither raw trace lines nor their DNS names/ports/addresses are printed/saved.
+FILTER = "n0_dns_resolver::resolver=trace,iroh::net_report=trace,iroh::socket=debug,portmapper=trace"
+TRACE_KEYS = ("dns_udp_send","dns_udp_fail","dns_tcp_join","dns_other",
+              "netreport_dns_a","netreport_dns_aaaa","netreport_probe_start",
+              "netreport_other","iroh_addr_update","iroh_other",
+              "portmapper","admin_emfile","other_stderr")
+def trace_class(raw):
+    if b"n0_dns_resolver::resolver" in raw:
+        if b"sending UDP query" in raw:return "dns_udp_send"
+        if b"UDP query failed" in raw:return "dns_udp_fail"
+        if b"UDP unanswered, joining with TCP" in raw:return "dns_tcp_join"
+        return "dns_other"
+    if b"iroh::net_report" in raw:
+        if b"Performing DNS A lookup for relay addr" in raw:return "netreport_dns_a"
+        if b"Performing DNS AAAA lookup for relay addr" in raw:return "netreport_dns_aaaa"
+        if b"starting probe" in raw:return "netreport_probe_start"
+        return "netreport_other"
+    if b"iroh::socket" in raw:
+        if b"starting direct addr update" in raw:return "iroh_addr_update"
+        return "iroh_other"
+    if b"portmapper" in raw:return "portmapper"
+    if b"Too many open files" in raw:return "admin_emfile"
+    return "other_stderr"
+
+def trace_selftest():
+    cases = {
+        b"TRACE n0_dns_resolver::resolver: sending UDP query addr=private.example":"dns_udp_send",
+        b"TRACE n0_dns_resolver::resolver: UDP query failed addr=private.example":"dns_udp_fail",
+        b"DEBUG n0_dns_resolver::resolver: UDP unanswered, joining with TCP":"dns_tcp_join",
+        b"TRACE iroh::net_report::reportgen: Performing DNS A lookup for relay addr":"netreport_dns_a",
+        b"TRACE iroh::net_report::reportgen: Performing DNS AAAA lookup for relay addr":"netreport_dns_aaaa",
+        b"TRACE iroh::net_report::reportgen: starting probe":"netreport_probe_start",
+        b"DEBUG iroh::socket: starting direct addr update":"iroh_addr_update",
+        b"TRACE portmapper::client: internal detail":"portmapper",
+        b"nexus daemon: Too many open files":"admin_emfile",
+        b"private.example":"other_stderr",
+    }
+    assert all(trace_class(raw)==expected for raw,expected in cases.items())
+    assert set(cases.values())<=set(TRACE_KEYS)
+    print("NX_FD_TRACE_CLASSIFIER_SELF_TEST_PASS",flush=True)
+
 def host(stack,*args,**kwargs):
     owned=[]
     done=threading.Event()
     current=["startup"]
+    tracing = collections.Counter({key:0 for key in TRACE_KEYS})
+    trace_lock=threading.Lock()
+    def trace_counts():
+        with trace_lock:return dict(tracing)
+    def collect_stderr(p):
+        # The owned admin is launched with binary stderr; drain continuously.
+        # No raw line written even when the original fixture fails.
+        with p.stderr as stream:
+            for raw in stream:
+                with trace_lock:tracing[trace_class(raw)]+=1
+        print("NX_FD_TRACE_END "+json.dumps(trace_counts(),sort_keys=True),flush=True)
     def watch(p):
         last=None
         peak=0
         n=0
         while not done.is_set() and p.poll() is None:
             try:
-                row=sample(p.pid)
-                signature=(current[0],row["total"],tuple(row["classes"].items()),tuple(row["socket_types"].items()))
+                row={**sample(p.pid),"trace_counts":trace_counts()}
+                signature=(current[0],row["total"],tuple(row["classes"].items()),tuple(row["socket_types"].items()),tuple(row["trace_counts"].items()))
                 if signature!=last and n<300:
                     print("NX_FD_SAMPLE "+json.dumps({"phase":current[0],**row}),flush=True)
                     last=signature;n+=1
@@ -124,11 +178,15 @@ def host(stack,*args,**kwargs):
     def popen(cmd,*a,**kw):
         cmd=list(cmd) if isinstance(cmd,(tuple,list)) else cmd
         if isinstance(cmd,list) and "daemon" in cmd and "--name" in cmd and cmd[cmd.index("--name")+1]=="admin":
+            kw["env"]={**(kw.get("env") or os.environ),"NEXUS_LOG":FILTER}
+            kw["stderr"]=subprocess.PIPE
             p=real_popen(cmd,*a,**kw)
             owned.append(p)
+            reader=threading.Thread(target=collect_stderr,args=(p,),daemon=True);reader.start()
             thread=threading.Thread(target=watch,args=(p,),daemon=True);thread.start()
             def stop():
-                done.set();thread.join(timeout=2)
+                done.set();thread.join(timeout=2);reader.join(timeout=2)
+                if reader.is_alive():print("NX_FD_TRACE_DRAIN_INCOMPLETE",flush=True)
             stack.callback(stop)
             return p
         if isinstance(cmd,list) and "--data-dir" in cmd:
@@ -147,13 +205,13 @@ def host(stack,*args,**kwargs):
         try:return admin(*cmd)
         finally:
             if owned and owned[0].poll() is None:
-                try:print("NX_FD_COMMAND "+json.dumps({"phase":current[0],**sample(owned[0].pid)}),flush=True)
+                try:print("NX_FD_COMMAND "+json.dumps({"phase":current[0],**sample(owned[0].pid),"trace_counts":trace_counts()}),flush=True)
                 except (FileNotFoundError,ProcessLookupError,PermissionError):pass
             current[0]="between_commands"
     return result[:2]+(call,)+result[3:]
 
 if "--self-test" in __import__("sys").argv:
-    self_test(); raise SystemExit(0)
+    self_test(); trace_selftest(); raise SystemExit(0)
 
 fixture.host_fixture=host
 if "--idle-control" in __import__("sys").argv:
