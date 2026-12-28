@@ -1,4 +1,4 @@
-name: Exact Linux remote FD trace diagnostic
+name: Exact bounded default DNS causal check
 on:
   push:
     branches: [diagnostic/task-authority-integrated-main]
@@ -9,46 +9,96 @@ jobs:
   fd:
     if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/task-authority-integrated-main' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 55
     env:
-      SOURCE: 0907587731db80bfbef20720115b8d35b7ca8bd1
-      RETAINED: 642c126b4badfbbcea88c13b4966f07142f4e0fa
+      SOURCE: b4ab723566943e689b641c405a8c20e2f4db28f4
+      RETAINED: 9edf7a59bdc17234fcdad4875dbf9f39e5aab14f
+      RUST_TOOLCHAIN: 1.101.0
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Pin source and preserve diagnostic wrapper
+      - name: Pin repaired source and preserve unchanged trace wrapper
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD^1)" = "$RETAINED"
           test "$(git rev-parse HEAD^2)" = "$SOURCE"
+          test "$(git rev-parse HEAD:tools/diagnostic_linux_remote_fd.py)" = 42e6e3c1e966cdf9be56769dd219ec52a1252f28
+          test "$(git rev-parse HEAD^{tree})" != "$(git rev-parse "$SOURCE"^{tree})"
+          printf '%s\n' .github/workflows/linux-remote-fd-diagnostic.yml tools/diagnostic_linux_remote_fd.py > "$RUNNER_TEMP/expected-paths"
+          git diff --name-only "$SOURCE" HEAD | diff -u "$RUNNER_TEMP/expected-paths" -
           cp tools/diagnostic_linux_remote_fd.py "$RUNNER_TEMP/"
           git checkout --detach "$SOURCE"
           test "$(git rev-parse HEAD)" = "$SOURCE"
           test -z "$(git status --porcelain)"
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install exact compiler and formatter
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt
+          rustc +"$RUST_TOOLCHAIN" --version | grep -E '^rustc 1\.101\.0 '
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
-      - name: Build exact formal release targets
+          cache-targets: false
+      - name: Enumerate and run each exact owned DNS test serially
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$PWD/target/vendor-iroh"
+          cargo +"$RUST_TOOLCHAIN" test --locked --manifest-path vendor/iroh/Cargo.toml --lib bounded_default_dns::tests -- --list > "$RUNNER_TEMP/vendor-test-list"
+          tests=(blackhole_budget_and_abort outer_timeout_releases_sockets reset_reopens_and_succeeds positive_result_and_cache)
+          for name in "${tests[@]}"; do
+            full="endpoint::bounded_default_dns::tests::$name"
+            grep -Fx "$full: test" "$RUNNER_TEMP/vendor-test-list"
+            cargo +"$RUST_TOOLCHAIN" test --locked --manifest-path vendor/iroh/Cargo.toml --lib "$full" -- --exact --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/test-$name.log"
+            grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/test-$name.log"
+            echo "ACTUAL_DNS_TEST_PASS $full"
+          done
+          test -z "$(git status --porcelain)"
+      - name: Build exact formal release CLI and relay fixture
         id: build
         run: |
-          cargo build --locked --release -p nexus-cli --bin nexus
-          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
-          rustc --version
-          printf 'source=%s\n' "$(git rev-parse HEAD)"
-      - name: Verify owned socket and trace classifiers and closure
-        run: PYTHONPATH="$PWD/tools" python3 -B "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" --self-test
-      - name: Exact private Linux fixture with owned FD telemetry
+          cargo +"$RUST_TOOLCHAIN" build --locked --release -p nexus-cli --bin nexus
+          cargo +"$RUST_TOOLCHAIN" build --locked --release -p nexus-fabric-iroh --example local_relay
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+      - name: Exact private Linux strict fixture with owned FD trace
         run: |
           set -euo pipefail
           sudo env PYTHONPATH="$PWD/tools" python3 -u "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" \
-            --bin target/release/nexus --relay-bin target/release/examples/local_relay
-      - name: Independent idle startup control (no enrolled peer or policy calls)
+            --bin target/release/nexus --relay-bin target/release/examples/local_relay | tee "$RUNNER_TEMP/fd-strict.log"
+      - name: Independent idle startup control
         if: always() && steps.build.outcome == 'success'
         run: |
           set -euo pipefail
           parent=$(readlink /proc/self/ns/net)
           sudo env PYTHONPATH="$PWD/tools" NX_FD_PARENT_NETNS="$parent" unshare --net -- python3 -u "$RUNNER_TEMP/diagnostic_linux_remote_fd.py" --idle-control \
-            --bin target/release/nexus --relay-bin target/release/examples/local_relay
+            --bin target/release/nexus --relay-bin target/release/examples/local_relay | tee "$RUNNER_TEMP/fd-idle.log"
+      - name: Assert meaningful measured descriptor improvement without changing limits
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          temp = pathlib.Path(sys.argv[1])
+          for arm in ("strict", "idle"):
+              rows = (temp / f"fd-{arm}.log").read_text().splitlines()
+              marker = ("PASS(Linux netns): two managed services, TCP/UDP egress, live swap, selective rejection, and revocation"
+                        if arm == "strict" else "NX_FD_IDLE_CONTROL_COMPLETE")
+              assert any(line == marker for line in rows), arm
+              assert "NX_FD_TRACE_DRAIN_INCOMPLETE" not in rows, arm
+              samples = [json.loads(line.split(" ", 1)[1]) for line in rows
+                         if line.startswith(("NX_FD_SAMPLE {", "NX_FD_COMMAND {"))]
+              ending = [json.loads(line.split(" ", 1)[1]) for line in rows if line.startswith("NX_FD_END {")]
+              traces = [json.loads(line.split(" ", 1)[1]) for line in rows if line.startswith("NX_FD_TRACE_END {")]
+              assert len(ending) == len(traces) == 1 and len(samples) >= 10, arm
+              assert all(s["limit"] == ["1024", "1048576"] for s in samples), arm
+              peak = max([ending[0]["peak"]] + [s["total"] for s in samples])
+              peak_udp = max(s["socket_types"].get("udp.unconnected", 0) for s in samples)
+              assert traces[0]["dns_udp_send"] > 0 and peak_udp > 0, arm
+              print("DNS_BOUND_MEASURED", arm, "peak_fd", peak, "peak_udp4", peak_udp,
+                    "udp_sends", traces[0]["dns_udp_send"], flush=True)
+              assert 10 < peak < 300, (arm, peak)
+          PY
+      - name: Check only the new bounded resolver source formatting
+        if: always()
+        run: rustfmt +"$RUST_TOOLCHAIN" --edition 2024 --config skip_children=true --check vendor/iroh/src/endpoint/bounded_default_dns.rs
