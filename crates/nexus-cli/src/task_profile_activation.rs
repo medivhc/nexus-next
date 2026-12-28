@@ -108,14 +108,6 @@ pub(crate) fn deactivate()->io::Result<()> {
     m.gate.active=None; m.bound=None; Ok(())
 }
 impl Activation {
-    /// Read the exact owner/root/boot/roster context from this private pinned
-    /// profile, not from a task, label, or network response.
-    pub(crate) async fn finish(self)->io::Result<Lease> {
-        let id=stable_id(&self.profile)?;
-        let context=PinnedOwnerContext::open(self.profile.try_clone()?).await?;
-        context.current().await?;
-        self.publish(id,context)
-    }
     fn publish(self,id:[u8;32],context:PinnedOwnerContext)->io::Result<Lease> {
         let initial=context.initial();
         let mut m=manager().lock().map_err(|_|denied())?;
@@ -656,6 +648,8 @@ mod tests {
         let screen=AndroidForegroundTasks::new();
         let draft=screen.begin().unwrap().draft(authority,target,b"bound-owner-echo".to_vec(),DEFAULT_TTL_MS).await.unwrap();
         let id=draft.confirmation.view().intent_id.clone();
+        let rows:serde_json::Value=serde_json::from_str(&screen.list().await.unwrap()).unwrap();
+        assert_eq!(rows,serde_json::json!([{"intent_id":id,"state":"local_draft","authority_receipt_job_id":null}]));
         assert_eq!(draft.confirmation.view().owner,owner);
         assert_eq!(draft.confirmation.view().root,root);
         assert_eq!(draft.confirmation.view().authority,authority);
@@ -707,6 +701,8 @@ mod tests {
         assert!(reopened.reserve_submit(&id,true).await.is_err());
         screen.retire().unwrap();
         let screen=AndroidForegroundTasks::new();
+        let rows:serde_json::Value=serde_json::from_str(&screen.list().await.unwrap()).unwrap();
+        assert_eq!(rows,serde_json::json!([{"intent_id":id,"state":"authority_confirmed_not_executed","authority_receipt_job_id":job}]));
         let receipt=screen.begin().unwrap().preview(&id).await.unwrap();
         let shown:serde_json::Value=serde_json::from_str(&receipt.presentation().unwrap()).unwrap();
         assert_eq!(shown["state"],"authority_confirmed_not_executed");

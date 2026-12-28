@@ -185,9 +185,15 @@ jobs:
           cargo build --locked --release -p nexus-fabric-iroh --example local_relay
           relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
           test -n "$relay_host"
-          python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
+          NEXUS_OWNER_LIFECYCLE_FIXTURE=1 NEXUS_OWNER_TASK_SCREEN_FIXTURE=1 \
+            python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 \
             --relay-host "$relay_host" --bin target/release/nexus \
             --relay-bin target/release/examples/local_relay 2>&1 | tee target/product-v1-profile-enrollment.log || enrollment=$?
+          if [ "$enrollment" -eq 0 ]; then
+            for marker in TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_RECEIPT_PASS TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_REOPEN_PASS TASK_OWNER_ACTUAL_ANDROID_RESTART_PASS; do
+              [ "$(grep -Fxc "$marker" target/product-v1-profile-enrollment.log || true)" = 1 ] || enrollment=1
+            done
+          fi
           record_case profile_enrollment "$enrollment"
           # Each enrollment scenario starts with a clean app and its own fixture.
           notice=0
