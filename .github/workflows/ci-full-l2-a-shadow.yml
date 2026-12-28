@@ -26,17 +26,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Verify exact experiment source
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
-          test "$(git rev-parse HEAD~2)" = c21ba967132374046e523394e9b8e15f7e7c120d
-          test "$(git rev-parse HEAD~3)" = 6f0f9f94cac18e127d494f8667cd892997908069
-          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-full-l2-a-shadow.yml crates/nexus-cli/ci/grouped_l2_a.rs tools/ci_grouped_l2_a.py | LC_ALL=C sort)"
-          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 17fb6395923877789b211b1dfc1e7bd01155b1ef
+          test "$(git rev-parse HEAD^)" = f012a49c5aa03dacf84aa05029104c388ca53f31
+          test "$(git rev-parse HEAD~2)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
+          test "$(git rev-parse HEAD~3)" = c21ba967132374046e523394e9b8e15f7e7c120d
+          test "$(git rev-parse HEAD~4)" = 6f0f9f94cac18e127d494f8667cd892997908069
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-full-l2-a-shadow.yml tools/ci_grouped_l2_a.py | LC_ALL=C sort)"
+          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 76238d871949c6f34ee8cc1c25c2126a5ce3c691
           test "$(git rev-parse HEAD:crates/nexus-cli/ci/grouped_l2_a.rs)" = 9977798ee500e7ecb82911fb363f9c92572b24a7
           test "$(git rev-parse HEAD:crates/nexus-cli/Cargo.toml)" = 7551f756ea7ec3e8a21a43e5daae46e7b9355a72
           # Register the test only in the disposable manual job's local overlay.
@@ -76,6 +77,8 @@ jobs:
           cache-targets: false
           cache-all-crates: true
           save-if: false
+      - name: Validate exact libtest selectors before any expensive Cargo build
+        run: python3 -B tools/ci_grouped_l2_a.py selector-selftest
       - name: Prime dependency registry only before either arm
         run: |
           set -euo pipefail
@@ -153,7 +156,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Verify candidate and authenticate both pair receipts
         env:
@@ -161,11 +164,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
-          test "$(git rev-parse HEAD~2)" = c21ba967132374046e523394e9b8e15f7e7c120d
-          test "$(git rev-parse HEAD~3)" = 6f0f9f94cac18e127d494f8667cd892997908069
-          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-full-l2-a-shadow.yml crates/nexus-cli/ci/grouped_l2_a.rs tools/ci_grouped_l2_a.py | LC_ALL=C sort)"
-          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 17fb6395923877789b211b1dfc1e7bd01155b1ef
+          test "$(git rev-parse HEAD^)" = f012a49c5aa03dacf84aa05029104c388ca53f31
+          test "$(git rev-parse HEAD~2)" = 928e4959148209a6cfcfca471d7ca46707fa7d0a
+          test "$(git rev-parse HEAD~3)" = c21ba967132374046e523394e9b8e15f7e7c120d
+          test "$(git rev-parse HEAD~4)" = 6f0f9f94cac18e127d494f8667cd892997908069
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-full-l2-a-shadow.yml tools/ci_grouped_l2_a.py | LC_ALL=C sort)"
+          test "$(git rev-parse HEAD:tools/ci_grouped_l2_a.py)" = 76238d871949c6f34ee8cc1c25c2126a5ce3c691
           test "$(git rev-parse HEAD:crates/nexus-cli/ci/grouped_l2_a.rs)" = 9977798ee500e7ecb82911fb363f9c92572b24a7
           test "$(git rev-parse HEAD:crates/nexus-cli/Cargo.toml)" = 7551f756ea7ec3e8a21a43e5daae46e7b9355a72
           # Register the test only in the disposable manual job's local overlay.

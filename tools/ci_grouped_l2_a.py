@@ -34,6 +34,26 @@ def prefixed(module,statuses):
     return {module+"::"+n:v for n,v in statuses.items()}
 def ignored(statuses):
     return {n for n,v in statuses.items() if v=="ignored"}
+def full_group_inventory():
+    rows={n:v for m in AGGREGATE for n,v in prefixed(m,FULL[m]).items()}
+    need(len(rows)==sum(len(FULL[m]) for m in AGGREGATE),"grouped name collision")
+    return rows
+def group_filters(module):
+    names=sorted(prefixed(module,selected(FULL[module])))
+    need(module in AGGREGATE and names,"empty or foreign grouped filter")
+    # libtest substring filters are not prefix filters. In particular
+    # "agent::" matches recover::recovered_admin_revokes_an_unlisted_agent::sim.
+    # Rust 1.101.0 libtest ORs multiple positional filters under --exact.
+    return ["--exact",*names]
+def checked_inventory(text,want,kind,context):
+    try:actual=inventory(text)
+    except ValueError:
+        print("L2_A_LIST_PARSE_FAILURE "+json.dumps({**context,"listing":kind},sort_keys=True),file=sys.stderr,flush=True)
+        raise
+    if actual!=want:
+        print("L2_A_LIST_DIFF "+json.dumps({**context,"listing":kind,
+            "missing":sorted(want-actual),"extra":sorted(actual-want)},sort_keys=True),file=sys.stderr,flush=True)
+    need(actual==want,kind+" listing drift")
 def parse_results(text,expected,full_count):
     rows=re.findall(r"(?m)^test ([A-Za-z0-9_:]+) \.\.\. (ok|FAILED|ignored(?:, [^\n]*)?)$",text)
     actual={n:("ignored" if v.startswith("ignored") else v) for n,v in rows}
@@ -42,10 +62,10 @@ def parse_results(text,expected,full_count):
     need(len(summaries)==1 and tuple(map(int,summaries[0]))==(len(expected)-len(ignored(expected)),0,len(ignored(expected)),0,full_count-len(expected)),"test counts drift")
     # No positive evidence from an empty selection other than explicit, known testkit pool.
     return actual
-def checked_run(exe,filters,full,expect,env,cwd):
+def checked_run(exe,filters,full,expect,env,cwd,context):
     cmd=[str(exe),*filters]
-    for fl,want in (([],set(expect)),(["--ignored"],ignored(expect))):
-        need(inventory(capture(cmd+fl+["--list","--format","terse"],env=env,cwd=cwd))==want,"actual selected / ignored listing drift")
+    for kind,fl,want in (("selected",[],set(expect)),("selected-ignored",["--ignored"],ignored(expect))):
+        checked_inventory(capture(cmd+fl+["--list","--format","terse"],env=env,cwd=cwd),want,kind,context)
     p=subprocess.run(cmd+["--format","pretty"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,cwd=cwd,timeout=900)
     if p.returncode: print(p.stdout[-12000:],file=sys.stderr)
     need(p.returncode==0,"original test invocation failed")
@@ -56,6 +76,15 @@ def selftest():
     sim=sum(len(selected(v)) for v in FULL.values())
     i=sum(len(ignored(selected(v))) for v in FULL.values())
     need((full,sim,i)==(183,92,18),"source inventory constants")
+    group=full_group_inventory()
+    for module in AGGREGATE:
+        filt=group_filters(module)
+        expect=prefixed(module,selected(FULL[module]))
+        need(filt[0]=="--exact" and len(filt[1:])==len(set(filt[1:])) and set(filt[1:])==set(expect),"exact grouped filter mapping")
+        need({n:v for n,v in group.items() if n in filt[1:]}==expect,"exact grouped result mapping")
+    old_agent={n for n in group if "agent::" in n and "::real" not in n}
+    want_agent=set(prefixed("agent",selected(FULL["agent"])))
+    need(old_agent-want_agent=={"recover::recovered_admin_revokes_an_unlisted_agent::sim"} and not want_agent-old_agent,"negative substring collision fixture")
     need(len(EXTERNAL)==5 and sum(len(v) for v in EXTERNAL.values())==24 and all(not selected(v) for v in EXTERNAL.values()),"external zero-filter inventory")
     need(set(n.split("/")[1] for n in EXTERNAL)==KEEP,"duplicate-name retain inventory")
     want={"a::sim":"ok","b::sim":"ignored"}
@@ -137,7 +166,7 @@ def metadata():
 def identity():
     need(core.git("status","--porcelain","--untracked-files=no")=="","tracked source dirty")
     # Workflow uses exact historical source with only diagnostic files + local manifest overlay.
-    need(core.git("rev-parse","HEAD~4")==SOURCE and core.git("rev-parse","HEAD~3")=="c21ba967132374046e523394e9b8e15f7e7c120d" and core.git("rev-parse","HEAD~2")=="928e4959148209a6cfcfca471d7ca46707fa7d0a","historical source identity changed")
+    need(core.git("rev-parse","HEAD~5")==SOURCE and core.git("rev-parse","HEAD~4")=="c21ba967132374046e523394e9b8e15f7e7c120d" and core.git("rev-parse","HEAD~3")=="928e4959148209a6cfcfca471d7ca46707fa7d0a" and core.git("rev-parse","HEAD~2")=="f012a49c5aa03dacf84aa05029104c388ca53f31","historical source identity changed")
     for n,sha in PINS.items():need(core.git("rev-parse","HEAD:crates/nexus-cli/tests/"+n+".rs")==sha,"source pin changed "+n)
     for p,sha in OTHER_PINS.items():need(core.git("rev-parse","HEAD:"+p)==sha,"source pin changed "+p)
     need(core.git("rev-parse","HEAD^:crates/nexus-cli/Cargo.toml")==MANIFEST_PIN,"base manifest changed")
@@ -173,17 +202,63 @@ def compile_targets(argv,wanted,shared_omit):
     need(set(built)==wanted,"selected executable inventory mismatch")
     return built,shared,helpers,wall
 
-def inspect_full(exe,full,env,cwd):
-    for flags,want in (([],set(full)),(["--ignored"],ignored(full))):
-        need(inventory(capture([str(exe),*flags,"--list","--format","terse"],env=env,cwd=cwd))==want,"actual full / ignored inventory drift")
-def frozen_run(spec,full,expect,filters,cwd):
+def inspect_full(exe,full,env,cwd,context):
+    for kind,flags,want in (("full",[],set(full)),("full-ignored",["--ignored"],ignored(full))):
+        checked_inventory(capture([str(exe),*flags,"--list","--format","terse"],env=env,cwd=cwd),want,kind,context)
+def selector_selftest():
+    # Compile only a tiny synthetic test executable with the EXACT pinned
+    # libtest. This is selector verification, not production or L2 PASS evidence.
+    need(capture(["rustc","--version"]).startswith("rustc 1.101.0 "),"selector compiler drift")
+    group=full_group_inventory()
+    tree={}
+    for name,status in group.items():
+        parts=name.split("::")
+        need(all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",p) for p in parts),"unsafe synthetic name")
+        branch=tree
+        for p in parts[:-1]:
+            branch=branch.setdefault(p,{})
+            need(isinstance(branch,dict),"synthetic module collision")
+        need(parts[-1] not in branch,"synthetic test collision")
+        branch[parts[-1]]=status
+    def emit(branch):
+        lines=[]
+        for name,v in sorted(branch.items()):
+            if isinstance(v,dict):
+                lines.extend(["mod "+name+" {",*emit(v),"}"])
+            else:
+                lines.extend(["#[test]"]+(["#[ignore]"] if v=="ignored" else [])+["fn "+name+"() {}"])
+        return lines
+    with tempfile.TemporaryDirectory(prefix="nxl2-selector-",dir="/tmp") as d:
+        src=Path(d)/"selector.rs";exe=Path(d)/"selector"
+        src.write_text("\n".join(emit(tree))+"\n")
+        env=dict(os.environ,TMPDIR=d)
+        capture(["rustc","--edition=2021","--test",str(src),"-o",str(exe)],env=env,cwd=d,timeout=60)
+        inspect_full(exe,group,env,d,{"arm":"synthetic","package":"selector","module":"all","filters":[]})
+        # Actual old libtest filter must demonstrate the known counterexample.
+        old=["agent::","--skip","::real"]
+        actual=inventory(capture([str(exe),*old,"--list","--format","terse"],env=env,cwd=d))
+        expect=set(prefixed("agent",selected(FULL["agent"])))
+        need(actual==expect|{"recover::recovered_admin_revokes_an_unlisted_agent::sim"},"old substring collision not reproduced")
+        selected_total=0
+        for module in AGGREGATE:
+            filters=group_filters(module)
+            expect=prefixed(module,selected(FULL[module]))
+            context={"arm":"synthetic","package":"selector","module":module,"filters":filters}
+            for kind,flag,want in (("selected",[],set(expect)),("selected-ignored",["--ignored"],ignored(expect))):
+                checked_inventory(capture([str(exe),*filters,*flag,"--list","--format","terse"],env=env,cwd=d),want,kind,context)
+            selected_total+=len(expect)
+        print("L2_A_LIBTEST_EXACT_SELECTOR_SELFTEST_PASS "+json.dumps({"module_count":len(AGGREGATE),
+            "selected":selected_total,"old_extra":"recover::recovered_admin_revokes_an_unlisted_agent::sim",
+            "diagnostic_only":True},sort_keys=True),flush=True)
+
+def frozen_run(spec,full,expect,filters,cwd,context):
     exe=ROOT/spec["path"]
     need(core.digest(exe)==spec["sha"],"test artifact changed before run")
     with tempfile.TemporaryDirectory(prefix="nxl2a-",dir="/tmp") as d:
         env=dict(os.environ,TMPDIR=d)
-        inspect_full(exe,full,env,cwd)
+        inspect_full(exe,full,env,cwd,context)
         before=time.monotonic()
-        result=checked_run(exe,filters,full,expect,env,cwd)
+        result=checked_run(exe,filters,full,expect,env,cwd,context)
         sec=time.monotonic()-before
     need(core.digest(exe)==spec["sha"],"test artifact changed after run")
     return result,sec
@@ -203,15 +278,16 @@ def run(arm,output):
     need(all(not v["fresh"] for v in built.values()),"test artifact stale")
     need(len(helpers)==1,"helper binary identity")
     helper=helpers[0]
-    full_group={n:v for m in AGGREGATE for n,v in prefixed(m,FULL[m]).items()}
+    full_group=full_group_inventory()
     results={};runs=[]
     for n in ORIGINAL:
         need(core.digest(ROOT/helper["path"])==helper["sha"],"helper drift")
         use_group=group and n in AGGREGATE
         full=full_group if use_group else FULL[n]
         expect=prefixed(n,selected(FULL[n])) if use_group else selected(FULL[n])
-        filters=[n+"::","--skip","::real"] if use_group else ["sim"]
-        actual,sec=frozen_run(built[(cli,GROUP if use_group else n)],full,expect,filters,ROOT/"crates/nexus-cli")
+        filters=group_filters(n) if use_group else ["sim"]
+        context={"arm":arm,"package":"nexus-cli","module":n,"filters":filters}
+        actual,sec=frozen_run(built[(cli,GROUP if use_group else n)],full,expect,filters,ROOT/"crates/nexus-cli",context)
         results["nexus-cli/"+n]={k.removeprefix(n+"::") if use_group else k:v for k,v in actual.items()}
         runs.append({"module":n,"package":"nexus-cli","filters":filters,"wall_s":sec})
     # Original first workspace command also selects five duplicate-name integrations
@@ -220,7 +296,7 @@ def run(arm,output):
         pkg,n=key.split("/")
         want=selected(full)
         need(want=={},"source-pinned external sim selection is not empty")
-        actual,sec=frozen_run(built[(byname[pkg],n)],full,want,["sim"],ROOT/"crates"/pkg)
+        actual,sec=frozen_run(built[(byname[pkg],n)],full,want,["sim"],ROOT/"crates"/pkg,{"arm":arm,"package":pkg,"module":n,"filters":["sim"]})
         need(actual=={},"external actual sim selection must be empty")
         results[key+"/first"]=actual
         runs.append({"module":n,"package":pkg,"filters":["sim"],"wall_s":sec})
@@ -230,7 +306,7 @@ def run(arm,output):
     residual_results={}
     for n,case in RESIDUAL.items():
         want={case:"ok"};artifact=residual[(kit,n)]
-        actual,sec=frozen_run(artifact,want,want,[],ROOT/"crates/nexus-testkit")
+        actual,sec=frozen_run(artifact,want,want,[],ROOT/"crates/nexus-testkit",{"arm":arm,"package":"nexus-testkit","module":n+"/residual","filters":[]})
         residual_results[n]=actual
     need(core.digest(ROOT/helper["path"])==helper["sha"],"helper drift after residual")
     need(identity()==i,"identity drift")
@@ -264,7 +340,7 @@ def verify(a,b,out):
     need(t["residual"]==g["residual"] and t["residual_argv"]==g["residual_argv"],"residual artifact/command drift")
     for r in(t,g):
         need(r["diagnostic_only"] is True and r["reuse_authorized"] is False,"unexpected evidence policy")
-        expected_runs=[("nexus-cli",n,[n+"::","--skip","::real"] if r["arm"]=="grouped" and n in AGGREGATE else ["sim"]) for n in ORIGINAL]+[(p,n,["sim"]) for p,n in (key.split("/") for key in EXTERNAL)]
+        expected_runs=[("nexus-cli",n,group_filters(n) if r["arm"]=="grouped" and n in AGGREGATE else ["sim"]) for n in ORIGINAL]+[(p,n,["sim"]) for p,n in (key.split("/") for key in EXTERNAL)]
         need([(x["package"],x["module"],x["filters"]) for x in r["runs"]]==expected_runs,"invocation inventory")
     s={"status":"PASS","diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,
       "selected":92,"ignored":18,"actual_sim":74,"actual_residual":2,"actual_fresh_per_arm":76,"known_zero_sim_targets":5,
@@ -274,6 +350,7 @@ def verify(a,b,out):
     print(json.dumps(s,sort_keys=True))
 if __name__=="__main__":
     if sys.argv[1:]==["selftest"]:selftest()
+    elif sys.argv[1:]==["selector-selftest"]:selector_selftest()
     elif len(sys.argv)==3 and sys.argv[1] in ("traditional","grouped"):run(*sys.argv[1:])
     elif len(sys.argv)==5 and sys.argv[1]=="compare":verify(*sys.argv[2:])
     else:raise SystemExit("invalid mode")
