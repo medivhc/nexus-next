@@ -161,6 +161,21 @@ final class NetworkProfiles {
         }
     }
 
+    /** Binds only the service's current selection; selection mutation uses the same monitor. */
+    RegisteredWorkspaceLifecycle.Epoch bindRegisteredRuntime(Object service, Selection expected) throws IOException {
+        synchronized (NetworkProfiles.class) {
+            Selection current = activeSelection();
+            if (expected == null || !current.profile.id.equals(expected.profile.id)
+                    || !current.dataDir.equals(expected.dataDir)
+                    || !current.profile.networkName.equals(expected.profile.networkName)
+                    || !current.profile.deviceName.equals(expected.profile.deviceName)) {
+                RegisteredWorkspaceOwner.PROCESS.runtimeDetached(service);
+                return null;
+            }
+            return RegisteredWorkspaceOwner.PROCESS.runtimeAttached(service, root, current);
+        }
+    }
+
     private Path checkedDataDir(Profile profile) throws IOException {
         if (LEGACY.equals(profile.id)) return root;
         Path parent = root.resolve("network-profiles");
@@ -329,6 +344,7 @@ final class NetworkProfiles {
             if (dropOld) updated.remove(current);
             updated.add(fresh);
             try {
+                RegisteredWorkspaceOwner.PROCESS.beforeSelectionMutation(root);
                 write(new Snapshot(fresh.id, updated));
             } catch (IOException error) {
                 try { Files.deleteIfExists(sandbox); } catch (IOException ignored) { }
@@ -361,6 +377,7 @@ final class NetworkProfiles {
                     updated.add(profile);
                 }
             }
+            RegisteredWorkspaceOwner.PROCESS.beforeSelectionMutation(root);
             write(new Snapshot(old.activeId, updated));
         }
     }
@@ -429,7 +446,10 @@ final class NetworkProfiles {
             Snapshot old = read();
             checkedDataDir(old.profile(newId));
             if (!old.activeId.equals(expectedId)) throw new IOException("Nexus profile changed during switch");
-            if (!old.activeId.equals(newId)) write(new Snapshot(newId, old.profiles));
+            if (!old.activeId.equals(newId)) {
+                RegisteredWorkspaceOwner.PROCESS.beforeSelectionMutation(root);
+                write(new Snapshot(newId, old.profiles));
+            }
         }
     }
 
