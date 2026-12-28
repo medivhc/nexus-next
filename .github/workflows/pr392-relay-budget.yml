@@ -36,10 +36,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 89aa0defbba95ccea3f5562f622780352c84e002
-          test "$(git rev-parse HEAD~1^{tree})" = 4887b1ef3c7eff1d58f016f3f386d7e3ac77279b
-          test "$(git rev-parse HEAD~1^2)" = 78932fba46880e1713e4bf218260ee83ba224d97
-          test "$(git rev-parse HEAD~1^2^{tree})" = ab9d70dfe98568d067d949ecefaade5b02dfc13c
+          test "$(git rev-parse HEAD^)" = 47fc79d71be1909904193711f9a841d26a988964
+          test "$(git rev-parse HEAD~1^{tree})" = 7ed60d4f99f9fa8f294cec4efd0e312b6e2eda40
+          test "$(git rev-parse HEAD~1^2)" = 31eede6d83cdc464b8106c7fd57fac16f8e86334
+          test "$(git rev-parse HEAD~1^2^{tree})" = 446c189d047734ce9c8fcbed09b2ba9041671568
           test "$(git diff --name-only HEAD~1^2 HEAD | sort | tr '\n' ' ')" = ".github/workflows/pr392-relay-budget.yml crates/nexus-mesh/tests/relay_budget_bench.rs "
           test "$(git rev-parse HEAD:crates/nexus-mesh/src/relay.rs)" = 2bc427fdf67fa935c9bac211fd1f916b594b8a26
           test "$(git rev-parse HEAD:crates/nexus-mesh/tests/relay_budget_bench.rs)" = ec02aa277a9ff42f5b6d8082abab7d97f4036f51
