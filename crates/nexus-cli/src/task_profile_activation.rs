@@ -339,6 +339,61 @@ mod tests {
         drop(m);
         retire_android_owner_runtime().unwrap();
     }
+    // Only launched by the isolated real scenario with freshly enrolled peers.
+    // Never registered as a CLI or Android endpoint.
+    #[tokio::test]
+    #[ignore = "requires disposable real owner/authority/target daemons"]
+    async fn native_owner_dispatch_real_fixture() {
+        use nexus_core_proto::{job::DEFAULT_TTL_MS, task_authority_client::Intent};
+        let path=std::path::PathBuf::from(std::env::var_os("NEXUS_FIXTURE_OWNER_DIR").unwrap());
+        let authority=std::env::var("NEXUS_FIXTURE_AUTHORITY").unwrap().parse::<NodeId>().unwrap();
+        let target=std::env::var("NEXUS_FIXTURE_TARGET").unwrap().parse::<NodeId>().unwrap();
+        let owner=std::env::var("NEXUS_FIXTURE_OWNER").unwrap().parse::<NodeId>().unwrap();
+        let root=PublicKey(std::env::var("NEXUS_FIXTURE_ROOT").unwrap().parse::<NodeId>().unwrap().0);
+        let pinned=fs::File::open(&path).unwrap();
+        retire_android_owner_runtime().unwrap();
+        begin_android_owner_runtime(pinned.try_clone().unwrap()).unwrap().ready().await.unwrap();
+        let (old, identity)={
+            let m=manager().lock().unwrap();
+            (Lease {epoch:m.gate.active.clone().unwrap()},m.bound.as_ref().unwrap().session.profile)
+        };
+        assert_eq!(identity.owner,owner);
+        assert_eq!(identity.root,root);
+        let id="a".repeat(64);
+        let intent=Intent::new(identity,authority,target,"fixture-bound-owner-dispatch".into(),
+            b"bound-owner-echo".to_vec(),DEFAULT_TTL_MS).unwrap();
+        let store=IntentStore::open(&pinned).unwrap();
+        store.create(&id,identity,&intent).unwrap();
+        assert!(old.reserve_submit(&id,false).await.is_err());
+        assert!(!store.load(&id,identity).unwrap().is_unconfirmed());
+        let stale=old.reserve_submit(&id,true).await.unwrap();
+        assert!(store.load(&id,identity).unwrap().is_unconfirmed());
+        retire_android_owner_runtime().unwrap();
+        begin_android_owner_runtime(pinned.try_clone().unwrap()).unwrap().ready().await.unwrap();
+        let (current, replacement)={
+            let m=manager().lock().unwrap();
+            (Lease {epoch:m.gate.active.clone().unwrap()},m.bound.as_ref().unwrap().session.profile)
+        };
+        assert_eq!(identity.id,replacement.id);
+        assert!(!Arc::ptr_eq(&old.epoch,&current.epoch));
+        assert!(current.dispatch_reserved(stale).await.is_err());
+        assert!(store.load(&id,identity).unwrap().is_unconfirmed());
+        let approved=current.reserve_submit(&id,true).await.unwrap();
+        let job=current.dispatch_reserved(approved).await.unwrap();
+        assert_eq!(store.load(&id,identity).unwrap().confirmed_id(),Some(job.as_str()));
+        retire_android_owner_runtime().unwrap();
+        begin_android_owner_runtime(pinned).unwrap().ready().await.unwrap();
+        let reopened={
+            let m=manager().lock().unwrap();
+            assert_eq!(m.bound.as_ref().unwrap().session.profile.id,identity.id);
+            Lease {epoch:m.gate.active.clone().unwrap()}
+        };
+        assert_eq!(store.load(&id,identity).unwrap().confirmed_id(),Some(job.as_str()));
+        assert!(reopened.reserve_submit(&id,true).await.is_err());
+        retire_android_owner_runtime().unwrap();
+        println!("BOUND_OWNER_FIXTURE_JOB {}",job);
+    }
+
     #[tokio::test]
     async fn bound_frame_is_exact_native_hello() {
         use tokio::io::AsyncReadExt;
