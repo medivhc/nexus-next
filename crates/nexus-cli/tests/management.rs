@@ -581,7 +581,27 @@ scenario! {
         let preview = |draft| request(json!({"operation":"http_fault_preview","draft":draft}));
         let apply = |draft, key: &str| request(json!({"operation":"http_fault_apply","draft":draft,"preview":key}));
         let fault = |id: &str, host: &str| json!({"kind":"add","id":id,"host":host,"path":"/v1/","status":503});
-        assert!(query(&ctl, preview(fault("unsafe", "example.com"))).await.is_err());
+        // The real fixture currently observes the socket pathname, which may
+        // precede listen/accept. Establish readiness with a read-only RPC, not
+        // by retrying the actual preview/apply operations under test.
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match query(&ctl, request(json!({"operation":"http_debug_rules"}))).await {
+                    Ok(value) => break Ok(value),
+                    Err(err) if err.code == "daemon_unreachable" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+        }).await;
+        let ready = match ready {
+            Ok(Ok(value)) => value,
+            other => panic!("owner HTTP rules fixture not ready: {other:?}; daemon log:\n{}", w.daemon_log("laptop")),
+        };
+        assert_eq!(ready["rules"], json!([]));
+        // A transport failure must not satisfy the negative policy assertion.
+        assert_eq!(query(&ctl, preview(fault("unsafe", "example.com"))).await.unwrap_err().code, "invalid_input");
         let first = fault("first", "example.test");
         let candidate = query(&ctl, preview(first.clone())).await.unwrap();
         assert_eq!(query(&ctl, request(json!({"operation":"http_debug_rules"}))).await.unwrap()["rules"], json!([]));
