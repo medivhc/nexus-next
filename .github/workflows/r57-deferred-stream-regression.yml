@@ -1,0 +1,89 @@
+name: Diagnostic R57 deferred stream recovery regression
+on:
+  push:
+    branches: [diagnostic/r57-deferred-stream-regression]
+    paths:
+      - .github/workflows/r57-deferred-stream-regression.yml
+permissions:
+  contents: read
+concurrency:
+  group: diagnostic-r57-deferred-stream-regression
+  cancel-in-progress: false
+jobs:
+  regression:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/r57-deferred-stream-regression' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      CARGO_NET_RETRY: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact candidate and vendored package inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = d1c6ee987839a11b296ab81c96736276aee94ade
+          test "$(git rev-parse HEAD^^)" = 94aaef5ce4019abbb429c70a5f0f3e5801e177a5
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/r57-deferred-stream-regression.yml
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^)" = "$(printf '%s\n' vendor/noq-proto/src/connection/mod.rs vendor/noq-proto/src/connection/paths.rs vendor/noq-proto/src/tests/multipath.rs)"
+          test "$(git rev-parse HEAD:vendor/noq-proto/Cargo.toml)" = 5ff34d931d67e4f3c55d2c7e08ce051220faa286
+          test "$(git rev-parse HEAD:vendor/noq-proto/Cargo.lock)" = 6f694628490ad8d7d05ea4dd77687557f1d03da3
+          test "$(git rev-parse HEAD:vendor/noq-proto/src/connection/mod.rs)" = 9979106e5337d16b46f275410ed56407c0cb0475
+          test "$(git rev-parse HEAD:vendor/noq-proto/src/connection/paths.rs)" = 7e045be1e2430916859f41cf73d156b63c1d0fa2
+          test "$(git rev-parse HEAD:vendor/noq-proto/src/tests/multipath.rs)" = 0d17df4b9c02c3a4b7a68658eaa879f4b817d9dd
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fresh locked vendored crate and exact new regression tests
+        run: |
+          set -euo pipefail
+          private="$(mktemp -d "$RUNNER_TEMP/r57-requeue.XXXXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
+          cp -a vendor/noq-proto "$private/noq-proto"
+          export CARGO_TARGET_DIR="$private/target"
+          manifest="$private/noq-proto/Cargo.toml"
+          test ! -e "$CARGO_TARGET_DIR"
+          test "$(git hash-object "$manifest")" = 5ff34d931d67e4f3c55d2c7e08ce051220faa286
+          test "$(git hash-object "$private/noq-proto/Cargo.lock")" = 6f694628490ad8d7d05ea4dd77687557f1d03da3
+          test "$(git hash-object "$private/noq-proto/src/connection/mod.rs")" = 9979106e5337d16b46f275410ed56407c0cb0475
+          test "$(git hash-object "$private/noq-proto/src/connection/paths.rs")" = 7e045be1e2430916859f41cf73d156b63c1d0fa2
+          test "$(git hash-object "$private/noq-proto/src/tests/multipath.rs")" = 0d17df4b9c02c3a4b7a68658eaa879f4b817d9dd
+          rustc -Vv
+          cargo -V
+          for test_name in tests::multipath::r57_late_alternate_requeues_stream_before_next_pto tests::multipath::r57_alternate_ack_leaves_healthy_primary_untouched; do
+            log="$private/exact.log"
+            rc=0
+            timeout -k 15s 1800s cargo test --locked --manifest-path "$manifest" --lib "$test_name" -- --exact --test-threads=1 >"$log" 2>&1 || rc=$?
+            tail -n 120 "$log"
+            printf 'R57_EXACT_PROCESS_EXIT %s %s\n' "$test_name" "$rc"
+            test "$rc" = 0
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" || true)" = 1
+            test "$(grep -Fxc "test $test_name ... ok" "$log" || true)" = 1
+            printf 'R57_EXACT_REGRESSION_PASS %s\n' "$test_name"
+          done
+          # The broader suite must actually execute every reviewed normal
+          # multipath test; no --ignored, no count from a skipped witness.
+          log="$private/multipath.log"
+          rc=0
+          timeout -k 15s 600s cargo test --locked --manifest-path "$manifest" --lib tests::multipath:: -- --test-threads=1 >"$log" 2>&1 || rc=$?
+          tail -n 180 "$log"
+          printf 'R57_MULTIPATH_PROCESS_EXIT %s\n' "$rc"
+          test "$rc" = 0
+          python3 - "$private/noq-proto/src/tests/multipath.rs" "$log" <<'PY'
+          import pathlib, re, sys
+          source, log = [pathlib.Path(p).read_text() for p in sys.argv[1:]]
+          expected = re.findall(r'^#\[test\]\s*fn\s+(\w+)\(', source, re.M)
+          passed = re.findall(r'^test tests::multipath::(\w+) \.\.\. ok$', log, re.M)
+          assert len(expected) == len(set(expected)) == len(passed) == len(set(passed)) == 48
+          assert set(expected) == set(passed)
+          assert not re.search(r'^test .* \.\.\. ignored', log, re.M)
+          assert len(re.findall(r'^test result: ok\. 48 passed; 0 failed; 0 ignored;', log, re.M)) == 1
+          print("R57_MULTIPATH_EXACT_INVENTORY_PASS 48")
+          PY
+          test "$(git hash-object "$private/noq-proto/Cargo.lock")" = 6f694628490ad8d7d05ea4dd77687557f1d03da3
+          echo R57_DEFERRED_STREAM_REGRESSION_PASS
