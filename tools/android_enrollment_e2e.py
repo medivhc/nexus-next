@@ -681,8 +681,28 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
                             device.nexus("status", "admin", data_dir=staged_dir, check=False)), timeout=55)
     signed_admin = next(row for row in admin("ls")["devices"] if row["self"])
     assert received["node_id"] == signed_admin["node_id"], "must connect to the new network, not the old admin"
+    if os.environ.get("NEXUS_OWNER_LIFECYCLE_FIXTURE") == "1":
+        def owner_marker(mark):
+            return device.shell("cat", f"{staged_dir}/daemon.log", check=False).splitlines().count(mark)
+        wait_for("new profile owner context ready", lambda: owner_marker("TASK_OWNER_LIFECYCLE_READY") == 1, timeout=30)
+        identity = device.shell("sha256sum", f"{staged_dir}/task-authority-profile-id-v1").split()[0]
+        assert len(identity) == 64
+        before_retire = owner_marker("TASK_OWNER_LIFECYCLE_RETIRED")
     device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
     wait_for("断开第二个网络", lambda: not device.shell("sh", "-c", f"test -S {staged_dir}/ctl.sock && echo running", check=False), timeout=35)
+    if os.environ.get("NEXUS_OWNER_LIFECYCLE_FIXTURE") == "1":
+        assert owner_marker("TASK_OWNER_LIFECYCLE_RETIRED") > before_retire
+        device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
+                     "--es", "name", "second-phone", "--es", "relay", relay,
+                     "--ez", "discovery", "false", "--es", "rendezvous", "disabled")
+        wait_for("same profile owner context re-ready", lambda: owner_marker("TASK_OWNER_LIFECYCLE_READY") == 2, timeout=60)
+        assert device.shell("sha256sum", f"{staged_dir}/task-authority-profile-id-v1").split()[0] == identity
+        before_retire = owner_marker("TASK_OWNER_LIFECYCLE_RETIRED")
+        device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+        wait_for("same profile VPN stopped", lambda: not device.shell("sh", "-c", f"test -S {staged_dir}/ctl.sock && echo running", check=False), timeout=35)
+        assert owner_marker("TASK_OWNER_LIFECYCLE_RETIRED") > before_retire
+        assert owner_marker("TASK_OWNER_LIFECYCLE_READY") == 2
+        print("TASK_OWNER_ACTUAL_ANDROID_RESTART_PASS")
     tap("switch_network")
     tap("已有网络")
     tap("选择")

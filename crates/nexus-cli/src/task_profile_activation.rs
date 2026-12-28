@@ -1,0 +1,422 @@
+//! Internal prerequisite for own-Device Task Authority activation. No dispatch,
+//! UI, Agent or Web entry. Trusted owner code must call reserve/deactivate at
+//! actual application lifecycle transitions, not when a worker callback arrives.
+use crate::task_owner_context::PinnedOwnerContext;
+use crate::task_intent_store::{IntentStore, PreparedSubmit};
+use nexus_core_proto::{NodeId, PublicKey, task_authority::{OwnerRequest, OwnerReply}};
+use nexus_core_proto::task_authority_client::{Profile, Session};
+use nix::fcntl::{Flock, FlockArg};
+use rustix::fs::{self as at, Mode, OFlags, RenameFlags};
+use std::{fs, io::{self, Read, Write}, os::unix::fs::{MetadataExt, PermissionsExt},
+    sync::{Mutex, OnceLock, Arc}};
+
+const ID: &str = "task-authority-profile-id-v1";
+const STAGE: &str = ".task-authority-profile-id-v1.pending";
+const LOCK: &str = ".task-authority-profile-id-v1.lock";
+fn denied() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "task profile activation denied") }
+
+fn private(profile: &fs::File) -> io::Result<(u64,u64)> {
+    let m=profile.metadata()?;
+    if !m.is_dir() || m.uid()!=rustix::process::geteuid().as_raw()
+        || m.permissions().mode() & 0o7777 != 0o700 { return Err(denied()); }
+    Ok((m.dev(),m.ino()))
+}
+fn record(profile: &fs::File, name: &str, flags: OFlags) -> io::Result<fs::File> {
+    let f=fs::File::from(at::openat(profile,name,flags|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Mode::from_raw_mode(0o600))?);
+    let m=f.metadata()?;
+    if !m.is_file() || m.uid()!=rustix::process::geteuid().as_raw() || m.nlink()!=1
+        || m.permissions().mode() & 0o7777 != 0o600 { return Err(denied()); }
+    Ok(f)
+}
+fn read_id(profile: &fs::File, device:u64,inode:u64)->io::Result<[u8;32]> {
+    let file=record(profile,ID,OFlags::RDONLY)?;
+    let mut v=Vec::new(); (&file).take(57).read_to_end(&mut v)?;
+    if v.len()!=56 || &v[..8]!=b"NXTAPID1" || v[8..16]!=device.to_le_bytes() || v[16..24]!=inode.to_le_bytes() { return Err(denied()); }
+    let mut id=[0;32]; id.copy_from_slice(&v[24..]);
+    if id==[0;32] {return Err(denied());}
+    file.sync_all()?; profile.sync_all()?; Ok(id)
+}
+/// Persist identity before use; a copied record at a new directory inode is
+/// never adopted. A leftover staging file fails closed pending owner repair.
+fn stable_id(profile:&fs::File)->io::Result<[u8;32]> {
+    let (device,inode)=private(profile)?;
+    let _guard=Flock::lock(record(profile,LOCK,OFlags::RDWR|OFlags::CREATE)?,FlockArg::LockExclusiveNonblock)
+        .map_err(|(_,e)|io::Error::from_raw_os_error(e as i32))?;
+    match read_id(profile,device,inode) {
+        Ok(id)=>return Ok(id),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    let mut id=[0;32]; getrandom::fill(&mut id).map_err(|_|denied())?;
+    if id==[0;32] {return Err(denied());}
+    let mut f=record(profile,STAGE,OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL)?;
+    f.write_all(b"NXTAPID1")?; f.write_all(&device.to_le_bytes())?; f.write_all(&inode.to_le_bytes())?;
+    f.write_all(&id)?; f.sync_all()?;
+    at::renameat_with(profile,STAGE,profile,ID,RenameFlags::NOREPLACE)?;
+    profile.sync_all()?;
+    read_id(profile,device,inode)
+}
+
+// The opaque epoch is process-local and cannot be reconstructed from a request.
+// Numeric generation is only passed to the inner intent codec after this check.
+struct Epoch { generation:u64 }
+struct Gate { next:u64, active:Option<Arc<Epoch>> }
+impl Gate {
+    fn reserve(&mut self)->io::Result<Arc<Epoch>> {
+        self.active=None;
+        self.next=self.next.checked_add(1).ok_or_else(denied)?;
+        let e=Arc::new(Epoch{generation:self.next}); self.active=Some(e.clone()); Ok(e)
+    }
+    fn valid(&self,e:&Arc<Epoch>)->bool { self.active.as_ref().is_some_and(|a|Arc::ptr_eq(a,e)) }
+}
+struct Manager { gate:Gate, bound:Option<Bound> }
+struct Bound { _profile:fs::File, session:Session, context:Arc<PinnedOwnerContext> }
+static MANAGER:OnceLock<Mutex<Manager>>=OnceLock::new();
+fn manager()-> &'static Mutex<Manager> {
+    MANAGER.get_or_init(||Mutex::new(Manager{gate:Gate{next:0,active:None},bound:None}))
+}
+/// Opaque pending ticket; dropped or stale ticket cannot publish a binding.
+pub(crate) struct Activation { epoch:Arc<Epoch>, profile:fs::File }
+pub(crate) struct Lease { epoch:Arc<Epoch> }
+
+/// An unexported durable reservation bound to the exact process-local activation.
+/// Request bytes cannot be obtained through this wrapper without checking the
+/// activation again. This is not an actual transport or authorization grant.
+pub(crate) struct ReservedSubmit {
+    epoch: Arc<Epoch>,
+    prepared: PreparedSubmit,
+}
+pub(crate) struct InFlightSubmit { reserved: ReservedSubmit }
+impl ReservedSubmit {
+    fn verify_epoch(&self, epoch: &Arc<Epoch>) -> io::Result<()> {
+        if !Arc::ptr_eq(&self.epoch, epoch) { return Err(denied()); }
+        Ok(())
+    }
+}
+
+
+/// Call synchronously under actual owner lifecycle. A late async result must
+/// finish this already-reserved ticket, never reserve one on callback.
+pub(crate) fn reserve(profile:fs::File)->io::Result<Activation> {
+    let mut m=manager().lock().map_err(|_|denied())?;
+    m.bound=None; let epoch=m.gate.reserve()?;
+    if private(&profile).is_err() {m.gate.active=None;return Err(denied());}
+    Ok(Activation{epoch,profile})
+}
+pub(crate) fn deactivate()->io::Result<()> {
+    let mut m=manager().lock().map_err(|_|denied())?;
+    m.gate.active=None; m.bound=None; Ok(())
+}
+impl Activation {
+    /// Read the exact owner/root/boot/roster context from this private pinned
+    /// profile, not from a task, label, or network response.
+    pub(crate) async fn finish(self)->io::Result<Lease> {
+        let id=stable_id(&self.profile)?;
+        let context=PinnedOwnerContext::open(self.profile.try_clone()?).await?;
+        context.current().await?;
+        self.publish(id,context)
+    }
+    fn publish(self,id:[u8;32],context:PinnedOwnerContext)->io::Result<Lease> {
+        let initial=context.initial();
+        let mut m=manager().lock().map_err(|_|denied())?;
+        if !m.gate.valid(&self.epoch) || m.bound.is_some() {return Err(denied());}
+        let session=Session{profile:Profile{id,root:initial.root(),owner:initial.owner()},generation:self.epoch.generation};
+        m.bound=Some(Bound{_profile:self.profile,session,context:Arc::new(context)});
+        Ok(Lease{epoch:self.epoch})
+    }
+}
+
+// Narrow trusted app-runtime bridge. It cannot mint a new ticket from an async
+// callback, expose a request, or claim the active profile from a task input.
+// The caller supplies an already opened private directory descriptor taken
+// from the actual application lifecycle; same-UID native code is trusted.
+#[doc(hidden)]
+pub struct AndroidOwnerActivation(Activation);
+
+#[doc(hidden)]
+pub fn begin_android_owner_runtime(profile:fs::File)->io::Result<AndroidOwnerActivation> {
+    reserve(profile).map(AndroidOwnerActivation)
+}
+#[doc(hidden)]
+pub fn retire_android_owner_runtime()->io::Result<()> {
+    deactivate()
+}
+impl AndroidOwnerActivation {
+    /// The daemon socket appears asynchronously after runtime startup. Keep
+    /// only the original opaque ticket, retry reads (never a mutation), and
+    /// stop on retirement or deadline. An unenrolled runtime fails closed.
+    pub async fn ready(self)->io::Result<()> {
+        let ticket=self.0;
+        let id={
+            let m=manager().lock().map_err(|_|denied())?;
+            if !m.gate.valid(&ticket.epoch) {return Err(denied());}
+            stable_id(&ticket.profile)?
+        };
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(20);
+        loop {
+            {
+                let m=manager().lock().map_err(|_|denied())?;
+                if !m.gate.valid(&ticket.epoch) { return Err(denied()); }
+            }
+            let attempt=async {
+                let ctx=PinnedOwnerContext::open(ticket.profile.try_clone()?).await?;
+                ctx.current().await?;
+                Ok::<_,io::Error>(ctx)
+            };
+            if let Ok(Ok(ctx))=tokio::time::timeout(std::time::Duration::from_secs(1),attempt).await {
+                return ticket.publish(id,ctx).map(|_| ());
+            }
+            if tokio::time::Instant::now()>=deadline {return Err(denied());}
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+impl Lease {
+
+    // Snapshot the pinned context under the gate, release it for I/O, then
+    // reacquire the gate before any durable mutation or request handoff.
+    // Daemon boot/roster checks are a prerequisite, NOT atomic authorization
+    // of a later RPC; the eventual Owner V2 must enforce these itself.
+    async fn check_daemon(&self) -> io::Result<()> {
+        let context = {
+            let m = manager().lock().map_err(|_| denied())?;
+            if !m.gate.valid(&self.epoch) { return Err(denied()); }
+            m.bound.as_ref().ok_or_else(denied)?.context.clone()
+        };
+        context.current().await
+    }
+
+    /// Reconciliation uses only the original persisted intent ID. The caller
+    /// cannot substitute a new authority, target, input, or idempotency key.
+    pub(crate) async fn reserve_submit(&self, intent_id: &str, confirmed: bool) -> io::Result<ReservedSubmit> {
+        self.check_daemon().await?;
+        self.with_current(|profile, session, _| {
+            let prepared = IntentStore::open(profile)?.prepare(intent_id, session, confirmed)?;
+            Ok(ReservedSubmit { epoch: self.epoch.clone(), prepared })
+        })
+    }
+
+    /// Only for the local authenticated transport adapter. The callback
+    /// must initiate the actual send synchronously, not queue or return a request
+    /// for later use. No network await, lifecycle reentry, or user callback here.
+    /// A successful handoff is NOT a remote receipt. Never connect this
+    /// method to Owner V1 or expose the callback to UI/API callers.
+    pub(crate) async fn with_reserved_request(&self, reserved: ReservedSubmit,
+        initiate: impl FnOnce(PublicKey, NodeId, OwnerRequest) -> io::Result<()>) -> io::Result<InFlightSubmit> {
+        reserved.verify_epoch(&self.epoch)?;
+        self.check_daemon().await?;
+        self.with_current(|_, _, _| {
+            reserved.verify_epoch(&self.epoch)?;
+            initiate(reserved.prepared.root(), reserved.prepared.authority(), reserved.prepared.request())?;
+            Ok(InFlightSubmit { reserved })
+        })
+    }
+
+    /// Dedicated native transport. The connection itself carries no request.
+    /// Write a bounded frame synchronously inside the activation gate; if the
+    /// socket cannot absorb it, close it, keep Unconfirmed, and require explicit
+    /// same-key reconciliation. Never spawn a delayed request writer.
+    pub(crate) async fn dispatch_reserved(&self, reserved: ReservedSubmit) -> io::Result<String> {
+        reserved.verify_epoch(&self.epoch)?;
+        let context = {
+            let m=manager().lock().map_err(|_|denied())?;
+            if !m.gate.valid(&self.epoch) { return Err(denied()); }
+            m.bound.as_ref().ok_or_else(denied)?.context.clone()
+        };
+        context.current().await?;
+        let mut stream=tokio::time::timeout(std::time::Duration::from_secs(10),context.connect_bound()).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Task Authority control connect uncertain"))??;
+        tokio::time::timeout(std::time::Duration::from_secs(10),stream.writable()).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Task Authority control write uncertain"))??;
+        let initial=context.initial();
+        let in_flight=self.with_reserved_request(reserved, |root,authority,request| {
+            if root!=initial.root() { return Err(denied()); }
+            let hello=nexus_wire::CtlHello { agent:None, request:initial.bound_request(authority,request) };
+            let bytes=nexus_wire::encode(&hello).map_err(|_|denied())?;
+            write_bound_frame(&stream,&bytes)
+        }).await?;
+        let response=tokio::time::timeout(std::time::Duration::from_secs(60),
+            nexus_fabric::read_msg::<_,nexus_wire::CtlResponse>(&mut stream)).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Task Authority receipt uncertain"))??;
+        if let nexus_wire::CtlResponse::TaskAuthorityOwnerV2 { root,authority,reply }=response {
+            return self.accept_submit(in_flight,root,authority,Some(reply)).await;
+        }
+        Err(denied())
+    }
+
+    /// Only the root-pinned native Owner V2 adapter can supply these
+    /// authenticated values. Receipt persistence is inside the same activation
+    /// gate; no successful return if the task stayed Unconfirmed. A changed
+    /// daemon or retired activation conservatively leaves Unconfirmed.
+    pub(crate) async fn accept_submit(&self, in_flight: InFlightSubmit,
+        authenticated_root: PublicKey, authenticated_authority: NodeId,
+        reply: Option<OwnerReply>) -> io::Result<String> {
+        let reserved = in_flight.reserved;
+        reserved.verify_epoch(&self.epoch)?;
+        self.check_daemon().await?;
+        self.with_current(|profile, session, _| {
+            reserved.verify_epoch(&self.epoch)?;
+            IntentStore::open(profile)?.accept(reserved.prepared, session,
+                authenticated_root, authenticated_authority, reply)
+        })
+    }
+    /// Internal synchronous critical section for future prepare/receipt adapter.
+    /// No await or blocking network I/O inside closure. Transport must independently
+    /// pin/recheck the daemon and bind actual send initiation under this gate;
+    /// an opaque Lease alone is NOT authorization for later network dispatch.
+    fn with_current<T>(&self, f:impl FnOnce(&fs::File,Session,&PinnedOwnerContext)->io::Result<T>)->io::Result<T> {
+        let m=manager().lock().map_err(|_|denied())?;
+        if !m.gate.valid(&self.epoch) {return Err(denied());}
+        let b=m.bound.as_ref().ok_or_else(denied)?;
+        f(&b._profile,b.session,&b.context)
+    }
+}
+// The nonblocking write makes all actual write attempts while the gate is held.
+// A partial frame on WouldBlock is abandoned; the daemon needs a complete
+// framed hello to admit it. Even a completed frame is only Unconfirmed.
+fn write_bound_frame(stream:&tokio::net::UnixStream,mut bytes:&[u8])->io::Result<()> {
+    while !bytes.is_empty() {
+        let n=stream.try_write(bytes)?;
+        if n==0 {return Err(io::Error::new(io::ErrorKind::WriteZero,"Task Authority frame incomplete"));}
+        bytes=&bytes[n..];
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn android_owner_runtime_retires_pending_and_same_profile_restart() {
+        use nexus_wire::{CtlHello,CtlRequest,CtlResponse};
+        let tmp=tempfile::tempdir().unwrap();
+        let profile=dir(tmp.path());
+        let listener=tokio::net::UnixListener::bind(tmp.path().join("ctl.sock")).unwrap();
+        let old=begin_android_owner_runtime(profile.try_clone().unwrap()).unwrap();
+        retire_android_owner_runtime().unwrap();
+        let pending=begin_android_owner_runtime(profile.try_clone().unwrap()).unwrap();
+        assert!(old.ready().await.is_err()); // no old request can bind
+        // Retire after the first real context response but before the pending
+        // activation publishes. A same-directory replacement gets new ticket.
+        let switched=async {
+            let (mut stream,_)=listener.accept().await.unwrap();
+            let _:CtlHello=nexus_fabric::read_msg(&mut stream).await.unwrap();
+            let response=CtlResponse::TaskAuthorityOwnerContext {
+                root:PublicKey([1;32]),owner:NodeId([2;32]),boot:[3;16],roster_generation:4 };
+            nexus_fabric::write_msg(&mut stream,&response).await.unwrap();
+            let (mut stream,_)=listener.accept().await.unwrap();
+            let _:CtlHello=nexus_fabric::read_msg(&mut stream).await.unwrap();
+            retire_android_owner_runtime().unwrap();
+            let next=begin_android_owner_runtime(profile.try_clone().unwrap()).unwrap();
+            nexus_fabric::write_msg(&mut stream,&response).await.unwrap();
+            next
+        };
+        let (stale,current)=tokio::join!(pending.ready(),switched);
+        assert!(stale.is_err());
+        assert!(manager().lock().unwrap().bound.is_none());
+        let server=|| async {
+            for _ in 0..2 {
+                let (mut stream,_)=listener.accept().await.unwrap();
+                let hello=nexus_fabric::read_msg::<_,CtlHello>(&mut stream).await.unwrap();
+                assert!(hello.agent.is_none() && matches!(hello.request,CtlRequest::TaskAuthorityOwnerContext));
+                nexus_fabric::write_msg(&mut stream,&CtlResponse::TaskAuthorityOwnerContext {
+                    root:PublicKey([1;32]),owner:NodeId([2;32]),boot:[3;16],roster_generation:4 }).await.unwrap();
+            }
+        };
+        let (result,())=tokio::join!(current.ready(),server());
+        result.unwrap();
+        let (epoch,session)={
+            let m=manager().lock().unwrap();
+            (m.gate.active.clone().unwrap(),m.bound.as_ref().unwrap().session)
+        };
+        retire_android_owner_runtime().unwrap();
+        let next=begin_android_owner_runtime(profile).unwrap();
+        let (result,())=tokio::join!(next.ready(),server());
+        result.unwrap();
+        let m=manager().lock().unwrap();
+        assert!(!m.gate.valid(&epoch));
+        assert_eq!(m.bound.as_ref().unwrap().session.profile.id,session.profile.id);
+        assert_ne!(m.bound.as_ref().unwrap().session.generation,session.generation);
+        drop(m);
+        retire_android_owner_runtime().unwrap();
+    }
+    #[tokio::test]
+    async fn bound_frame_is_exact_native_hello() {
+        use tokio::io::AsyncReadExt;
+        let (tx,mut rx)=tokio::net::UnixStream::pair().unwrap();
+        tx.writable().await.unwrap();
+        let hello=nexus_wire::CtlHello { agent:None,request:nexus_wire::CtlRequest::TaskAuthorityOwnerBoundV2 {
+            root:PublicKey([1;32]),owner:NodeId([2;32]),boot:[3;16],roster_generation:4,authority:NodeId([5;32]),
+            request:OwnerRequest::Cancel { id:"fixture".into() } } };
+        let expected=nexus_wire::encode(&hello).unwrap();
+        write_bound_frame(&tx,&expected).unwrap();
+        let mut actual=vec![0;expected.len()];
+        rx.read_exact(&mut actual).await.unwrap();
+        assert_eq!(actual,expected);
+    }
+    #[test]
+    fn activation_aba_and_revoke_never_accept_retired_epoch() {
+        let mut g=Gate{next:0,active:None};
+        let a=g.reserve().unwrap(); let b=g.reserve().unwrap(); let again=g.reserve().unwrap();
+        assert!(!g.valid(&a) && !g.valid(&b) && g.valid(&again));
+        assert_ne!(a.generation,again.generation);
+        g.active=None; assert!(!g.valid(&again));
+        g.next=u64::MAX; assert!(g.reserve().is_err() && g.active.is_none());
+    }
+
+    #[test]
+    fn durable_reservation_cannot_be_rebound_to_new_opaque_epoch() {
+        use nexus_core_proto::{job::DEFAULT_TTL_MS, task_authority_client::Intent};
+        let a = tempfile::tempdir().unwrap();
+        let profile = dir(a.path());
+        let store = IntentStore::open(&profile).unwrap();
+        let identity = Profile { id: [1;32], root: PublicKey([2;32]), owner: NodeId([3;32]) };
+        let intent = Intent::new(identity, NodeId([4;32]), NodeId([5;32]),
+            "fixed-key".into(), b"echo".to_vec(), DEFAULT_TTL_MS).unwrap();
+        let id = "a".repeat(64);
+        store.create(&id, identity, &intent).unwrap();
+        let mut gate = Gate { next:0, active:None };
+        let old = gate.reserve().unwrap();
+        let prepared = store.prepare(&id, Session { profile:identity, generation:old.generation }, true).unwrap();
+        let reserved = ReservedSubmit { epoch:old.clone(), prepared };
+        assert!(reserved.verify_epoch(&old).is_ok());
+        assert!(store.load(&id, identity).unwrap().is_unconfirmed());
+        let request = reserved.prepared.request();
+        let new = gate.reserve().unwrap();
+        assert!(!gate.valid(&old));
+        assert!(reserved.verify_epoch(&new).is_err());
+        // Same numeric generation is not sufficient (e.g. process restart).
+        assert!(reserved.verify_epoch(&Arc::new(Epoch { generation:old.generation })).is_err());
+        let retry = store.prepare(&id, Session { profile:identity, generation:new.generation }, true).unwrap();
+        assert_eq!(retry.request(), request);
+        assert!(store.accept(retry, Session { profile:identity, generation:new.generation },
+            identity.root, NodeId([4;32]), None).is_err());
+        assert!(store.load(&id, identity).unwrap().is_unconfirmed());
+    }
+    fn dir(p:&std::path::Path)->fs::File {
+        fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();
+        fs::File::open(p).unwrap()
+    }
+    #[test]
+    fn stable_identity_reopens_but_rejects_copied_profile() {
+        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
+        let af=dir(a.path()); let bf=dir(b.path());
+        let id=stable_id(&af).unwrap();
+        assert_eq!(id,stable_id(&dir(a.path())).unwrap());
+        fs::copy(a.path().join(ID),b.path().join(ID)).unwrap();
+        fs::set_permissions(b.path().join(ID),fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(stable_id(&bf).is_err());
+    }
+    #[test]
+    fn owner_profile_id_refuses_symlink_hardlink_and_partial_record() {
+        use std::os::unix::fs::symlink;
+        let a=tempfile::tempdir().unwrap();let f=dir(a.path());
+        fs::write(a.path().join("foreign"),b"x").unwrap();
+        symlink("foreign",a.path().join(ID)).unwrap();
+        assert!(stable_id(&f).is_err());fs::remove_file(a.path().join(ID)).unwrap();
+        fs::hard_link(a.path().join("foreign"),a.path().join(ID)).unwrap();
+        assert!(stable_id(&f).is_err());fs::remove_file(a.path().join(ID)).unwrap();
+        fs::write(a.path().join(ID),b"partial").unwrap();
+        fs::set_permissions(a.path().join(ID),fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(stable_id(&f).is_err());
+    }
+}

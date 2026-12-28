@@ -15,6 +15,15 @@ pub mod doctor;
 pub mod drive;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod source_authority;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod task_intent_store;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod task_owner_context;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod task_profile_activation;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime};
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;
@@ -2801,6 +2810,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::JobListPage(_)
         | CtlResponse::TaskAuthorityOwner(_)
         | CtlResponse::TaskAuthorityTarget(_)
+        | CtlResponse::TaskAuthorityOwnerV2 { .. }
+        | CtlResponse::TaskAuthorityOwnerContext { .. }
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
