@@ -134,6 +134,7 @@ final class WorkspaceDownloadJob {
     }
 
     private Snapshot latest;
+    private ApprovedRegistered activeRegistered;
     private final Executor executor;
 
     WorkspaceDownloadJob(Executor executor) { this.executor = executor; }
@@ -232,7 +233,9 @@ final class WorkspaceDownloadJob {
                 latest = previous;
                 return;
             }
-            latest = new Snapshot(request, Result.failed("上次任务状态待确认，请继续下载"));
+            latest = new Snapshot(request, Result.failed(request.mode == Mode.REGISTERED_SOURCE
+                    ? "上次任务状态待确认；请检查私有下载或重新确认来源和连接"
+                    : "上次任务状态待确认，请继续下载"));
         } catch (IllegalArgumentException | NullPointerException | UnsupportedOperationException error) {
             latest = null;
             throw new IOException("下载任务记录无效", error);
@@ -268,6 +271,61 @@ final class WorkspaceDownloadJob {
         Request request = new Request(networkId, dataDir, workspacePath(path), pinnedCommit(commit),
             UUID.randomUUID().toString(), Mode.REGISTERED_SOURCE, sourceId, revision);
         return startRequest(request, runner);
+    }
+
+    /** Already admitted trusted local registered transfer. No generic runner fallback. */
+    interface ApprovedRegistered extends Runner {
+        Request request();
+        void cancel();
+        void dispose();
+    }
+
+    synchronized Request startConfirmedRegistered(ApprovedRegistered approved) {
+        if (approved == null) throw new IllegalArgumentException("缺少已确认来源");
+        Request request = approved.request();
+        if (request == null || request.mode != Mode.REGISTERED_SOURCE
+                || (latest != null && latest.result.phase == Phase.RUNNING)) {
+            approved.dispose();
+            throw new IllegalStateException("已有下载任务或来源身份无效");
+        }
+        try { persist(request); }
+        catch (IOException | RuntimeException error) {
+            approved.dispose();
+            throw new IllegalStateException("无法保存下载任务", error);
+        }
+        latest = new Snapshot(request, Result.running());
+        activeRegistered = approved;
+        try {
+            executor.execute(new Runnable() {
+                @Override public void run() {
+                    Result result;
+                    try {
+                        result = approved.run(request);
+                        if (result == null || result.phase == Phase.RUNNING)
+                            result = Result.failed("未收到完整下载回执");
+                    } catch (Exception | LinkageError error) {
+                        result = Result.failed("来源下载未完成");
+                    } finally {
+                        approved.dispose();
+                    }
+                    complete(request, result);
+                }
+            });
+        } catch (RuntimeException error) {
+            approved.dispose();
+            activeRegistered = null;
+            latest = new Snapshot(request, Result.failed("无法启动下载线程"));
+        }
+        return request;
+    }
+
+    synchronized boolean cancelRegistered(String network, Path dir) {
+        if (activeRegistered == null || latest == null || latest.result.phase != Phase.RUNNING
+                || !latest.request.belongsTo(network, dir)) return false;
+        // Close scope synchronously; keep RUNNING until the worker reports actual
+        // verified publication or failure. A late cancellation cannot undo a commit.
+        activeRegistered.cancel();
+        return true;
     }
 
     private Request startRequest(Request request, Runner runner) {
@@ -310,6 +368,7 @@ final class WorkspaceDownloadJob {
 
     private synchronized void complete(Request request, Result result) {
         if (latest != null && latest.request == request && latest.result.phase == Phase.RUNNING) {
+            activeRegistered = null;
             latest = new Snapshot(request, result);
         }
     }

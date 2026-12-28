@@ -18,7 +18,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -917,6 +917,10 @@ pub struct PrivateSourceRequest<'a> {
 pub trait PrivateStreamSource {
     /// Must describe the locally authorized descriptor selected by this adapter.
     fn identity(&self) -> &PrivateSourceIdentity;
+    /// Absolute monotonic job deadline, fixed at local task admission.
+    /// The native publisher checks it again after acquiring all revocation
+    /// guards, since an async timeout cannot interrupt synchronous rename.
+    fn publication_deadline(&self) -> Instant;
     type Reader: tokio::io::AsyncRead + Unpin;
     /// Holds the same synchronization boundary as the adapter's revocation
     /// callbacks until dropped. No permissive default: all implementations
@@ -925,6 +929,12 @@ pub trait PrivateStreamSource {
     fn current(&self, request: &PrivateSourceRequest<'_>) -> bool;
     fn open(&self, request: &PrivateSourceRequest<'_>)
         -> impl std::future::Future<Output = io::Result<Self::Reader>>;
+    /// Recheck live enrolled owner and exact authority asynchronously, including
+    /// fully staged recovery. No registry/task/network lock may cross this await.
+    /// This is not a publication permit: final synchronous guard still rechecks
+    /// the descriptor and all generation/budget constraints.
+    fn verify_before_publication(&self, requests: &[PrivateSourceRequest<'_>])
+        -> impl std::future::Future<Output = io::Result<()>>;
     /// Acquire the revocation lock, validate every staged request under
     /// that lock and return the live guard. Err must deny before publication.
     /// The publisher performs its own rename, never calls platform file code.
@@ -935,8 +945,12 @@ pub trait PrivateStreamSource {
 struct NoSource;
 impl PrivateStreamSource for NoSource {
     fn identity(&self) -> &PrivateSourceIdentity { unreachable!("no source adapter") }
+    fn publication_deadline(&self) -> Instant { unreachable!("no source adapter") }
     type Reader = tokio::io::Empty;
     type PublicationGuard<'a> = () where Self: 'a;
+    async fn verify_before_publication(&self, _: &[PrivateSourceRequest<'_>]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
+    }
     fn publication_guard<'a>(&'a self, _: &[PrivateSourceRequest<'_>]) -> io::Result<Self::PublicationGuard<'a>> {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "no external source"))
     }
@@ -971,6 +985,62 @@ async fn scoped_private_file<S: PrivateStreamSource>(
     checked_attempt(file, source_deadline(file.size), attempt).await
 }
 
+/// Native-only publication capability. It is minted only after the complete
+/// private stage has passed manifest verification. It owns the live job lock,
+/// contains no caller-controlled destination, and is consumed synchronously.
+/// No network calls or awaits occur between guard acquisition and rename.
+struct VerifiedPrivatePublication<'a> {
+    _lock: nix::fcntl::Flock<fs::File>,
+    owner: &'a Path,
+    stage: &'a Path,
+    result: &'a Path,
+    identity: Option<PrivateSourceIdentity>,
+    deadline: Option<Instant>,
+    requests: Vec<PrivateSourceRequest<'a>>,
+}
+
+impl<'a> VerifiedPrivatePublication<'a> {
+    fn prepare(
+        lock: nix::fcntl::Flock<fs::File>, owner: &'a Path,
+        stage: &'a Path, result: &'a Path, desired: &Snapshot,
+        identity: Option<PrivateSourceIdentity>, deadline: Option<Instant>,
+        requests: Vec<PrivateSourceRequest<'a>>,
+    ) -> Result<Self, Failure> {
+        // All potentially lengthy file reads happen before platform monitor.
+        private_tree_state(stage, desired, true)?;
+        Ok(Self { _lock: lock, owner, stage, result, identity, deadline, requests })
+    }
+
+    fn publish<S: PrivateStreamSource>(
+        self, source: Option<&S>, mut now: impl FnMut() -> Instant,
+    ) -> Result<(), Failure> {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        let rename = || renameat_with(CWD, self.stage, CWD, self.result, RenameFlags::NOREPLACE)
+            .map_err(|e| local(e.into()));
+        match (self.identity.as_ref(), self.deadline, source) {
+            (Some(expected), Some(deadline), Some(source)) => {
+                if source.identity() != expected || self.requests.is_empty() || now() >= deadline {
+                    return Err(invalid("文件下载授权已失效"));
+                }
+                // Adapter holds source registry, cancellation/budget and
+                // platform generation locks across the native rename.
+                let guard = source.publication_guard(&self.requests)
+                    .map_err(|_| invalid("文件下载授权已失效"))?;
+                if now() >= deadline {
+                    return Err(invalid("文件下载授权已失效"));
+                }
+                rename()?;
+                drop(guard);
+            }
+            (None, None, None) => rename()?,
+            _ => return Err(invalid("下载来源身份不匹配")),
+        }
+        // Durability barrier is outside the platform monitor, but still under
+        // the exclusive native job lock.
+        fs::File::open(self.owner).and_then(|f| f.sync_all()).map_err(local)
+    }
+}
+
 /** Download a fixed snapshot into an exclusive app-owned job directory.
  * Only the existing Workspace control channel is used (never direct HTTP).
  * The caller must supply its own canonical app-private root, not a remote path.
@@ -990,6 +1060,8 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     if job.is_empty() || job.len() > 64 || !job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(invalid("下载任务号无效"));
     }
+    let identity = source.map(|s| s.identity().clone());
+    let deadline = source.map(PrivateStreamSource::publication_deadline);
     pinned(at)?;
     let mut base: DrivePath = path.parse().map_err(invalid)?;
     let mut one = None;
@@ -1012,6 +1084,12 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     let desired = if let Some((name, file)) = one {
         Snapshot { dirs: BTreeSet::new(), files: BTreeMap::from([(name, file)]) }
     } else { snapshot(ctl, &base, at).await? };
+    // Registered descriptors authorize concrete pinned files, not an empty
+    // batch. Never let a vacuous adapter guard authorize an empty tree.
+    // Ordinary Workspace downloads still support empty directories.
+    if source.is_some() && desired.files.is_empty() {
+        return Err(invalid("注册来源任务没有可授权的文件"));
+    }
     let mut total = 0u64;
     for file in desired.files.values() {
         if file.size > MAX_FILE { return Err(invalid("本版单文件上限为 128 MiB")); }
@@ -1024,8 +1102,8 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     private_dir(&root)?;
     let owner = root.join(job);
     private_dir(&owner)?;
-    let _lock = private_job_lock(&owner)?;
-    private_job_request(&owner, path, at, source.map(PrivateStreamSource::identity))?;
+    let lock = private_job_lock(&owner)?;
+    private_job_request(&owner, path, at, identity.as_ref())?;
     let stage = owner.join(".partial");
     let result = owner.join("content");
     let published = match fs::symlink_metadata(&result) {
@@ -1045,6 +1123,9 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
             "reused_files": desired.files.len(), "reused_payload_bytes": total,
             "materialized_payload_bytes": 0u64}));
     }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(invalid("文件下载授权已失效"));
+    }
     private_dir(&stage)?;
     let complete = private_tree_state(&stage, &desired, false)?;
     // Verified worktree payload reused on this invocation; not bytes on a NIC.
@@ -1055,6 +1136,9 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
     }
     for (rel, file) in &desired.files {
         if complete.contains(rel) { continue; }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(invalid("文件下载授权已失效"));
+        }
         let absolute = remote_path(&base, rel);
         let request = PrivateSourceRequest { job, path: &absolute, commit: at, content: file.content, size: file.size };
         let bytes = match source {
@@ -1073,25 +1157,24 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
         f.write_all(&bytes).map_err(local)?;
         f.sync_all().map_err(local)?;
     }
-    private_tree_state(&stage, &desired, true)?;
-    // Explicit source jobs need a fresh authority and generation guard for
-    // the entire staged content, including bytes left by a failed publication
-    // or old process. A previously published immutable result is handled above.
-    // Hold both guards across the native rename; never silently fall back to Cat.
-    if let Some(source) = source {
-        let fresh: Vec<_> = desired.files.iter()
-            .map(|(rel, file)| (remote_path(&base, rel), file)).collect();
-        let requests: Vec<_> = fresh.iter().map(|(path, file)| PrivateSourceRequest {
-            job, path, commit: at, content: file.content, size: file.size,
-        }).collect();
-        let guard = source.publication_guard(&requests)
+    // Fresh authority covers every staged file, including recovered bytes.
+    // Freeze the path/manifest binding before entering the sync publisher.
+    let fresh: Vec<_> = if source.is_some() {
+        desired.files.iter().map(|(rel, file)| (remote_path(&base, rel), file)).collect()
+    } else { Vec::new() };
+    let requests: Vec<_> = fresh.iter().map(|(path, file)| PrivateSourceRequest {
+        job, path, commit: at, content: file.content, size: file.size,
+    }).collect();
+    let prepared = VerifiedPrivatePublication::prepare(lock, &owner, &stage, &result, &desired,
+        identity, deadline, requests)?;
+    // A fully staged source still needs fresh owner/authority verification.
+    // Do it after tree verification and before acquiring native publication guards.
+    if let (Some(source), Some(deadline)) = (source, deadline) {
+        tokio::time::timeout_at(deadline.into(), source.verify_before_publication(&prepared.requests))
+            .await.map_err(|_| invalid("文件下载授权已失效"))?
             .map_err(|_| invalid("文件下载授权已失效"))?;
-        fs::rename(&stage, &result).map_err(local)?;
-        drop(guard);
-    } else {
-        fs::rename(&stage, &result).map_err(local)?;
     }
-    fs::File::open(&owner).and_then(|f| f.sync_all()).map_err(local)?;
+    prepared.publish(source, Instant::now)?;
     Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
         "files": desired.files.len(), "bytes": total, "path": result,
         "reused_files": complete.len(), "reused_payload_bytes": reused_payload_bytes,
@@ -1102,6 +1185,95 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_private_publication_is_single_use_and_fail_closed() {
+        use std::{cell::Cell, io::Write};
+        struct Source {
+            id: PrivateSourceIdentity,
+            deadline: Instant,
+            deny: bool,
+            guarded: Cell<usize>,
+        }
+        impl PrivateStreamSource for Source {
+            fn identity(&self) -> &PrivateSourceIdentity { &self.id }
+            fn publication_deadline(&self) -> Instant { self.deadline }
+            type Reader = tokio::io::Empty;
+            type PublicationGuard<'a> = () where Self: 'a;
+            async fn verify_before_publication(&self, _: &[PrivateSourceRequest<'_>]) -> io::Result<()> { Ok(()) }
+            fn publication_guard<'a>(&'a self, requests: &[PrivateSourceRequest<'_>])
+                -> io::Result<Self::PublicationGuard<'a>> {
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].job, "fixture");
+                assert_eq!(requests[0].path, "work:/a");
+                self.guarded.set(self.guarded.get() + 1);
+                if self.deny { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked")); }
+                Ok(())
+            }
+            fn current(&self, _: &PrivateSourceRequest<'_>) -> bool { panic!("publication must not dial") }
+            async fn open(&self, _: &PrivateSourceRequest<'_>) -> io::Result<Self::Reader> {
+                panic!("publication must not dial")
+            }
+        }
+        let contents = b"verified";
+        let file = File { content: Hash::of(&FileManifest::from_chunks(&chunk::chunk_all(contents)).encode()),
+            size: contents.len() as u64, exec: false };
+        let desired = Snapshot { dirs: BTreeSet::new(), files: BTreeMap::from([("a".into(), file.clone())]) };
+        let t = Instant::now();
+        let expiry = t + Duration::from_secs(1);
+        for (case, expected_success, expected_guards) in [
+            ("good", true, 1), ("denied", false, 1), ("expired-before", false, 0),
+            ("expired-in-guard", false, 1), ("identity", false, 0), ("occupied", false, 1),
+            ("corrupt", false, 0),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let owner = temp.path().join("job");
+            private_dir(&owner).ok().unwrap();
+            let stage = owner.join(".partial");
+            let result = owner.join("content");
+            private_dir(&stage).ok().unwrap();
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(stage.join("a")).unwrap();
+            f.write_all(if case == "corrupt" { b"corrupt!" } else { contents }).unwrap();
+            drop(f);
+            let lock = private_job_lock(&owner).ok().unwrap();
+            let source = Source {
+                id: PrivateSourceIdentity::new(if case == "identity" { "other" } else { "fixture" }, 1).unwrap(),
+                deadline: expiry, deny: case == "denied", guarded: Cell::new(0),
+            };
+            let request = PrivateSourceRequest { job: "fixture", path: "work:/a", commit: "pinned",
+                content: file.content, size: file.size };
+            let prepared = VerifiedPrivatePublication::prepare(lock, &owner, &stage, &result, &desired,
+                Some(PrivateSourceIdentity::new("fixture", 1).unwrap()), Some(expiry), vec![request]);
+            if case == "corrupt" {
+                assert!(prepared.is_err());
+                assert_eq!(source.guarded.get(), 0);
+                assert!(!result.exists());
+                continue;
+            }
+            let prepared = prepared.ok().unwrap();
+            // The native prepare capability keeps the exclusive lock live.
+            assert!(private_job_lock(&owner).is_err());
+            if case == "occupied" { private_dir(&result).ok().unwrap(); }
+            let mut calls = 0;
+            let outcome = prepared.publish(Some(&source), || {
+                calls += 1;
+                if case == "expired-before" || (case == "expired-in-guard" && calls == 2) {
+                    expiry
+                } else { t }
+            });
+            assert_eq!(outcome.is_ok(), expected_success, "{case}");
+            assert_eq!(source.guarded.get(), expected_guards, "{case}");
+            assert!(private_job_lock(&owner).is_ok(), "{case}");
+            if expected_success {
+                assert!(!stage.exists());
+                assert_eq!(fs::read(result.join("a")).unwrap(), contents);
+            } else {
+                assert_eq!(fs::read(stage.join("a")).unwrap(), contents);
+                assert!(!result.join("a").exists(), "{case}");
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
