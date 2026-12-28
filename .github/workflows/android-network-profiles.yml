@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - 'android/src/link/bewith/nexus/NetworkProfiles.java'
+      - 'android/src/link/bewith/nexus/RegisteredWorkspaceLifecycle.java'
+      - 'android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java'
+      - 'android/src/link/bewith/nexus/NexusVpnService.java'
+      - 'android/tests/link/bewith/nexus/RegisteredWorkspaceLifecycleTest.java'
+      - 'android/tests/link/bewith/nexus/RegisteredWorkspaceOwnerTest.java'
       - 'android/src/link/bewith/nexus/NetworkInviteLink.java'
       - 'android/tests/link/bewith/nexus/NetworkProfilesTest.java'
       - 'android/src/link/bewith/nexus/GuestShareLink.java'
@@ -56,8 +61,16 @@ jobs:
           set -euo pipefail
           dir=$(mktemp -d)
           trap 'rm -rf -- "$dir"' EXIT
-          javac -d "$dir" android/src/link/bewith/nexus/NetworkProfiles.java android/src/link/bewith/nexus/NetworkInviteLink.java android/tests/link/bewith/nexus/NetworkProfilesTest.java
+          javac -d "$dir" android/src/link/bewith/nexus/NetworkProfiles.java android/src/link/bewith/nexus/NetworkInviteLink.java \
+            android/src/link/bewith/nexus/WorkspaceDownloadJob.java \
+            android/src/link/bewith/nexus/RegisteredWorkspaceLifecycle.java \
+            android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java \
+            android/tests/link/bewith/nexus/NetworkProfilesTest.java \
+            android/tests/link/bewith/nexus/RegisteredWorkspaceLifecycleTest.java \
+            android/tests/link/bewith/nexus/RegisteredWorkspaceOwnerTest.java
           java -cp "$dir" link.bewith.nexus.NetworkProfilesTest
+          java -cp "$dir" link.bewith.nexus.RegisteredWorkspaceLifecycleTest
+          java -cp "$dir" link.bewith.nexus.RegisteredWorkspaceOwnerTest
       - name: Guest share link parsing (R166)
         run: |
           set -euo pipefail
@@ -113,6 +126,9 @@ jobs:
             android/src/link/bewith/nexus/ConnectionSettings.java \
             android/src/link/bewith/nexus/ConnectionStore.java \
             android/src/link/bewith/nexus/NetworkProfiles.java \
+            android/src/link/bewith/nexus/WorkspaceDownloadJob.java \
+            android/src/link/bewith/nexus/RegisteredWorkspaceLifecycle.java \
+            android/src/link/bewith/nexus/RegisteredWorkspaceOwner.java \
             android/src/link/bewith/nexus/MiniJson.java \
             android/src/link/bewith/nexus/BackupException.java \
             android/src/link/bewith/nexus/BackupInspection.java \

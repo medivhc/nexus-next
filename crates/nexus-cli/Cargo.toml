@@ -13,10 +13,9 @@ name = "ci_l2_sim"
 path = "ci/l2_sim.rs"
 required-features = ["ci-l2-bundle"]
 
-# Diagnostic-only bounded comparison; no default test target change.
 [[test]]
-name = "ci_grouped_three"
-path = "ci/grouped_three.rs"
+name = "ci_grouped_workspace"
+path = "ci/grouped_workspace.rs"
 required-features = ["ci-l2-bundle"]
 
 [dependencies]

@@ -4,13 +4,11 @@ import hashlib,json,os,re,subprocess,sys,tempfile,time
 from pathlib import Path
 from collections import Counter
 
-NAMES={
-"drive_prefetch":("reads_are_recorded_into_a_prefetch_list","a_new_device_prefetches_what_was_recorded","prefetch_and_record_need_grants"),
-"recover":("recover_admin_on_a_member","recover_refuses_bad_input","recovered_admin_revokes_an_unlisted_agent"),
-"exit_policy":("policy_picks_an_exit_in_the_region_and_never_drifts","fixed_exit_requires_a_stable_identity","exit_policies_are_validated"),
-}
-PINS={"drive_prefetch":"13b8ab37e3e9b0dbd9124cdc7a800b7a445ba447","recover":"940b82d1406fe19bf77c7063c58e5860b2dd5fd7","exit_policy":"b6aeb437d744e696464bc7fe9d1b2fbf42317a67"}
-GROUP="ci_grouped_three"
+NAMES={"mcp":["mcp_drive_read_write_commit_and_binary","mcp_drive_sync_merge_history","mcp_lists_all_full_tools","mcp_network_diagnostics_are_read_only","mcp_services_diagnostics_and_agent_least_privilege"],"drive_sync":["agents_need_grants_for_workspaces","agents_on_one_device_keep_their_changes_apart","commits_are_replicated_to_the_storage_device","diverged_heads_are_reported_and_merged","merging_diverged_heads_keeps_empty_directories","other_devices_read_on_demand","two_agents_changing_one_file_get_a_conflict_not_a_lost_update","workspace_discovery_is_read_only_and_distinguishes_unknown"],"vault":["member_keeps_vault_entries_the_recovered_admin_has_not_seen","recovered_admin_collects_vault_entries_from_members","revoking_device_lists_vault_entries_needing_rotation","vault_encrypts_and_syncs_only_to_authorized_devices","vault_enforces_per_entry_agent_grants_and_audits_every_read"]}
+PINS={"mcp":"4cb9c6281ac354062368682f8c1e0a8088801c07","drive_sync":"4535ea6170c3e3b871c93be64b15fc93ce9ab851","vault":"00420e05323cf2bbe0f765654065e2b5c571396a"}
+RESIDUAL={"network_runtime":"exit_datagram_forwards_udp_rejects_loopback_and_never_falls_back_to_direct","n3_dns_runtime":"tun_dns_applies_override_block_nodata_allowlist_and_records_flows"}
+RESIDUAL_PINS={"network_runtime":"78273e62481fbbc48c532f48e0ec08610177b35e","n3_dns_runtime":"c9f355b8aa1fea150fc7f822083e5edcfe0ec3c2"}
+GROUP="ci_grouped_workspace"
 ROOT=Path.cwd().resolve()
 def need(v,msg):
     if not v:raise ValueError(msg)
@@ -65,11 +63,11 @@ def record_artifact(row,seen,owners):
     seen[key]=row
     return key,True
 def selftest():
-    a=expected("recover","sim",True)
+    a=expected("mcp","sim",True)
     need(inventory("\n".join(n+": test" for n in a))==a,"inventory")
-    good="\n".join("test "+n+" ... ok" for n in a)+"\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out;"
+    good="\n".join("test "+n+" ... ok" for n in a)+"\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out;"
     need(set(outcomes(good,a))==a,"results")
-    for bad in [good.replace("... ok","... ignored",1),good+"\n"+good,good.replace("3 passed","2 passed"),good.replace("0 ignored","1 ignored")]:
+    for bad in [good.replace("... ok","... ignored",1),good+"\n"+good,good.replace("5 passed","4 passed"),good.replace("0 ignored","1 ignored")]:
         try:outcomes(bad,a)
         except ValueError:continue
         raise ValueError("bad outcomes accepted")
@@ -87,7 +85,7 @@ def selftest():
         try:record_artifact(bad,seen,owners)
         except ValueError:continue
         raise ValueError("conflicting or invalid artifact accepted")
-    print("GROUPED_THREE_SELFTEST_PASS")
+    print("GROUPED_WORKSPACE_SELFTEST_PASS")
 def filespec(p):
     p=Path(p)
     need(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(ROOT/"target"),"unsafe artifact")
@@ -114,6 +112,7 @@ def libs(p):
 def ident():
     need(git("status","--porcelain","--untracked-files=no")=="","dirty tracked source")
     for name,sha in PINS.items():need(git("rev-parse","HEAD:crates/nexus-cli/tests/"+name+".rs")==sha,"original source changed")
+    for name,sha in RESIDUAL_PINS.items():need(git("rev-parse","HEAD:crates/nexus-testkit/tests/"+name+".rs")==sha,"residual source changed")
     return {"head":git("rev-parse","HEAD"),"tree":git("rev-parse","HEAD^{tree}"),
       "lock":digest(ROOT/"Cargo.lock"),"rustc":capture(["rustc","-Vv"]),"cargo":capture(["cargo","-Vv"]),
       "runner_os":os.environ["RUNNER_OS"],"runner_arch":os.environ["RUNNER_ARCH"],"image_os":os.environ["ImageOS"],"image_version":os.environ["ImageVersion"],
@@ -155,23 +154,19 @@ def execute(arm,output):
     if grouped:
         b=ROOT/selected[GROUP]["path"]
         need(inventory(capture([str(b),"--list","--format","terse"]))==combined,"grouped full list drift")
-        need(not inventory(capture([str(b),"--ignored","--list","--format","terse"])),"group ignored")
+        need(inventory(capture([str(b),"--ignored","--list","--format","terse"]))=={"vault::member_keeps_vault_entries_the_recovered_admin_has_not_seen::real"},"group ignored drift")
     else:
         for n in NAMES:
             b=ROOT/selected[n]["path"]
             need(inventory(capture([str(b),"--list","--format","terse"]))==expected(n),"traditional list drift")
-            need(not inventory(capture([str(b),"--ignored","--list","--format","terse"])),"traditional ignored")
+            need(inventory(capture([str(b),"--ignored","--list","--format","terse"]))==({"member_keeps_vault_entries_the_recovered_admin_has_not_seen::real"} if n=="vault" else set()),"traditional ignored drift")
     result={};runs=[]
-    for lane in ("sim","real"):
-        if lane=="real":
-            capture(["sudo","-n","setcap","cap_net_admin+ep",str(h)])
-            need("cap_net_admin=ep" in capture(["getcap",str(h)]),"helper cap missing")
+    for lane in ("sim",):
         for n in NAMES:
             b=ROOT/selected[GROUP if grouped else n]["path"]
             need(digest(b)==selected[GROUP if grouped else n]["sha"] and digest(h)==helper["sha"],"artifact changed before run")
-            filters=[n+"::","--skip","::"+("real" if lane=="sim" else "sim")] if grouped else [lane]
+            filters=[n+"::","--skip","::real"] if grouped else [lane]
             cmd=[str(b),*filters]
-            # Fresh libtest process per original module/lane; same cwd and short temp directory.
             with tempfile.TemporaryDirectory(prefix="nxs-",dir="/tmp") as td:
                 e=dict(os.environ,TMPDIR=td)
                 names=expected(n,lane,grouped)
@@ -182,24 +177,57 @@ def execute(arm,output):
             result[n+"/"+lane]={k.removeprefix(n+"::") if grouped else k:v for k,v in observed.items()}
             runs.append({"module":n,"lane":lane,"argv":[b.name,*filters,"--format","pretty"],"wall_s":round(sec,3)})
             need(digest(h)==helper["sha"] and digest(b)==selected[GROUP if grouped else n]["sha"],"artifact changed after run")
-            if lane=="real":need("cap_net_admin=ep" in capture(["getcap",str(h)]),"helper cap lost")
+    # Preserve warm target dependencies and execute the original residual network targets.
+    residual_start=time.monotonic()
+    ra=["cargo","test","--locked","-p","nexus-testkit","--test","network_runtime","--test","n3_dns_runtime","--no-run","--message-format=json","--timings"]
+    raw=capture(ra,timeout=2700)
+    residual_compile_s=time.monotonic()-residual_start
+    residual={};ra_seen={};ra_owners={}
+    for line in raw.splitlines():
+        row=json.loads(line)
+        if row.get("reason")!="compiler-artifact":continue
+        _,first=record_artifact(row,ra_seen,ra_owners)
+        t=row["target"];n=t["name"]
+        if t["kind"]==["test"] and n in RESIDUAL and row.get("executable"):
+            need(first and n not in residual and row["profile"]["test"] and row["fresh"] is False,"duplicate or stale residual test")
+            ex=filespec(row["executable"])
+            residual[n]=dict(ex,profile=row["profile"],features=row["features"],libs=libs(ROOT/ex["path"]))
+    need(set(residual)==set(RESIDUAL),"residual artifact set mismatch")
+    residual_results={}
+    for n in RESIDUAL:
+        spec=residual[n];b=ROOT/spec["path"]; names={RESIDUAL[n]}
+        need(digest(b)==spec["sha"],"residual changed before run")
+        with tempfile.TemporaryDirectory(prefix="nxs-",dir="/tmp") as td:
+            e=dict(os.environ,TMPDIR=td);cwd=ROOT/"crates/nexus-testkit"
+            need(inventory(capture([str(b),"--list","--format","terse"],env=e,cwd=cwd))==names,"residual list drift")
+            need(not inventory(capture([str(b),"--ignored","--list","--format","terse"],env=e,cwd=cwd)),"residual ignored")
+            residual_results[n]=outcomes(capture([str(b),"--format","pretty"],env=e,cwd=cwd),names)
+        need(digest(b)==spec["sha"],"residual changed after run")
+    residual_wall_s=time.monotonic()-residual_start
     need(ident()==i,"identity/source drift")
     receipt={"arm":arm,"identity":i,"argv":argv,"compile_s":round(compile_s,3),"wall_s":round(time.monotonic()-start,3),
-             "helper":helper,"selected":selected,"shared":all_shared,"runs":runs,"results":result,"diagnostic_only":True,"reuse_authorized":False}
+             "helper":helper,"selected":selected,"shared":all_shared,"runs":runs,"results":result,
+             "residual_argv":ra,"residual":residual,"residual_results":residual_results,"residual_compile_s":round(residual_compile_s,3),"residual_wall_s":round(residual_wall_s,3),"diagnostic_only":True,"reuse_authorized":False}
     Path(output).write_text(json.dumps(receipt,sort_keys=True))
 def compare(a,b,out):
     t,g=[json.loads(Path(p).read_text()) for p in (a,b)]
     need(t["arm"]=="traditional" and g["arm"]=="grouped" and t["identity"]==g["identity"],"unmatched arms")
+    need(t["identity"]["head"]==git("rev-parse","HEAD") and t["identity"]["tree"]==git("rev-parse","HEAD^{tree}") and t["identity"]["run_id"]==os.environ["GITHUB_RUN_ID"],"foreign receipt")
     need(t["helper"]==g["helper"] and t["shared"]==g["shared"],"shared artifact mismatch")
     need(set(t["selected"])==set(NAMES) and set(g["selected"])=={GROUP},"missing target evidence")
     for e in t["selected"].values():
         need(e["profile"]==g["selected"][GROUP]["profile"] and e["features"]==g["selected"][GROUP]["features"] and e["libs"]==g["selected"][GROUP]["libs"],"grouped target profile/features/runtime mismatch")
-    wanted={n+"/"+lane:{x:"ok" for x in expected(n,lane)} for n in NAMES for lane in ("sim","real")}
+    wanted={n+"/"+lane:{x:"ok" for x in expected(n,lane)} for n in NAMES for lane in ("sim",)}
     need(t["results"]==g["results"]==wanted,"missing fresh result")
     for r in (t,g):
-        need(r["diagnostic_only"] is True and r["reuse_authorized"] is False and len(r["runs"])==6,"unexpected run policy")
-        need([(x["lane"],x["module"]) for x in r["runs"]]==[(l,n) for l in ("sim","real") for n in NAMES],"invocation inventory")
-    summary={"status":"PASS","diagnostic_only":True,"reuse_authorized":False,"fresh_per_arm":18,"cargo_builds_per_arm":1,
+        need(r["diagnostic_only"] is True and r["reuse_authorized"] is False and len(r["runs"])==3,"unexpected run policy")
+        need([(x["lane"],x["module"]) for x in r["runs"]]==[(l,n) for l in ("sim",) for n in NAMES],"invocation inventory")
+    need(t["residual_argv"]==g["residual_argv"],"residual command drift")
+    wanted_residual={n:{x:"ok"} for n,x in RESIDUAL.items()}
+    need(t["residual_results"]==g["residual_results"]==wanted_residual,"residual outcomes drift")
+    need(t["residual"]==g["residual"],"residual artifact drift")
+    summary={"status":"PASS","diagnostic_only":True,"production_eligible":False,"reuse_authorized":False,"fresh_per_arm":20,"selected_fresh_per_arm":18,"residual_fresh_per_arm":2,"cargo_builds_per_arm":2,
+             "residual_compile_s":{r["arm"]:r["residual_compile_s"] for r in (t,g)},"residual_wall_s":{r["arm"]:r["residual_wall_s"] for r in (t,g)},
              "selected_binaries":{"traditional":3,"grouped":1},"compile_s":{r["arm"]:r["compile_s"] for r in (t,g)},
              "wall_s":{r["arm"]:r["wall_s"] for r in (t,g)},"selected_bytes":{r["arm"]:sum(x["bytes"] for x in r["selected"].values()) for r in (t,g)}}
     Path(out).write_text(json.dumps(summary,sort_keys=True))
