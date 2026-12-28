@@ -28,12 +28,12 @@ jobs:
       - name: Exact private adapter and scenario
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = bb4f18d02b28041916ca08acf7a05830a724f568
+          test "$(git rev-parse HEAD^)" = 9f0a955ac0505854b9f3dd08d2fbcf3e3c820186
           test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/task-authority-confirmation-native.yml
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = d49cbaba518ce7dd3ae7e1a5d9cc71371216a389
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/task_profile_activation.rs)" = 82584aff881e1e35a2db34a33051b45737166980
           test "$(git rev-parse HEAD:crates/nexus-cli/tests/session_restart.rs)" = d8818d4c1057458e5b9c47e34c18748fcb04b96f
-          test "$(git rev-parse HEAD^^)" = 9201e68e69d3cadc60ca7ff6f4fe950046a32d6a
-          test "$(git rev-parse HEAD:crates/nexus-cli/src/lib.rs)" = 6fa2b51b6e661bc8d23882a84642c87ec2362be0
+          test "$(git rev-parse HEAD^^)" = 5edf4a18d9370d34ee6161ec45f9a7da3a06dae2
+          test "$(git rev-parse HEAD:crates/nexus-cli/src/lib.rs)" = 25a46479c6b6878b683ff7842db8683a1eb1d81e
           test "$(git rev-parse HEAD:crates/nexus-core-proto/src/task_authority_client.rs)" = 42f22c23e13032455b163c5fd4cef2b5dbdbd6fe
           test "$(git rev-parse HEAD:crates/nexus-cli/src/task_intent_store.rs)" = fa8e6e116b4a640d1ee12a4e81ba55db0b0daf5e
           export CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/bound-owner-target.XXXXXX")"
@@ -60,6 +60,8 @@ jobs:
           # Same compiled helper; avoid accidentally filtering zero tests.
           "$helper" task_profile_activation::tests:: --test-threads=1 | tee "$RUNNER_TEMP/activation-negative.log"
           test "$(grep -Ec '^test result: ok\. 6 passed; 0 failed; 1 ignored;' "$RUNNER_TEMP/activation-negative.log" || true)" = 1
+          "$helper" task_profile_activation::foreground_task_tests:: --test-threads=1 | tee "$RUNNER_TEMP/foreground-negative.log"
+          test "$(grep -Ec '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/foreground-negative.log" || true)" = 1
           "$helper" task_intent_store::tests:: --test-threads=1 | tee "$RUNNER_TEMP/store-negative.log"
           test "$(grep -Ec '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/store-negative.log" || true)" = 1
           export NEXUS_OWNER_DISPATCH_TEST_BIN="$helper"
