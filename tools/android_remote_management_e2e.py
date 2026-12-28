@@ -220,6 +220,38 @@ def verify_blocked(probe, events, echo, host, label):
     assert not any(data == token.encode() for records in events for _, _, data in list(records)), result
 
 
+def flow_tail(admin):
+    page = admin("manage", "state", "phone", "--view", "flows", "--limit", "1")["state"]["flows"]
+    assert page["gap"] is False, page
+    boot, sequence = map(int, page["next_cursor"].split(":"))
+    return boot, sequence
+
+
+def flow_window(admin, start, end):
+    # The retained ring holds 256 entries; remote pages hold at most 100.
+    # Query *forward* from the pre-probe cursor, not from the newest page.
+    # Any restart, eviction or missing observation is a failure, not a retry.
+    boot, sequence = start
+    end_boot, end_sequence = end
+    assert boot == end_boot and sequence <= end_sequence, (start, end)
+    rows = []
+    for _ in range(3):
+        if sequence == end_sequence:
+            return rows
+        page = admin("manage", "state", "phone", "--view", "flows", "--limit", "100",
+                     "--cursor", f"{boot}:{sequence}")["state"]["flows"]
+        assert page["gap"] is False, (start, end, page)
+        next_boot, next_sequence = map(int, page["next_cursor"].split(":"))
+        assert next_boot == boot and next_sequence > sequence, (start, end, page)
+        ids = [flow["flow_id"] for flow in page["flows"]]
+        assert 0 < next_sequence - sequence == len(ids) <= 100, (start, end, page)
+        assert ids == list(range(sequence + 1, next_sequence + 1)), (start, end, page)
+        rows.extend(flow for flow in page["flows"] if flow["flow_id"] <= end_sequence)
+        sequence = min(next_sequence, end_sequence)
+    assert sequence == end_sequence, (start, end, sequence)
+    return rows
+
+
 def verify_capture_confirmation(stack, args, work, device, probe, admin, snapshot, events, echo, host, socks):
     bypassed = probe.probe(BYPASS, "before-lockdown", echo, "direct-tcp", "direct-udp", host=host)
     assert {proto for proto, _, data in list(events[2]) if data == bypassed} == {"direct-tcp", "direct-udp"}
@@ -311,13 +343,14 @@ def verify_capture_confirmation(stack, args, work, device, probe, admin, snapsho
              lambda: "policy-confirm" not in device.shell("dumpsys", "notification", "--noredact"), timeout=30)
     rebuilt_vpn = probe.vpn_id()
     assert rebuilt_vpn and rebuilt_vpn != locked_vpn, "confirmed publication did not replace the VPN"
+    flow_start = flow_tail(admin)
     verify_blocked(probe, events, echo, host, "captured-and-rejected")
     probe_with_failure_evidence(
         lambda: probe.probe(PROXY, "after-capture-rebuild", echo, "socks-tcp", "socks-udp", host=host),
         lambda: collect(admin, device, probe, events, echo, PROXY, BYPASS, operation_id, revision + 1, locked_vpn),
         os.environ.get("NEXUS_CAPTURE_DIAGNOSTIC_FILE"),
     )
-    flows = admin("manage", "state", "phone", "--view", "flows")["state"]["flows"]["flows"]
+    flows = flow_window(admin, flow_start, flow_tail(admin))
     rejected = {
         flow["protocol"] for flow in flows
         if flow["app_id"] == BYPASS and flow["ingress"] == "tun" and flow["target"].endswith(f":{echo}")
