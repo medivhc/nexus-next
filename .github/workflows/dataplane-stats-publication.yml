@@ -34,13 +34,15 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 9de78c37079625a1b4e627b2690cfaaa23c67738"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 6e32d07310f24f708ac1d1d88e8c6f9ac8ef0756"
           test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = ".github/workflows/dataplane-stats-publication.yml"
           test "$(git rev-parse HEAD:crates/nexus-dataplane/tests/m32_udp_e2e.rs)" = "72e5f325ef4f061b6055ce2922a260553a7cd653"
           test "$(git rev-parse HEAD:crates/nexus-dataplane/src/udp_server.rs)" = "25bb8d72572fa1d4ce9eab65668a1be46c33d8bb"
+          test "$(git rev-parse HEAD:tools/ci.sh)" = "6b175892c9dddfb6921e9723bad2073ccdc4bda3"
+          test "$(git rev-parse HEAD:crates/nexus-dataplane/Cargo.toml)" = "40d4101be95345783db016193ca734fe4c4edb08"
           export CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/dataplane-target.XXXXXX")"
           test -z "$(ls -A "$CARGO_TARGET_DIR")"
-          cargo test --locked -p nexus-dataplane --test m32_udp_e2e --no-run --message-format=json >"$RUNNER_TEMP/dataplane-build.jsonl"
+          cargo test --locked -p nexus-dataplane --features nexus-dataplane/insecure-dataplane-lab --test m32_udp_e2e --no-run --message-format=json >"$RUNNER_TEMP/dataplane-build.jsonl"
           python3 -B - <<'PY' | tee "$RUNNER_TEMP/dataplane-exe.txt"
           import json
           import os
@@ -58,6 +60,7 @@ jobs:
           assert len(rows) == 1
           row = rows[0]
           assert row["fresh"] is False
+          assert row["features"] == ["insecure-dataplane-lab"]
           assert Path(row["manifest_path"]).resolve() == Path("crates/nexus-dataplane/Cargo.toml").resolve()
           exe = Path(row["executable"])
           assert exe.resolve() == exe and exe.is_relative_to(root) and exe.is_file()
