@@ -1,6 +1,8 @@
 //! Diagnostic-only localhost relay throughput fixture. Not a production gate.
 use ed25519_dalek::SigningKey;
-use nexus_mesh::relay::{encode_forward, encode_signed_register_now, RelayServer, OP_REGISTERED_ACK, RELAY_MAGIC};
+use nexus_mesh::relay::{
+    encode_forward, encode_signed_register_now, RelayServer, OP_REGISTERED_ACK, RELAY_MAGIC,
+};
 use nexus_mesh_core::types::NodeId;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, timeout, timeout_at, Duration, Instant};
@@ -13,14 +15,21 @@ async fn register(socket: &UdpSocket, relay: std::net::SocketAddr, seed: &[u8; 3
     socket.send_to(&request, relay).await.unwrap();
     let mut ack = [0; 64];
     let (n, src) = timeout(Duration::from_secs(2), socket.recv_from(&mut ack))
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(src, relay);
-    assert_eq!(&ack[..n], &[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK]);
+    assert_eq!(
+        &ack[..n],
+        &[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK]
+    );
     NodeId(SigningKey::from_bytes(seed).verifying_key().to_bytes())
 }
 
 async fn trial(mbps: u64, repetition: usize) {
-    let mut relay = RelayServer::start("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut relay = RelayServer::start("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let addr = relay.udp_addr();
     let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -36,7 +45,9 @@ async fn trial(mbps: u64, repetition: usize) {
         let mut last = started;
         let mut buf = [0u8; PAYLOAD + 1];
         while count < total {
-            let Ok(result) = timeout_at(deadline, destination.recv_from(&mut buf)).await else { break };
+            let Ok(result) = timeout_at(deadline, destination.recv_from(&mut buf)).await else {
+                break;
+            };
             let (n, from) = result.unwrap();
             assert_eq!(from, addr);
             assert_eq!(n, PAYLOAD);
@@ -51,13 +62,23 @@ async fn trial(mbps: u64, repetition: usize) {
             }
             last = Instant::now();
         }
-        (count, duplicates, last.duration_since(started).as_secs_f64())
+        (
+            count,
+            duplicates,
+            last.duration_since(started).as_secs_f64(),
+        )
     });
 
     let mut payload = [0xa5; PAYLOAD];
     for index in 0..total {
         if index % 16 == 0 {
-            sleep_until(started + Duration::from_secs_f64((index * PAYLOAD * 8) as f64 / (mbps * 1_000_000) as f64)).await;
+            sleep_until(
+                started
+                    + Duration::from_secs_f64(
+                        (index * PAYLOAD * 8) as f64 / (mbps * 1_000_000) as f64,
+                    ),
+            )
+            .await;
         }
         payload[..8].copy_from_slice(&(index as u64).to_be_bytes());
         let packet = encode_forward(dst, &payload);
