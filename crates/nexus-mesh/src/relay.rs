@@ -76,10 +76,10 @@ impl TokenBucket {
     fn try_take(&mut self, now: Instant, packet_bytes: usize) -> bool {
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
-        self.tokens = (self.tokens + elapsed * RELAY_FORWARD_RATE_PER_SEC)
-            .min(RELAY_FORWARD_BURST_CAPACITY);
-        self.bytes = (self.bytes + elapsed * RELAY_FORWARD_BYTES_PER_SEC)
-            .min(RELAY_FORWARD_BYTE_BURST);
+        self.tokens =
+            (self.tokens + elapsed * RELAY_FORWARD_RATE_PER_SEC).min(RELAY_FORWARD_BURST_CAPACITY);
+        self.bytes =
+            (self.bytes + elapsed * RELAY_FORWARD_BYTES_PER_SEC).min(RELAY_FORWARD_BYTE_BURST);
         if self.tokens >= 1.0 && self.bytes >= packet_bytes as f64 {
             self.tokens -= 1.0;
             self.bytes -= packet_bytes as f64;
@@ -101,24 +101,38 @@ fn select_udp_forward(
     packet_bytes: usize,
     now: Instant,
 ) -> Option<PeerSink> {
-    if !table.values().any(|e| e.sink.same_connection(&PeerSink::Udp(src))) {
+    if !table
+        .values()
+        .any(|e| e.sink.same_connection(&PeerSink::Udp(src)))
+    {
         return None;
     }
     let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.contains_key(&src) {
         // Remove buckets for sockets no longer registered before allocation.
         // At most MAX_PEERS distinct admitted UDP addresses remain.
-        guard.retain(|addr, _| table.values().any(|e| e.sink.same_connection(&PeerSink::Udp(*addr))));
+        guard.retain(|addr, _| {
+            table
+                .values()
+                .any(|e| e.sink.same_connection(&PeerSink::Udp(*addr)))
+        });
         if guard.len() >= MAX_PEERS {
             return None;
         }
     }
-    if !guard.entry(src).or_insert_with(|| TokenBucket::new(now)).try_take(now, packet_bytes) {
+    if !guard
+        .entry(src)
+        .or_insert_with(|| TokenBucket::new(now))
+        .try_take(now, packet_bytes)
+    {
         return None;
     }
     // A Forward carries no source NodeId. All entries sharing this UDP
     // address must have consistent address-level liveness.
-    for e in table.values_mut().filter(|e| e.sink.same_connection(&PeerSink::Udp(src))) {
+    for e in table
+        .values_mut()
+        .filter(|e| e.sink.same_connection(&PeerSink::Udp(src)))
+    {
         e.last_seen = now;
     }
     // A send attempt is not proof of destination liveness. MeshNode
@@ -304,7 +318,11 @@ fn register_signed_peer(
     // 经 Ed25519 签名认证后的合法节点可平滑覆盖自身旧连接注册。
     table.insert(
         id,
-        RegisteredEntry { owner_id, sink, last_seen: Instant::now() },
+        RegisteredEntry {
+            owner_id,
+            sink,
+            last_seen: Instant::now(),
+        },
     );
     true
 }
@@ -320,9 +338,11 @@ fn register_stream_peer(
     sink: PeerSink,
 ) -> bool {
     if let Some(old_id) = old {
-        if old_id != id && table.get(&old_id).is_some_and(|e| {
-            e.owner_id == owner_id && e.sink.same_connection(&sink)
-        }) {
+        if old_id != id
+            && table
+                .get(&old_id)
+                .is_some_and(|e| e.owner_id == owner_id && e.sink.same_connection(&sink))
+        {
             // Removing this owned slot guarantees room for the new registration.
             table.remove(&old_id);
         }
@@ -697,7 +717,12 @@ mod tests {
         let buckets: RateBuckets = Arc::new(Mutex::new(HashMap::new()));
         let dst = NodeId([1; 32]);
         let dst_addr = "127.0.0.1:1000".parse().unwrap();
-        assert!(register_signed_peer(&mut table, dst, 1, PeerSink::Udp(dst_addr)));
+        assert!(register_signed_peer(
+            &mut table,
+            dst,
+            1,
+            PeerSink::Udp(dst_addr)
+        ));
         for port in 2000..3000 {
             let src = SocketAddr::from(([127, 0, 0, 1], port));
             assert!(select_udp_forward(&mut table, &buckets, src, dst, 64, now).is_none());
@@ -721,10 +746,20 @@ mod tests {
         assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
         sweep_expired_peers(&mut table, now);
         assert!(!table.contains_key(&dst));
-        assert!(register_signed_peer(&mut table, dst, 1, PeerSink::Udp(dst_addr)));
+        assert!(register_signed_peer(
+            &mut table,
+            dst,
+            1,
+            PeerSink::Udp(dst_addr)
+        ));
         for port in 6000..7000 {
             let src = SocketAddr::from(([127, 0, 0, 1], port));
-            assert!(register_signed_peer(&mut table, ids[0], 4, PeerSink::Udp(src)));
+            assert!(register_signed_peer(
+                &mut table,
+                ids[0],
+                4,
+                PeerSink::Udp(src)
+            ));
             assert!(select_udp_forward(&mut table, &buckets, src, dst, 1024, now).is_some());
             assert!(buckets.lock().unwrap().len() <= MAX_PEERS);
         }
@@ -742,7 +777,13 @@ mod tests {
         let old = NodeId([1; 32]);
         let new = NodeId([2; 32]);
         let stream = stream_sink();
-        assert!(register_stream_peer(&mut table, None, old, 1, stream.clone()));
+        assert!(register_stream_peer(
+            &mut table,
+            None,
+            old,
+            1,
+            stream.clone()
+        ));
         for i in 0..MAX_PEERS - 1 {
             let mut bytes = [0; 32];
             bytes[0] = i as u8;
@@ -760,7 +801,13 @@ mod tests {
         assert_eq!(table[&new].owner_id, 1);
         // An older stream cannot clear the new owner's slot.
         let stranger = stream_sink();
-        assert!(!register_stream_peer(&mut table, Some(new), NodeId([3; 32]), 999, stranger));
+        assert!(!register_stream_peer(
+            &mut table,
+            Some(new),
+            NodeId([3; 32]),
+            999,
+            stranger
+        ));
         assert_eq!(table[&new].owner_id, 1);
     }
 
@@ -771,21 +818,30 @@ mod tests {
         let old_udp = NodeId([1; 32]);
         let fresh_udp = NodeId([2; 32]);
         let stream_peer = NodeId([3; 32]);
-        table.insert(old_udp, RegisteredEntry {
-            owner_id: 1,
-            sink: PeerSink::Udp("127.0.0.1:1000".parse().unwrap()),
-            last_seen: now - PEER_ENTRY_TTL - Duration::from_secs(1),
-        });
-        table.insert(fresh_udp, RegisteredEntry {
-            owner_id: 2,
-            sink: PeerSink::Udp("127.0.0.1:1001".parse().unwrap()),
-            last_seen: now,
-        });
-        table.insert(stream_peer, RegisteredEntry {
-            owner_id: 3,
-            sink: stream_sink(),
-            last_seen: now - PEER_ENTRY_TTL - Duration::from_secs(1),
-        });
+        table.insert(
+            old_udp,
+            RegisteredEntry {
+                owner_id: 1,
+                sink: PeerSink::Udp("127.0.0.1:1000".parse().unwrap()),
+                last_seen: now - PEER_ENTRY_TTL - Duration::from_secs(1),
+            },
+        );
+        table.insert(
+            fresh_udp,
+            RegisteredEntry {
+                owner_id: 2,
+                sink: PeerSink::Udp("127.0.0.1:1001".parse().unwrap()),
+                last_seen: now,
+            },
+        );
+        table.insert(
+            stream_peer,
+            RegisteredEntry {
+                owner_id: 3,
+                sink: stream_sink(),
+                last_seen: now - PEER_ENTRY_TTL - Duration::from_secs(1),
+            },
+        );
         sweep_expired_peers(&mut table, now);
         // 失活 UDP 表项被驱逐，活跃 UDP 与流表项保留。
         assert!(!table.contains_key(&old_udp));
@@ -805,7 +861,8 @@ mod tests {
             PeerSink::Udp("127.0.0.1:3000".parse().unwrap()),
         ));
         // 回填其 last_seen 到活跃窗口之外。
-        table.get_mut(&stale).unwrap().last_seen = Instant::now() - KEEP_ALIVE_ACTIVE - Duration::from_secs(1);
+        table.get_mut(&stale).unwrap().last_seen =
+            Instant::now() - KEEP_ALIVE_ACTIVE - Duration::from_secs(1);
         for i in 1..MAX_PEERS {
             let mut bytes = [0; 32];
             bytes[0] = i as u8;
@@ -847,8 +904,10 @@ mod tests {
         let mut buckets: HashMap<SocketAddr, TokenBucket> = HashMap::new();
         buckets.insert("127.0.0.1:6000".parse().unwrap(), TokenBucket::new(now));
         buckets.insert("127.0.0.1:6001".parse().unwrap(), TokenBucket::new(now));
-        buckets.get_mut(&"127.0.0.1:6001".parse().unwrap()).unwrap().last_refill =
-            now - RATE_BUCKET_TTL - Duration::from_secs(1);
+        buckets
+            .get_mut(&"127.0.0.1:6001".parse().unwrap())
+            .unwrap()
+            .last_refill = now - RATE_BUCKET_TTL - Duration::from_secs(1);
         buckets.retain(|_, b| now.duration_since(b.last_refill) < RATE_BUCKET_TTL);
         assert_eq!(buckets.len(), 1);
         assert!(buckets.contains_key(&"127.0.0.1:6000".parse().unwrap()));
