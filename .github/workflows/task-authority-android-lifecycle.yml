@@ -1,0 +1,104 @@
+name: Isolated Android Task Authority lifecycle diagnostic
+on:
+  push:
+    branches: [diagnostic/task-authority-android-lifecycle]
+    paths: [.github/workflows/task-authority-android-lifecycle.yml]
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/diagnostic/task-authority-android-lifecycle' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Exact source and Linux synthetic lifecycle seam
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c1ebf4992ac1e5f37778d5957a98d9b30b8dd224
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = .github/workflows/task-authority-android-lifecycle.yml
+          test "$(git rev-parse HEAD:android/src/link/bewith/nexus/NexusVpnService.java)" = 7febb8ace17d9a2c99725ddb35329615b20e153b
+          test "$(git rev-parse HEAD:crates/nexus-android/src/lib.rs)" = c26a8b935f82b9a90b8566c1c215b4da946bf2f4
+          test "$(git rev-parse HEAD:tools/android_enrollment_e2e.py)" = 49785620bcaeda6f5f9e3648bcfccdf9645a1b01
+          cargo test --locked -p nexus-cli --lib task_profile_activation::tests::android_owner_runtime_retires_pending_and_same_profile_restart -- --exact --test-threads=1 | tee "$RUNNER_TEMP/lifecycle.log"
+          test "$(grep -Fxc 'test task_profile_activation::tests::android_owner_runtime_retires_pending_and_same_profile_restart ... ok' "$RUNNER_TEMP/lifecycle.log" || true)" = 1
+          python3 -m py_compile tools/android_enrollment_e2e.py
+      - name: Prepare Android 14 SDK
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          sdk_manager=
+          if test -d "$sdk_root/cmdline-tools"; then
+            sdk_manager=$(find -L "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          fi
+          if test -z "$sdk_manager"; then
+            sdk_root="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$sdk_root/cmdline-tools"
+            curl --fail --silent --show-error --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              --output "$RUNNER_TEMP/android-commandline-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-commandline-tools.zip" -d "$RUNNER_TEMP/android-commandline-tools"
+            mv "$RUNNER_TEMP/android-commandline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+            sdk_manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses > /dev/null)
+          # The API 34 default image on the runner lacks a working data APN.
+          # The Google APIs image keeps API 34/userdebug and passes real cellular handoff.
+          "$sdk_manager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-34' \
+            'build-tools;34.0.0' 'ndk;27.3.13750724' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/product-v1-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "${sdk_manager%/*}/avdmanager" \
+            create avd -n Nexus_API34 -p "$ANDROID_AVD_HOME/Nexus_API34.avd" \
+            -k 'system-images;android-34;google_apis;x86_64' <<< no
+          "$sdk_root/emulator/emulator" -list-avds | grep -Fx Nexus_API34
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' \
+            "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: Build Android x86_64 APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          tools/build-android.sh x86_64
+      - name: Actual AVD profile enrollment and runtime restart
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p nexus-cli --bin nexus
+          cargo build --locked --release -p nexus-fabric-iroh --example local_relay
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" > target/product-v1-emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              adb devices -l
+              tail -80 target/product-v1-emulator.log
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) &&
+                test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          # The disposable AVD only needs local fixture traffic. Avoid relying on public Internet validation.
+          adb -s emulator-5554 shell settings put global captive_portal_mode 0
+          adb -s emulator-5554 shell settings put global mobile_data_always_on 1
+          relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+          test -n "$relay_host"
+          NEXUS_OWNER_LIFECYCLE_FIXTURE=1 python3 -u tools/android_enrollment_e2e.py --profile-enrollment --serial emulator-5554 --relay-host "$relay_host" --bin target/release/nexus --relay-bin target/release/examples/local_relay | tee "$RUNNER_TEMP/owner-actual.log"
+          test "$(grep -Fxc TASK_OWNER_ACTUAL_ANDROID_RESTART_PASS "$RUNNER_TEMP/owner-actual.log" || true)" = 1
