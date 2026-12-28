@@ -123,6 +123,40 @@ def listed(e,filters):
 def test_inventories(rows,filters):
     return [listed(e,filters) for e in rows if e["target"]["kind"]==["test"] and e["profile"]["test"]]
 
+
+def hash_json(value):
+    return hashlib.sha256(m.canonical(value).encode()).hexdigest()
+def inventory_check(before,after,runs):
+    """Compare by exact executable, retaining observed order as a separate fact."""
+    def index(rows):
+        out={}
+        for item in rows:
+            key=item["executable"]
+            require(key not in out,"duplicate executable inventory")
+            out[key]=item
+        return out
+    a,b=index(before),index(after)
+    shared=set(a)&set(b)
+    mismatches=[]
+    for key in sorted(shared):
+        if a[key]!=b[key]:
+            fields=sorted(k for k in set(a[key])|set(b[key]) if k not in a[key] or k not in b[key] or a[key][k]!=b[key][k])
+            mismatches.append({"executable_id":hash_json(key),"different_fields":fields,
+                "before_digest":hash_json(a[key]),"after_digest":hash_json(b[key]),
+                "before_listed":len(a[key]["listed"]),"after_listed":len(b[key]["listed"]),
+                "before_ignored":len(a[key]["ignored"]),"after_ignored":len(b[key]["ignored"])})
+    expected_order=[x["executable"] for x in before]
+    observed_order=[x["executable"] for x in after]
+    equal=a==b
+    return {"equal":equal,"order_only":equal and expected_order!=observed_order,
+        "before_order":[hash_json(x) for x in expected_order],
+        "after_order":[hash_json(x) for x in observed_order],
+        "missing":[hash_json(k) for k in sorted(set(a)-set(b))],
+        "unexpected":[hash_json(k) for k in sorted(set(b)-set(a))],
+        "differences":mismatches,
+        "actual_runs":[{"executable_id":hash_json(r["exe"]),"summary":r["summary"],
+            "result_count":len(r["tests"]),"result_digest":hash_json(r["tests"])} for r in runs]}
+
 def do_step(name,argv):
     ctx=json.loads(Path(os.environ["SHARD_REFERENCE_CONTEXT"]).read_text())
     path=Path(os.environ["SHARD_REFERENCE_ROWS"])
@@ -163,7 +197,19 @@ def do_step(name,argv):
             require(normalized(before)==normalized(after),"pre/post artifact or library mismatch")
             if name=="L3 真实场景 B":
                 require("cap_net_admin=ep" in check(["getcap",str(ROOT/"target/debug/nexus")]),"real cap lost after execution")
-            require(inventories==test_inventories(after,filters),"pre/post inventory mismatch")
+            after_inventory=test_inventories(after,filters)
+            comparison=inventory_check(inventories,after_inventory,runs)
+            row["inventory_comparison"]=comparison
+            row["before_inventory"]=[dict(x) for x in inventories]
+            row["after_inventory"]=after_inventory
+            row["execution_order"]=[r["exe"] for r in runs]
+            if not comparison["equal"]:
+                failure={"group":ctx["group"],"step":name,"status":"FAIL",
+                         "comparison":comparison,"diagnostic_only":True}
+                Path(os.environ["SHARD_REFERENCE_FAILURE"]).write_text(m.canonical(failure))
+                print("SHARD_INVENTORY_MISMATCH",m.canonical(failure))
+                raise RuntimeError("pre/post inventory mismatch")
+            print("SHARD_INVENTORY_EQUAL order_only="+str(comparison["order_only"]).lower())
             by={r["exe"]:r for r in runs}
             require(len(by)==len(runs)==len(inventories),"missing/duplicate harness")
             for item in inventories:
@@ -178,7 +224,7 @@ def do_step(name,argv):
     print("SHARD_REFERENCE_STEP",name)
 def run(group,dest):
     require(os.environ["GITHUB_REPOSITORY"]=="medivhc/nexus-next" and os.environ["GITHUB_EVENT_NAME"]=="push"
-            and os.environ["GITHUB_REF"]=="refs/heads/diagnostic/ci-shard-reference" and os.environ["GITHUB_RUN_ATTEMPT"]=="1","foreign context")
+            and os.environ["GITHUB_REF"]=="refs/heads/diagnostic/ci-shard-reference-order" and os.environ["GITHUB_RUN_ATTEMPT"]=="1","foreign context")
     require(not (ROOT/"target").exists(),"cold target expected")
     ident=identity()
     metadata=json.loads(check(["cargo","metadata","--locked","--no-deps","--format-version=1"]))
@@ -190,7 +236,8 @@ def run(group,dest):
         p=Path(temp);context=p/"context.json";rows=p/"rows.jsonl";times=p/"times.jsonl"
         context.write_text(json.dumps({"group":group,"identity":ident}))
         env=dict(os.environ,TMPDIR=temp,NEXUS_CI_GROUP=group,NEXUS_CI_PR_MODE="0",NEXUS_CI_LOG=str(p/"last.log"),
-                 NEXUS_CI_TIMINGS=str(times),SHARD_REFERENCE_CONTEXT=str(context),SHARD_REFERENCE_ROWS=str(rows))
+                 NEXUS_CI_TIMINGS=str(times),SHARD_REFERENCE_CONTEXT=str(context),SHARD_REFERENCE_ROWS=str(rows),
+                 SHARD_REFERENCE_FAILURE=str(dest.with_suffix(".failure.json")))
         require(subprocess.run(["bash","-c",script,"tools/ci.sh"],cwd=ROOT,env=env).returncode==0,"original group failure")
         results=[json.loads(s) for s in rows.read_text().splitlines()]
         timings=[json.loads(s) for s in times.read_text().splitlines()]
@@ -213,12 +260,27 @@ def compare(paths,tools):
             require(row["actual_argv"]==(argv if kind=="worker" else observe(argv)),"actual invocation mismatch")
             if kind in ("tests","local_network_tests"):
                 require(normalized(row["before_artifacts"],doc["identity"]["root"])==normalized(row["artifacts"],doc["identity"]["root"]),"pre/post evidence mismatch")
+                receipts={x["executable"]:x for x in row["inventory"]}
+                order=row["execution_order"]
+                require(len(order)==len(receipts) and set(order)==set(receipts),"execution order mismatch")
+                actual=[{"exe":k,"tests":receipts[k]["results"],"summary":receipts[k]["summary"]} for k in order]
+                recomputed=inventory_check(row["before_inventory"],row["after_inventory"],actual)
+                require(recomputed==row["inventory_comparison"] and recomputed["equal"],"pre/post inventory proof mismatch")
+                require({x["executable"]:{k:v for k,v in x.items() if k not in ("results","summary")} for x in row["inventory"]}
+                        =={x["executable"]:x for x in row["before_inventory"]},"result-to-inventory mismatch")
                 require(row["prep_actual_argv"]==(None if name=="L3 真实场景 B" else observe(argv,True)),"precompile invocation mismatch")
                 if name=="L3 真实场景 B":
                     require(normalized(rows[index-1]["artifacts"],doc["identity"]["root"])==normalized(row["before_artifacts"],doc["identity"]["root"]),"real prebuild handoff mismatch")
             if kind=="worker":
                 require(row["helper_before_after"]==rows[index-1]["artifacts"][0]["sha256"],"worker helper receipt mismatch")
-    print(m.canonical(m.validate(doc,{k:(tools/k).read_bytes() for k in m.SOURCE})))
+    result=m.validate(doc,{k:(tools/k).read_bytes() for k in m.SOURCE})
+    result["inventory_observations"]={group:[{"step":row["name"],
+        "order_only":row["inventory_comparison"]["order_only"],
+        "targets":len(row["inventory"]),
+        "fresh":sum(v=="ok" for item in row["inventory"] for v in item["results"].values()),
+        "ignored":sum(v=="ignored" for item in row["inventory"] for v in item["results"].values())}
+        for row in rows if "inventory_comparison" in row] for group,rows in doc["groups"].items()}
+    print(m.canonical(result))
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="mode",required=True)
     c=sub.add_parser("command");c.add_argument("name");c.add_argument("argv",nargs=argparse.REMAINDER)

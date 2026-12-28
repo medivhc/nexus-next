@@ -1,7 +1,7 @@
 name: Original shard artifact reference diagnostic
 on:
   push:
-    branches: [diagnostic/ci-shard-reference]
+    branches: [diagnostic/ci-shard-reference-order]
     paths:
       - .github/workflows/ci-shard-reference.yml
 permissions:
@@ -15,7 +15,7 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   reference:
-    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/ci-shard-reference' && github.run_attempt == '1'
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/diagnostic/ci-shard-reference-order' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     strategy:
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -41,11 +41,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = a984cbe94c3adcfea75767c4a5c90a9d3fa3645f
-          test "$(git rev-parse HEAD^^)" = 62f1e9d79a62b9baf6c6ca7f6ec7ef68f0a68bfd
+          test "$(git rev-parse HEAD^)" = 3afa8fd1649f38964236111d7259fb71efbf572a
+          test "$(git rev-parse HEAD^^)" = a984cbe94c3adcfea75767c4a5c90a9d3fa3645f
+          test "$(git rev-parse HEAD^^^)" = 62f1e9d79a62b9baf6c6ca7f6ec7ef68f0a68bfd
           test "$(git rev-parse HEAD:tools/ci_shard_artifact_map.py)" = 09a5279a1762928bfd1fe70a162300db6244bd71
-          test "$(git rev-parse HEAD:tools/ci_shard_reference.py)" = 12610c5d2b84a0383453feb535a63cafa714803e
-          test "$(git rev-parse HEAD:tools/test_ci_shard_reference.py)" = 34fab15000a6243d95e803a365a1ae4f462fba88
+          test "$(git rev-parse HEAD:tools/ci_shard_reference.py)" = 9699f1f043134640e728cc24ff6934454651ee99
+          test "$(git rev-parse HEAD:tools/test_ci_shard_reference.py)" = 9d47feb60843fdcc6802d3386cf6354ada3d295a
           test "$(git rev-parse HEAD:tools/ci.sh)" = 6b175892c9dddfb6921e9723bad2073ccdc4bda3
           python3 -B tools/test_ci_shard_artifact_map.py
           python3 -B tools/test_ci_shard_reference.py
@@ -65,6 +66,14 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.group }}.json
           retention-days: 7
           if-no-files-found: error
+      - name: Upload bounded inventory drift evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-reference-failure-${{ matrix.group }}
+          path: ${{ runner.temp }}/${{ matrix.group }}.failure.json
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Cleanup source worktree
         if: always()
         run: |
