@@ -27,7 +27,8 @@ pub const WIRE_VERSION: u16 = 19;
 /// 19.34 (R261): append-only metadata task pagination.
 /// 19.35: experimental Task Authority owner operations (native only).
 /// 19.36: native typed Task Authority target operations.
-pub const WIRE_MINOR: u16 = 36;
+/// 19.37: explicit root/authority-pinned native Task Authority owner V2.
+pub const WIRE_MINOR: u16 = 37;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -407,6 +408,8 @@ pub enum Request {
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest),
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
+    #[cfg(not(target_arch = "wasm32"))]
+    TaskAuthorityOwnerV2 { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -1006,7 +1009,7 @@ impl Request {
             Request::JobSubmit { .. }
             | Request::JobStatus { .. }
             | Request::JobCancel { .. }
-            | Request::JobList { .. } | Request::JobListPage { .. } | Request::TaskAuthorityOwner(_) | Request::TaskAuthorityTarget { .. } => TrafficClass::Interactive,
+            | Request::JobList { .. } | Request::JobListPage { .. } | Request::TaskAuthorityOwner(_) | Request::TaskAuthorityTarget { .. } | Request::TaskAuthorityOwnerV2 { .. } => TrafficClass::Interactive,
             #[cfg(not(target_arch = "wasm32"))]
             Request::JobResult { .. } => TrafficClass::Normal,
             #[cfg(target_arch = "wasm32")]
@@ -1504,6 +1507,8 @@ pub enum Response {
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerReply),
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityTarget(nexus_core_proto::task_authority::TargetReply),
+    #[cfg(not(target_arch = "wasm32"))]
+    TaskAuthorityOwnerV2 { root: PublicKey, authority: NodeId, reply: nexus_core_proto::task_authority::OwnerReply },
 }
 
 /// Metadata only: obtain payload or detailed error through the authorized exact-ID API.
@@ -1984,6 +1989,11 @@ pub enum CtlRequest {
     LocalServiceRegistrationsV2,
     TaskAuthorityOwner { authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
     TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
+    TaskAuthorityOwnerV2 { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
+    /// Local Device-only read; not a network/Agent request.
+    TaskAuthorityOwnerContext,
+    /// Owner-local activation adapter: exact daemon context, no legacy fallback.
+    TaskAuthorityOwnerBoundV2 { root: PublicKey, owner: NodeId, boot: [u8; 16], roster_generation: u64, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2304,6 +2314,8 @@ pub enum CtlResponse {
     LocalServiceRegistrationsV2(Vec<LocalServiceRegistrationV2>),
     TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerReply),
     TaskAuthorityTarget(nexus_core_proto::task_authority::TargetReply),
+    TaskAuthorityOwnerV2 { root: PublicKey, authority: NodeId, reply: nexus_core_proto::task_authority::OwnerReply },
+    TaskAuthorityOwnerContext { root: PublicKey, owner: NodeId, boot: [u8; 16], roster_generation: u64 },
 }
 
 /// 一次测速的结果（R196）。字节数不含每个方向的第一帧，时长从第一帧到结束帧。

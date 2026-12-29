@@ -25,6 +25,7 @@ pub mod recovery_share;
 pub mod roster;
 pub mod signed_approval;
 pub mod task_authority;
+pub mod task_authority_client;
 pub mod vault;
 pub mod webauthn;
 
