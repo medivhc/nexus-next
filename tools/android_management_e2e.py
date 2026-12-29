@@ -550,9 +550,76 @@ def check_push(device, home, args, work, stack):
     # 关闭推送：home 删除登记，手机不再认旧句柄。
     device.shell("am", "start", "-n", f"{APP}/.PushWakeActivity")
     device.wait_tap("关闭推送唤醒", lambda value: value == "r136_disable")
-    wait_for("home 删除 phone 的推送登记",
-             lambda: not any(t["device"] == "phone" for t in home("push", "status")["targets"]), timeout=60)
-    assert device.nexus("push", "wake", body)["known"] is False, "关闭推送后旧句柄应失效"
+    # The existing home-unregister acceptance window remains 60 seconds.
+    # Sample only fixed status scalars; never print endpoint, token, handle or UI text.
+    began = time.monotonic()
+    deadline = began + 60
+    observed = {"phone_enabled": None, "home_has_phone": None, "old_handle_known": None,
+                "first_local_disabled_ms": None, "first_home_absent_ms": None,
+                "old_handle_checked_ms": None}
+
+    def elapsed_ms():
+        return int((time.monotonic() - began) * 1000)
+
+    def sample_disable():
+        phone = device.nexus("push", "status", check=False)
+        enabled = phone.get("enabled")
+        observed["phone_enabled"] = enabled if type(enabled) is bool else None
+        if enabled is False and observed["first_local_disabled_ms"] is None:
+            observed["first_local_disabled_ms"] = elapsed_ms()
+        # Read home independently even when the phone has not yet applied disable.
+        observed["home_has_phone"] = any(t["device"] == "phone" for t in home("push", "status")["targets"])
+        if observed["home_has_phone"] is False and observed["first_home_absent_ms"] is None:
+            observed["first_home_absent_ms"] = elapsed_ms()
+        # Once local disable is observed, make the original old-handle check.
+        # Do not send the old handle while status is still enabled or unknown.
+        if enabled is False and observed["old_handle_checked_ms"] is None:
+            if time.monotonic() >= deadline:
+                return False
+            wake = device.nexus("push", "wake", body)
+            known = wake.get("known")
+            observed["old_handle_checked_ms"] = elapsed_ms()
+            observed["old_handle_known"] = known if type(known) is bool else None
+            assert known is False, "关闭推送后旧句柄应失效"
+        return (observed["phone_enabled"] is False and observed["home_has_phone"] is False
+                and observed["old_handle_known"] is False and time.monotonic() < deadline)
+
+    try:
+        wait_for("手机核心关闭且旧句柄失效、home 删除 phone 登记", sample_disable,
+                 timeout=max(0, deadline - time.monotonic()))
+        assert time.monotonic() < deadline, "关闭推送验收超过原有60秒"
+    except Exception:
+        # Failure-time read-only snapshots are supplemental, never acceptance or retry.
+        diag = dict(observed, elapsed_ms=elapsed_ms())
+        try:
+            phone = device.nexus("push", "status", check=False)
+            enabled = phone.get("enabled")
+            diag["failure_phone_enabled"] = enabled if type(enabled) is bool else None
+            nodes = phone.get("nodes")
+            if isinstance(nodes, list):
+                diag["failure_phone_node_count"] = len(nodes)
+                diag["failure_phone_registered_count"] = sum(n.get("registered") is True for n in nodes)
+                diag["failure_phone_error_count"] = sum(isinstance(n.get("error"), str) and bool(n["error"]) for n in nodes)
+        except Exception:
+            diag["phone_status_unavailable"] = True
+        try:
+            diag["failure_home_has_phone"] = any(t["device"] == "phone" for t in home("push", "status")["targets"])
+            diag["home_push_audit"] = [
+                {"capability": e.get("capability"),
+                 "outcome": e.get("outcome") if e.get("outcome") in ("allow", "deny") else "other"}
+                for e in home("audit")["events"]
+                if e.get("capability") in ("approval.push.register", "approval.push.unregister")
+            ][-12:]
+        except Exception:
+            diag["home_status_unavailable"] = True
+        try:
+            diag["disable_button_enabled"] = node_enabled(device, "r136_disable")
+        except Exception:
+            diag["ui_status_unavailable"] = True
+        print(json.dumps({"push_disable_failure": diag}, ensure_ascii=False), flush=True)
+        raise
+    print(json.dumps({"push_disable_observation": dict(observed, elapsed_ms=elapsed_ms())},
+                     ensure_ascii=False), flush=True)
     print(json.dumps({"push_wake": {"relay_requests": len(received)}}, ensure_ascii=False), flush=True)
 
 
