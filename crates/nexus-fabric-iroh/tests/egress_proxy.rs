@@ -245,15 +245,22 @@ async fn rendezvous_without_proxy_is_direct_and_bad_proxy_fails_at_bind() {
             // A live proxy makes accidental environment inheritance observable,
             // independent of test order or a previously closed listener.
             ProxyEnv::http_proxy(proxy_port);
-            for (seed, mode) in [(44, EgressProxy::Off), (46, EgressProxy::Direct)] {
+            // PeerLookup publishes signed addresses under the endpoint's
+            // device key. Short-code rendezvous uses a distinct derived key.
+            // Reusing the device key races two publishers in the same PKARR store.
+            for (seed, record_seed, mode) in [
+                (44, 10, EgressProxy::Off),
+                (46, 11, EgressProxy::Direct),
+            ] {
                 let t = IrohTransport::bind([seed; 32], config(url.clone(), mode))
                     .await
                     .unwrap();
-                t.rendezvous_put([seed; 32], b"direct".to_vec())
+                t.rendezvous_put([record_seed; 32], b"direct".to_vec())
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|e| panic!("direct fixture PUT for endpoint seed {seed}: {e}"));
                 assert_eq!(
-                    t.rendezvous_get([seed; 32]).await.unwrap(),
+                    t.rendezvous_get([record_seed; 32]).await
+                        .unwrap_or_else(|e| panic!("direct fixture GET for endpoint seed {seed}: {e}")),
                     Some(b"direct".to_vec())
                 );
             }

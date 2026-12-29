@@ -1,0 +1,67 @@
+name: Diagnostic egress proxy distinct rendezvous key retest
+# Standalone observation only. No Required CI, merge credit or reused gate result.
+on:
+  push:
+    branches: ['test/ci-egress-proxy-retest']
+    paths:
+      - '.github/workflows/ci-egress-proxy-retest.yml'
+      - 'crates/nexus-fabric-iroh/tests/egress_proxy.rs'
+permissions:
+  contents: read
+jobs:
+  actual-egress:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/ci-egress-proxy-retest' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BASE: df7b9503872a3253a8c6ab0a679878052b967616
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact retest source and prior diagnostic identity
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci-egress-retest
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          test "$(git rev-list --parents -n1 HEAD | wc -w)" = 2
+          test "$(git diff --name-only HEAD^1 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-egress-proxy-retest.yml crates/nexus-fabric-iroh/tests/egress_proxy.rs | LC_ALL=C sort)"
+          test -z "$(git status --porcelain)"
+          printf 'candidate=%s\ntree=%s\nbase=%s\nprior_failed_run=52429795599\nformal_gate_credit=false\n' "$GITHUB_SHA" "$(git rev-parse HEAD^{tree})" "$BASE" > target/ci-egress-retest/identity.txt
+          sha256sum Cargo.lock > "$RUNNER_TEMP/lock-before"
+      - name: Install same exact Rust compiler
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal
+          rustc +1.101.0 --version | grep -E '^rustc 1\.101\.0 '
+      - name: Run only complete actual egress integration test target
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/egress-proxy-target"
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo +1.101.0 test --locked -p nexus-fabric-iroh --test egress_proxy 2>&1 | tee target/ci-egress-retest/test.log
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import re
+          log=Path("target/ci-egress-retest/test.log").read_text()
+          names={"rendezvous_explicit_url_goes_through_proxy","rendezvous_env_and_compat_switch_go_through_proxy","rendezvous_without_proxy_is_direct_and_bad_proxy_fails_at_bind"}
+          rows=re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)$",log,re.M)
+          assert len(rows)==3 and dict(rows)=={name:"ok" for name in names},rows
+          assert re.search(r"^test result: ok\. 3 passed; 0 failed; 0 ignored;",log,re.M),log[-1000:]
+          print("EGRESS_PROXY_TARGETED_ACTUAL_3_PASS")
+          PY
+          sha256sum -c "$RUNNER_TEMP/lock-before"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-egress-proxy-retest-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/ci-egress-retest/
+          if-no-files-found: error
