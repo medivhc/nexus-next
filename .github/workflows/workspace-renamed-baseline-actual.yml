@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 60
     env:
       SOURCE_SHA: 5e7c388f1d3f0a9166c316bfb8c25e78512c60ae
-      EXPECTED_PARENT: 88aa9cdaec7a099e17b5daaeba4c89075c0a1e65
+      EXPECTED_PARENT: 835442b1edd59724ed451c02c751ba0a3827c456
       TOOLCHAIN: 1.101.0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_DEV_STRIP: symbols
@@ -63,7 +63,10 @@ jobs:
           pip install --user ziglang==0.13.0
           test "$(python3 -m ziglang version)" = 0.13.0
           cargo +"$TOOLCHAIN" install --locked cargo-zigbuild --version 0.25.1
-          cargo +"$TOOLCHAIN" zigbuild --version | grep -Fx 'cargo-zigbuild 0.25.1'
+          cargo +"$TOOLCHAIN" install --list > "$RUNNER_TEMP/installed-cargo-tools"
+          grep -Fx 'cargo-zigbuild v0.25.1:' "$RUNNER_TEMP/installed-cargo-tools"
+          test "$(command -v cargo-zigbuild)" = "$HOME/.cargo/bin/cargo-zigbuild"
+          sha256sum "$HOME/.cargo/bin/cargo-zigbuild" > "$RUNNER_TEMP/zigbuild-sha"
       - name: Build identical pinned source as static musl and require clean ABI smoke
         run: |
           set -euo pipefail
@@ -127,7 +130,8 @@ jobs:
             "cargo":subprocess.check_output(["cargo","+1.101.0","--version"],text=True).strip(),
             "cargo_lock_sha256":describe(Path("Cargo.lock"))["sha256"],
             "zig":subprocess.check_output(["python3","-m","ziglang","version"],text=True).strip(),
-            "cargo_zigbuild":subprocess.check_output(["cargo","+1.101.0","zigbuild","--version"],text=True).strip(),
+            "cargo_zigbuild":"cargo-zigbuild v0.25.1","cargo_zigbuild_install_record_sha256":describe(temp/"installed-cargo-tools")["sha256"],
+            "cargo_zigbuild_binary_sha256":(temp/"zigbuild-sha").read_text().split()[0],
             "abi_checks":{"no_interp":True,"no_needed":True,"no_glibc_versions":True,"version_stderr_empty":True,"help_stderr_empty":True},
             "binary":describe(Path(os.environ["BIN"])),"gzip":describe(temp/"nexus.gz"),"parts":parts}
           assert sum(p["size"] for p in parts)==manifest["gzip"]["size"]
