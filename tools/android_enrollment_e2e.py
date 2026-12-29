@@ -86,6 +86,87 @@ def pick_free_port(host):
         return s.getsockname()[1]
 
 
+def enrollment_network_diagnostic(device, stage, discovery_url, relay_host):
+    """Read-only isolated fixture observation; emit fixed categories, never raw dumps."""
+    if stage not in ("PRE_AUTOMATION", "PRE_REQUEST", "REQUEST_FAILURE"):
+        raise ValueError("unknown enrollment diagnostic stage")
+    endpoint = urlsplit(discovery_url)
+    if (endpoint.scheme != "http" or endpoint.hostname != str(IPv4Address(relay_host))
+            or endpoint.port is None or endpoint.username is not None
+            or endpoint.password is not None or endpoint.path or endpoint.query or endpoint.fragment):
+        raise ValueError("not an exact local fixture discovery endpoint")
+
+    def emit(key, value):
+        print(f"ENROLL_DIAG {stage} {key} {value}", flush=True)
+
+    try:
+        dump = device.shell("dumpsys", "connectivity", timeout=5)
+        active = re.search(r"Active default network:\s*(\d+)", dump)
+        rows = [line for line in dump.splitlines() if "NetworkAgentInfo{" in line]
+        row = next((line for line in rows if active and f"network{{{active[1]}}}" in line), "")
+        kind = next((kind for kind in ("WIFI", "MOBILE", "CELLULAR", "ETHERNET", "VPN")
+                     if re.search(r"ni\{" + kind + r"(?:\[[^]]+\])? CONNECTED", row)), "UNKNOWN")
+        emit("DEFAULT", kind if active else "NONE")
+        emit("VALIDATION", ("YES" if re.search(r"\bVALIDATED\b", row) else "NOT_OBSERVED") if row else "UNKNOWN")
+        emit("VPN", "OBSERVED" if any("ni{VPN CONNECTED" in line for line in rows) else "NOT_OBSERVED")
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        emit("CONNECTIVITY", "UNAVAILABLE")
+
+    try:
+        route = device.shell("ip", "-4", "route", "get", endpoint.hostname, timeout=5)
+        match = re.search(r"\bdev ([a-zA-Z0-9_-]+)", route)
+        iface = match[1] if match else ""
+        kind = next((kind for kind, prefix in (("WIFI", "wlan"), ("CELLULAR", "rmnet"),
+                    ("ETHERNET", "eth"), ("VPN", "tun")) if iface.startswith(prefix)), "UNKNOWN")
+        emit("ADB_SHELL_ROUTE", kind)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        emit("ADB_SHELL_ROUTE", "NO_ROUTE" if re.search(r"Network is unreachable|No route to host|ENETUNREACH", str(error)) else "UNAVAILABLE")
+
+    # Only after a failed request, check the exact host fixture listener; no
+    # client-side probing or warming, no HTTP body or credentials.
+    if stage == "REQUEST_FAILURE":
+        try:
+            with socket.create_connection((endpoint.hostname, endpoint.port), timeout=2):
+                emit("HOST_FIXTURE_TCP", "CONNECTED")
+        except OSError:
+            emit("HOST_FIXTURE_TCP", "UNAVAILABLE")
+
+
+def enrollment_failure_category(error):
+    """Do not include the signed invitation or arbitrary error text."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "CLI_TIMEOUT"
+    value = str(error)
+    for category, pattern in (
+        ("NETWORK_UNREACHABLE", r"Network is unreachable|ENETUNREACH"),
+        ("NO_ROUTE", r"No route to host|EHOSTUNREACH"),
+        ("CONNECTION_REFUSED", r"Connection refused|ECONNREFUSED"),
+        ("TIMED_OUT", r"timed out|ETIMEDOUT"),
+    ):
+        if re.search(pattern, value, re.I):
+            return category
+    return "OTHER"
+
+
+def observed_enrollment_request(device, invite, discovery_url, relay_host):
+    if os.environ.get("NEXUS_ENROLL_PRE_DIAG") == "1":
+        safe_enrollment_network_diagnostic(device, "PRE_REQUEST", discovery_url, relay_host)
+    try:
+        return device.nexus("enroll", "request", invite, "--name", "phone", "--platform", "android")
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        category = enrollment_failure_category(error)
+        safe_enrollment_network_diagnostic(device, "REQUEST_FAILURE", discovery_url, relay_host)
+        raise RuntimeError("Android enrollment request failed: " + category) from None
+
+
+def safe_enrollment_network_diagnostic(device, stage, discovery_url, relay_host):
+    # An observation failure must not replace the original product failure.
+    try:
+        enrollment_network_diagnostic(device, stage, discovery_url, relay_host)
+    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
+        print(f"ENROLL_DIAG {stage} OBSERVATION UNAVAILABLE", flush=True)
+
+
 class Device:
     def __init__(self, adb, serial, remote):
         self.adb_bin = str(adb)
@@ -915,6 +996,8 @@ def run(args, work):
         device.shell("appops", "set", APP, "ACTIVATE_VPN", "allow")
         device.shell("pm", "grant", APP, "android.permission.POST_NOTIFICATIONS", check=False)
 
+        if os.environ.get("NEXUS_ENROLL_PRE_DIAG") == "1":
+            safe_enrollment_network_diagnostic(device, "PRE_AUTOMATION", disc_url, args.relay_host)
         device.shell(
             "am", "start", "-n", f"{APP}/.Automation",
             "--es", "name", "phone",
@@ -930,7 +1013,7 @@ def run(args, work):
         assert inv["invite"].startswith("nxi1-") and inv["discovery_url"] == disc_url, inv
 
         # 2. Android 端提交 PoP 入网申请
-        req = device.nexus("enroll", "request", inv["invite"], "--name", "phone", "--platform", "android")
+        req = observed_enrollment_request(device, inv["invite"], disc_url, args.relay_host)
         rec = req["record"]
         assert rec["status"] == "pending" and rec["platform"] == "android", rec
         sas = rec["challenge_sas"]

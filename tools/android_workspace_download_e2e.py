@@ -273,12 +273,13 @@ def check_ui(device, ws, pin, expected_hash, relay):
              and field_text(device, "workspace_download_source_id") == source_id, timeout=35)
     tree = device.ui()
     assert tree is not None
-    assert not any(n.get("content-desc") == "workspace_download_resume" for n in tree.iter("node")), "registered resume must not be offered"
+    assert not any(n.get("content-desc") == "workspace_download_resume" for n in tree.iter("node")), "ordinary Cat resume must not be offered"
+    assert any(n.get("content-desc") == "workspace_download_registered_resume" for n in tree.iter("node")), "explicit source reconfirmation must be offered"
     assert device.adb("shell", f"test ! -e {DATA}/downloads/{registered_job}/content && echo absent") == "absent"
     download_inventory = device.shell("ls", "-A", f"{DATA}/downloads")
     # Explicitly request a fresh confirmation. The revoked descriptor must
     # fail preparation, not launch either transport or persist a new task.
-    device.wait_tap("prepare revoked registered source", lambda item: item == "workspace_download_registered_start")
+    device.wait_tap("reconfirm exact revoked registered task", lambda item: item == "workspace_download_registered_resume")
     wait_for("revoked source denied before network choice without Cat",
              lambda: "不会回退到 Workspace" in field_text(device, "workspace_download_detail"), timeout=60)
     assert field_text(device, "workspace_download_job") == registered_job
