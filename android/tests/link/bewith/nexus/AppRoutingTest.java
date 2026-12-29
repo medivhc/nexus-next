@@ -99,6 +99,28 @@ public final class AppRoutingTest {
         check(AppRouting.label("exit:home").equals("出口 · home"), "label exit");
         check(AppRouting.label("socks5:h:1").equals("SOCKS5 · h:1"), "label socks5");
 
+        // #407 / R112: shared UID may carry only an attested current-profile whole-app route.
+        Map<String, String> uidRoutes = new HashMap<>();
+        uidRoutes.put("shared.a", "exit:home");
+        uidRoutes.put("shared.b", "exit:home");
+        String[] shared = {"shared.a", "shared.b"};
+        check("exit:home".equals(AppRouting.agreedLegacyRoute(true, shared, uidRoutes, "exit:home")),
+            "same-profile shared UID with agreed validated route");
+        check(AppRouting.agreedLegacyRoute(false, shared, uidRoutes, "exit:home") == null,
+            "conflicting profile cannot borrow local package route");
+        check(AppRouting.agreedLegacyRoute(true, shared, uidRoutes, null) == null,
+            "unvalidated UID cannot borrow a package route");
+        check(AppRouting.agreedLegacyRoute(true, shared, uidRoutes, "exit:other") == null,
+            "UID route changed since validation");
+        uidRoutes.put("shared.b", "socks5:proxy.lan:1080");
+        check(AppRouting.agreedLegacyRoute(true, shared, uidRoutes, "exit:home") == null,
+            "shared UID conflicting routes fail closed");
+        uidRoutes.remove("shared.b");
+        check(AppRouting.agreedLegacyRoute(true, shared, uidRoutes, "exit:home") == null,
+            "configured and unconfigured shared packages disagree");
+        check("".equals(AppRouting.agreedLegacyRoute(true, new String[] {"unconfigured"}, uidRoutes, null)),
+            "unconfigured current-profile UID still follows rules");
+
         // Exit candidates: peers only, online first, then by name; plus exits already in use; no duplicates.
         List<AppRouting.Peer> peers = Arrays.asList(
             new AppRouting.Peer("pixel", true, true),
