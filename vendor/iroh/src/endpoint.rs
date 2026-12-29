@@ -84,6 +84,8 @@ use crate::{
 
 #[cfg(not(wasm_browser))]
 mod bind;
+#[cfg(not(wasm_browser))]
+mod bounded_default_dns;
 mod connection;
 pub(crate) mod hooks;
 pub mod presets;
@@ -295,10 +297,13 @@ impl Builder {
 
         #[cfg(not(wasm_browser))]
         let dns_resolver = self.dns_resolver.unwrap_or_else(|| {
-            DnsResolver::builder()
-                .with_system_defaults()
-                .tls_client_config(tls_config.clone())
-                .build()
+            // Nexus: bound default resolver work across endpoints so blackholed
+            // DNS cannot exhaust the daemon's descriptor table at startup.
+            bounded_default_dns::build(
+                DnsResolver::builder()
+                    .with_system_defaults()
+                    .tls_client_config(tls_config.clone()),
+            )
         });
 
         let sock_opts = socket::Options {

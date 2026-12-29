@@ -436,7 +436,6 @@ impl MeshDaemon {
                 "experimental mesh daemon is restricted to loopback fixtures",
             ));
         }
-
         let (keypair, root_pub, local_proof) = match auth {
             Some(pre) => {
                 let kp = if pre.use_rfc7748_x25519 {
@@ -482,7 +481,6 @@ impl MeshDaemon {
                 (kp, rp, proof)
             }
         };
-
         if trusted_endpoint_introducers
             .iter()
             .any(|id| *id == keypair.node_id() || !cfg.peers.iter().any(|p| p.node_id == *id))

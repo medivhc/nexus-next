@@ -95,6 +95,10 @@
             android:permission="android.permission.DUMP" />
         <!-- 固定提交下载仅由本机 UI 发起，无外部 Intent 参数或存储权限。 -->
         <activity
+            android:name=".TaskAuthorityActivity"
+            android:exported="false"
+            android:label="任务（实验）" />
+        <activity
             android:name=".WorkspaceDownloadActivity"
             android:exported="false"
             android:label="Workspace 下载" />

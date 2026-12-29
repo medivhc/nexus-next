@@ -2398,3 +2398,29 @@ fn nexus_interactive_duplicate_delivered_once_and_datagram_priority_not_duplicat
     }
     Ok(())
 }
+
+fn r57_recovery_regression(primary_times_out: bool) -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().disable_mtud_discovery().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let alternate = pair.open_path(Client, FourTuple::from_remote(server_addr), PathStatus::Backup)?;
+    pair.drive();
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).write(b"held ordinary stream bytes").unwrap();
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty());
+    pair.server.inbound.clear();
+    let now = pair.time;
+    pair.conn_mut(Client).r57_late_healthy_alternate_regression(PathId::ZERO, alternate, now, primary_times_out);
+    Ok(())
+}
+
+#[test]
+fn r57_late_alternate_requeues_stream_before_next_pto() -> TestResult {
+    r57_recovery_regression(true)
+}
+
+#[test]
+fn r57_alternate_ack_leaves_healthy_primary_untouched() -> TestResult {
+    r57_recovery_regression(false)
+}

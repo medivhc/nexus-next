@@ -256,6 +256,42 @@ scenario! {
         let cancel_status = w.cli("owner", &["job","authority","status","--authority",&authority_id,canceled_id]).await;
         assert_eq!(cancel_status.code,0);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&cancel_status.stdout).unwrap()["job"]["status"],"canceled");
+        // Optional diagnostic harness: call the real private activation/receipt
+        // adapter through a test-only process, never a production CLI command.
+        #[cfg(unix)]
+        let bound_job = if let Some(binary)=std::env::var_os("NEXUS_OWNER_DISPATCH_TEST_BIN") {
+            let owner_dir=w.data_dir("owner");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&owner_dir,std::fs::Permissions::from_mode(0o700)).unwrap();
+            let root_id=NodeId(root.0).to_string();
+            let out=tokio::task::spawn_blocking(move || {
+                std::process::Command::new("timeout").arg("100s").arg(binary)
+                    .args(["--ignored","--exact","task_profile_activation::tests::native_owner_dispatch_real_fixture","--nocapture","--test-threads=1"])
+                    .env("NEXUS_FIXTURE_OWNER_DIR",owner_dir)
+                    .env("NEXUS_FIXTURE_ROOT",root_id)
+                    .env("NEXUS_FIXTURE_OWNER",owner.to_string())
+                    .env("NEXUS_FIXTURE_AUTHORITY",authority.to_string())
+                    .env("NEXUS_FIXTURE_TARGET",target.to_string())
+                    .output().unwrap()
+            }).await.unwrap();
+            assert!(out.status.success(),"bound fixture test failed: {}",String::from_utf8_lossy(&out.stderr));
+            let stdout=String::from_utf8(out.stdout).unwrap();
+            let ids:Vec<_>=stdout.lines().filter_map(|l|l.split_once("BOUND_OWNER_FIXTURE_JOB ").map(|(_,id)|id.trim())).collect();
+            assert_eq!(ids.len(),1,"missing exact fixture receipt marker");
+            let id=ids[0].to_owned();
+            assert_eq!(id.len(),64);
+            assert!(id.bytes().all(|b|b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            let status=w.cli("owner",&["job","authority","status","--authority",&authority_id,&id]).await;
+            assert_eq!(status.code,0);
+            let record:serde_json::Value=serde_json::from_str(&status.stdout).unwrap();
+            assert_eq!(record["job"]["status"],"queued");
+            assert_eq!(record["job"]["attempts"],0);
+            assert_eq!(record["job"]["id"],id);
+            assert_eq!(record["target"],serde_json::to_value(target).unwrap());
+            Some(id)
+        } else {None};
+        #[cfg(not(unix))]
+        let bound_job:Option<String>=None;
         // Third deliberate kill of target also activates the startup backoff.
         w.restart_with_ready_timeout("target", &daemon_args, Duration::from_secs(45)).await;
         w.wait_for_peer_status("target", "authority", Duration::from_secs(20)).await;
@@ -271,6 +307,19 @@ scenario! {
         assert_eq!(worker_done["job"]["status"],"succeeded");
         assert_eq!(worker_done["job"]["attempts"],1);
         assert_eq!(worker_done["job"]["result_text"],"isolated-echo");
+        if let Some(id)=bound_job {
+            let second_worker=w.cli("target",&["job","work-authority-echo","--root",&root_id,
+                "--authority",&authority_id,"--target",&target_id,"--once"]).await;
+            assert_eq!(second_worker.code,0,"bound owner worker failed");
+            let result=w.cli("owner",&["job","authority","status","--authority",&authority_id,&id,"--result"]).await;
+            assert_eq!(result.code,0);
+            let row:serde_json::Value=serde_json::from_str(&result.stdout).unwrap();
+            assert_eq!(row["job"]["id"],id);
+            assert_eq!(row["job"]["status"],"succeeded");
+            assert_eq!(row["job"]["attempts"],1);
+            assert_eq!(row["job"]["result_text"],"bound-owner-echo");
+            eprintln!("TASK_OWNER_REAL_BOUND_DISPATCH_PASS");
+        }
         let CtlResponse::TaskAuthorityOwner(OwnerReply::Receipt(still_unknown)) =
             authority_ctl(&w,"owner",status(second.job.id.clone())).await else {panic!("unknown result")};
         assert_eq!(still_unknown,unknown);

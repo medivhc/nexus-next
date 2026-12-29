@@ -1,12 +1,15 @@
 package link.bewith.nexus;
 
 import android.net.ConnectivityManager;
+import android.net.DnsResolver;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.CancellationSignal;
+import android.os.SystemClock;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -18,6 +21,11 @@ import java.net.UnknownHostException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.Set;
 
 /**
@@ -39,6 +47,7 @@ final class WorkspaceNetworkScope implements Closeable {
         boolean linkKnown;
         Boolean blocked;
         final Set<Socket> sockets = new HashSet<>();
+        final Set<ScopedDns> queries = new HashSet<>();
 
         Entry(Network network, long generation) {
             this.network = network;
@@ -163,6 +172,8 @@ final class WorkspaceNetworkScope implements Closeable {
 
     private void invalidate(Entry entry) {
         entry.generation = nextGeneration();
+        for (ScopedDns query : entry.queries) query.cancel();
+        entry.queries.clear();
         for (Socket socket : entry.sockets) closeSocket(socket);
         entry.sockets.clear();
     }
@@ -182,6 +193,62 @@ final class WorkspaceNetworkScope implements Closeable {
         if (cellular == wifiOrEthernet) return false;
         boolean metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
         return (!cellular || allowCellular) && (!metered || allowMetered);
+    }
+
+    /** A local, immutable observation. It conveys no permission and cannot be
+     * reinterpreted as a new Network after callback invalidation. */
+    static final class Candidate {
+        private final WorkspaceNetworkScope owner;
+        private final Network network;
+        private final long generation;
+        final long handle;
+        final boolean cellular;
+        final boolean wifi;
+        final boolean ethernet;
+        final boolean metered;
+
+        private Candidate(WorkspaceNetworkScope owner, Entry entry) {
+            this.owner = owner;
+            this.network = entry.network;
+            this.generation = entry.generation;
+            this.handle = network.getNetworkHandle();
+            this.cellular = entry.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            this.wifi = entry.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            this.ethernet = entry.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+            this.metered = !entry.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        }
+    }
+
+    /** Show only fully observed eligible paths. Metered/cellular paths are
+     * displayed with their classifications; enumeration does not grant them. */
+    synchronized List<Candidate> candidates() {
+        List<Candidate> result = new java.util.ArrayList<>();
+        if (closed || generation == Long.MAX_VALUE) return java.util.Collections.emptyList();
+        for (Entry entry : entries.values()) {
+            if (eligible(entry, true, true)) result.add(new Candidate(this, entry));
+        }
+        // The Android build uses javac -bootclasspath android.jar; its stub
+        // LambdaMetafactory does not support lambda lowering.
+        result.sort(new java.util.Comparator<Candidate>() {
+            @Override public int compare(Candidate a, Candidate b) {
+                return Long.compare(a.handle, b.handle);
+            }
+        });
+        return java.util.Collections.unmodifiableList(result);
+    }
+
+    /** Confirmation must bind the exact observation selected by the user.
+     * Never silently refresh a stale observation or fall back to another path. */
+    synchronized Grant authorizeCandidate(String taskId, Candidate candidate,
+                                 boolean allowMetered, boolean allowCellular) throws IOException {
+        if (closed || candidate == null || candidate.owner != this)
+            throw new IOException("path observation invalid");
+        Entry entry = entries.get(candidate.network);
+        if (entry == null || entry.generation != candidate.generation
+                || entry.network.getNetworkHandle() != candidate.handle
+                || !eligible(entry, allowMetered, allowCellular))
+            throw new IOException("path observation changed");
+        return authorize(taskId, candidate.handle, allowMetered, allowCellular);
     }
 
     /** A local owner must explicitly authorize both task and selected handle. */
@@ -220,15 +287,42 @@ final class WorkspaceNetworkScope implements Closeable {
         if (!grant.taskId.equals(taskId)) throw new IOException("path task mismatch");
     }
 
+    // Trusted test observation: registration does not assert that DNS left Android.
+    synchronized boolean hasPendingDns(Grant grant) throws IOException {
+        return !verify(grant).queries.isEmpty();
+    }
+
+    /** Package-private trusted publication callback. Never call arbitrary remote code. */
+    interface Publication {
+        void commit() throws IOException;
+    }
+
+    /**
+     * Serialize the final local commit with network generation callbacks.
+     * The caller must already hold its native source/registry guard and
+     * task cancellation/budget guard, and must never acquire those locks
+     * inside this callback. No DNS, socket IO, or awaiting another thread
+     * while holding the monitor. JNI publication must be synchronous.
+     * A valid grant does NOT authorize a file, source or native path.
+     */
+    synchronized void withPublicationGuard(Grant grant, String taskId,
+                                           Publication publication) throws IOException {
+        checkTask(grant, taskId);
+        if (publication == null) throw new IOException("missing publication");
+        publication.commit();
+    }
+
     /**
      * Actual Android primitives; no default resolver or unbound connect.
-     * Scoped DNS is blocking and cannot be cancelled by Socket.close(); check
-     * again afterwards. No TLS or content transfer in this adapter.
+     * DNS uses the exact Network with a bounded cancellable query. The grant
+     * remains scoped to this owner; closing this one-task scope cancels pending
+     * DNS and sockets. No TLS or content transfer in this adapter.
      */
     Connection connect(Grant grant, String host, int port, int timeoutMs) throws IOException {
         if (host == null || host.isEmpty() || port < 1 || port > 65535 || timeoutMs <= 0) {
             throw new IOException("invalid scoped endpoint");
         }
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         // Explicitly avoid any process-wide SOCKS selector or implicit proxy.
         Socket socket = new Socket(Proxy.NO_PROXY);
         boolean success = false;
@@ -246,12 +340,12 @@ final class WorkspaceNetworkScope implements Closeable {
             verify(grant);
             grant.network.bindSocket(socket);
             verify(grant);
-            InetAddress[] addresses = grant.network.getAllByName(host);
+            InetAddress address = resolve(grant, host, deadline);
             verify(grant);
-            if (addresses == null || addresses.length == 0) throw new UnknownHostException(host);
             // No retry or network switching. InetAddress prevents default DNS.
-            socket.connect(new InetSocketAddress(addresses[0], port), timeoutMs);
+            socket.connect(new InetSocketAddress(address, port), remaining(deadline));
             verify(grant);
+            remaining(deadline);
             Connection result = new Connection(this, grant.network, socket);
             success = true;
             return result;
@@ -259,6 +353,74 @@ final class WorkspaceNetworkScope implements Closeable {
             throw new IOException("scoped network operation failed", e);
         } finally {
             if (!success) release(grant == null ? null : grant.network, socket);
+        }
+    }
+
+    private static int remaining(long deadline) throws IOException {
+        long ms = deadline - SystemClock.elapsedRealtime();
+        if (ms <= 0) throw new IOException("scoped network deadline");
+        return (int)Math.min(Integer.MAX_VALUE, ms);
+    }
+
+    // A single query belongs to one network generation. Cancellation is
+    // independent of callback delivery, and callbacks never enter our monitor.
+    private static final class ScopedDns {
+        final CancellationSignal cancellation = new CancellationSignal();
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicReference<List<InetAddress>> answer = new AtomicReference<>();
+
+        void cancel() {
+            try { cancellation.cancel(); }
+            catch (RuntimeException ignored) { /* grant invalidation still completes */ }
+            finally { done.countDown(); }
+        }
+
+        InetAddress query(Network network, String host, long deadline) throws IOException {
+            try {
+                if (cancellation.isCanceled()) throw new IOException("scoped DNS cancelled");
+                DnsResolver.getInstance().query(network, host, 0, new Executor() {
+                    @Override public void execute(Runnable runnable) { runnable.run(); }
+                }, cancellation, new DnsResolver.Callback<List<InetAddress>>() {
+                    @Override public void onAnswer(List<InetAddress> addresses, int rcode) {
+                        if (rcode == 0) answer.set(addresses);
+                        done.countDown();
+                    }
+                    @Override public void onError(DnsResolver.DnsException e) {
+                        done.countDown();
+                    }
+                });
+                if (!done.await(remaining(deadline), TimeUnit.MILLISECONDS)
+                        || cancellation.isCanceled()) throw new IOException("scoped DNS unavailable");
+                remaining(deadline);
+                List<InetAddress> addresses = answer.get();
+                if (addresses == null || addresses.isEmpty() || addresses.get(0) == null)
+                    throw new UnknownHostException("scoped DNS unavailable");
+                return addresses.get(0);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("scoped DNS interrupted", e);
+            } catch (RuntimeException e) {
+                throw new IOException("scoped DNS unavailable", e);
+            } finally {
+                cancel();
+            }
+        }
+    }
+
+    private InetAddress resolve(Grant grant, String host, long deadline) throws IOException {
+        ScopedDns query = new ScopedDns();
+        synchronized (this) {
+            verify(grant).queries.add(query);
+        }
+        try {
+            InetAddress address = query.query(grant.network, host, deadline);
+            verify(grant);
+            return address;
+        } finally {
+            synchronized (this) {
+                Entry entry = entries.get(grant.network);
+                if (entry != null) entry.queries.remove(query);
+            }
         }
     }
 
