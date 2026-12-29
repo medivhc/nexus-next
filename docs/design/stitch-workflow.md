@@ -69,3 +69,8 @@ url = "https://stitch.googleapis.com/mcp"
 | `a60e017006e147199923d8fefe6df905` | M1 | Android 下拉快捷开关：系统快捷设置里「Nexus」图块四态（已连接 N 台在线 / 连接中 / 未连接 / 需处理）、首页「添加到下拉快捷开关」、Android 13+ 系统添加确认框、旧系统手动添加三步 | R251 | 2026-12-16 / `3e9ef95` | [Android 下拉快捷开关](../feature-points/android-quick-tile.md) |
 
 与实现的差异写在各功能点文档里；实现已验收的部分不为贴合稿大改。经 MCP 调用 `generate_screen_from_text` 时，默认模型常在客户端 60 秒处超时且 `list_screens` 对该项目返回空、拿不到 ID；改用 `GEMINI_3_5_FLASH_LITE` 后调用在超时前返回屏幕 ID。
+
+### 新版手机 App 独立工作项目（Forest 轻量卡片）
+
+面向大众用户的新版手机 App 重设计稿件独立存放于 [Nexus Next · 新版手机 App（Forest 轻量卡片）](https://stitch.withgoogle.com/projects/1943211448720856400)（`projects/1943211448720856400`，浅色 Design System `assets/2de8a3f982b84c8889e00fd9a36a9fb4`），视觉 Token、4 栏架构与已定稿 9 屏（`U001–U009`）/ 暗色参考 5 屏索引见 [mobile-forest-design.md](mobile-forest-design.md)（对应待实现需求 `R300–R303`）。
+
