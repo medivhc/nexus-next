@@ -8,6 +8,41 @@ use std::sync::{Arc, Mutex};
 
 /// 改环境变量的用例串行跑，避免并行竞态。
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+const PROXY_ENV: [&str; 9] = [
+    "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+    "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY", "NEXUS_RELAY_PROXY_FROM_ENV",
+];
+
+/// Restore the original environment even when an assertion unwinds; the
+/// caller holds ENV_LOCK for this guard's entire lifetime.
+struct ProxyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl ProxyEnv {
+    fn clean() -> Self {
+        let saved = Self(PROXY_ENV.iter().map(|&key| (key, std::env::var_os(key))).collect());
+        for key in PROXY_ENV {
+            std::env::remove_var(key);
+        }
+        saved
+    }
+
+    fn http_proxy(port: u16) {
+        for key in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+            std::env::set_var(key, format!("http://127.0.0.1:{port}"));
+        }
+    }
+}
+
+impl Drop for ProxyEnv {
+    fn drop(&mut self) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -107,7 +142,10 @@ fn config(rendezvous_url: String, egress_proxy: EgressProxy) -> Config {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
 async fn rendezvous_explicit_url_goes_through_proxy() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = ProxyEnv::clean();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -147,16 +185,13 @@ async fn rendezvous_explicit_url_goes_through_proxy() {
 #[allow(clippy::await_holding_lock)] // 测试串行化环境变量，故意持锁跨 await
 async fn rendezvous_env_and_compat_switch_go_through_proxy() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = ProxyEnv::clean();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (url, addr) = rendezvous_server().await;
             let (proxy_port, targets) = tunneling_proxy().await;
-            // 本测试二进制内其他用例都用 Off，改环境变量不影响它们。
-            std::env::set_var("https_proxy", format!("http://127.0.0.1:{proxy_port}"));
-            std::env::set_var("HTTPS_PROXY", format!("http://127.0.0.1:{proxy_port}"));
-            std::env::set_var("http_proxy", format!("http://127.0.0.1:{proxy_port}"));
-            std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"));
+            ProxyEnv::http_proxy(proxy_port);
 
             let t = IrohTransport::bind([42; 32], config(url.clone(), EgressProxy::Env))
                 .await
@@ -201,21 +236,27 @@ async fn rendezvous_env_and_compat_switch_go_through_proxy() {
 #[allow(clippy::await_holding_lock)]
 async fn rendezvous_without_proxy_is_direct_and_bad_proxy_fails_at_bind() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = ProxyEnv::clean();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (url, _addr) = rendezvous_server().await;
-            let (_proxy_port, targets) = tunneling_proxy().await;
-            let t = IrohTransport::bind([44; 32], config(url.clone(), EgressProxy::Off))
-                .await
-                .unwrap();
-            t.rendezvous_put([10; 32], b"direct".to_vec())
-                .await
-                .unwrap();
-            assert_eq!(
-                t.rendezvous_get([10; 32]).await.unwrap(),
-                Some(b"direct".to_vec())
-            );
+            let (proxy_port, targets) = tunneling_proxy().await;
+            // A live proxy makes accidental environment inheritance observable,
+            // independent of test order or a previously closed listener.
+            ProxyEnv::http_proxy(proxy_port);
+            for (seed, mode) in [(44, EgressProxy::Off), (46, EgressProxy::Direct)] {
+                let t = IrohTransport::bind([seed; 32], config(url.clone(), mode))
+                    .await
+                    .unwrap();
+                t.rendezvous_put([seed; 32], b"direct".to_vec())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    t.rendezvous_get([seed; 32]).await.unwrap(),
+                    Some(b"direct".to_vec())
+                );
+            }
             assert!(
                 targets.lock().unwrap().is_empty(),
                 "未给代理时不许偷偷走代理"

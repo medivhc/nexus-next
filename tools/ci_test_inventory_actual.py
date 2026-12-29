@@ -17,7 +17,7 @@ OUT = ROOT / "target" / "ci-inventory-actual"
 # invitation to update the expected numbers until all cases are accounted for.
 TARGETS = {
     "nexus-cli": {
-        "drive_delete": (4, 0), "drive_file_ops": (4, 0),
+        "drive_delete": (6, 0), "drive_file_ops": (4, 0),
         "drive_replicas": (11, 1), "local_forward": (2, 2),
         "speedtest": (4, 0), "status_revisions": (1, 1),
         "web_inbox": (6, 0), "web_push": (4, 0),
@@ -138,7 +138,7 @@ def main():
     report["total_ignored"] = sum((r["actual"] or {}).get("ignored", 0) for r in report["targets"])
     report["complete"] = len(report["targets"]) == 12
     report["matched"] = (report["complete"] and all(r["matched"] for r in report["targets"])
-                         and report["total_passed"] == 50 and report["total_ignored"] == 4)
+                         and report["total_passed"] == 52 and report["total_ignored"] == 4)
     save(report)
     return 0 if report["matched"] else 1
 
