@@ -39,6 +39,7 @@
     "drive_sync::commits_are_replicated_to_the_storage_device::sim",
     "drive_sync::diverged_heads_are_reported_and_merged::sim",
     "drive_sync::merging_diverged_heads_keeps_empty_directories::sim",
+    "drive_sync::network_workspace_list_owner_partial_and_agent_local_only::sim",
     "drive_sync::other_devices_read_on_demand::sim",
     "drive_sync::workspace_discovery_is_read_only_and_distinguishes_unknown::sim",
     "drive_sync::two_agents_changing_one_file_get_a_conflict_not_a_lost_update::sim",

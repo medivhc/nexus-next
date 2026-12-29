@@ -3,14 +3,14 @@
 //! 每个工作区有一个「头」（最近的提交）和一份「工作树」（尚未提交的状态）。两者都是按内容寻址的
 //! 目录树的根；写入只是产生新的对象和新的根（写时复制），旧的根不受影响。
 
-use crate::{err, internal, load, save, CtlServer, Node};
+use crate::{err, internal, load, save, CtlServer, Node, Principal};
 use nexus_core_proto::roster::Roster;
 use nexus_drive_core::chunk::Chunker;
 use nexus_drive_core::path::{valid_workspace, DrivePath};
 use nexus_drive_core::tree::{self, ChangeKind, DriveError, Entry, Rebase, Store};
 use nexus_drive_core::history::{self, Relation};
 use nexus_drive_core::{ChunkRef, Commit, CommitAgent, FileManifest, Hash};
-use nexus_fabric::{read_msg, read_response, write_msg, write_response, Transport};
+use nexus_fabric::{read_msg, read_response, write_msg, write_response, Proto, Transport};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use nexus_sys::System;
 use nexus_wire::{
@@ -450,7 +450,9 @@ impl<T: Transport, S: System> Node<T, S> {
         };
         let mut me=self.my_name().unwrap_or_else(|_|self.configured_name.clone());
         let serving=self.drive_state.borrow().serving;
+        let mut roster_epoch=self.roster_epoch.subscribe();
         let before=self.roster();
+        let mut roster_changed=false;
         let mut answers=BTreeMap::new();
         let mut omitted_peers=0;
         if let Some(roster)=before.as_ref() {
@@ -465,23 +467,38 @@ impl<T: Transport, S: System> Node<T, S> {
             // unfinished observations remain explicitly unknown.
             let deadline=tokio::time::Instant::now()+PROBE_TIMEOUT;
             let pending=futures_util::stream::iter(others).map(|d|async move {
-                let result=match tokio::time::timeout(PROBE_TIMEOUT,self.request(&d,Request::DriveInfo,None)).await {
+                // A read-only inventory probe must not use request(), whose
+                // StaleRoster recovery pushes the current roster and hints to
+                // the old peer even if it was removed during this fan-out.
+                let result=if self.verify_cached_grant_if_present().is_err() {
+                    NetObservation::unknown(NetWorkspacePeerState::Error)
+                } else { match tokio::time::timeout(PROBE_TIMEOUT,self.request_once(d.node_id,Proto::Rpc,Principal::Device,Request::DriveInfo)).await {
                     Ok(Ok((Response::DriveInfo {serving,workspaces},_)))=>validate_net_observation(serving,workspaces),
                     Ok(Ok(_))=>NetObservation::unknown(NetWorkspacePeerState::Error),
                     Ok(Err(_))=>NetObservation::unknown(NetWorkspacePeerState::Unreachable),
                     Err(_)=>NetObservation::unknown(NetWorkspacePeerState::Unreachable),
-                };
+                }};
                 (d.name,result)
             }).buffer_unordered(8);
             tokio::pin!(pending);
-            while let Ok(Some((name,observation)))=tokio::time::timeout_at(deadline,pending.next()).await {
-                answers.insert(name,observation);
+            loop {
+                // Stop polling new peer futures on any observed roster epoch
+                // change. Drop pending RPCs before taking the final snapshot.
+                tokio::select! {
+                    biased;
+                    _=roster_epoch.changed()=>{roster_changed=true;break;}
+                    item=tokio::time::timeout_at(deadline,pending.next())=>match item {
+                        Ok(Some((name,observation)))=>{answers.insert(name,observation);}
+                        _=>break,
+                    },
+                }
             }
         }
         let after=self.roster();
-        if before!=after {me=self.my_name().unwrap_or_else(|_|self.configured_name.clone());}
+        roster_changed|=roster_epoch.has_changed().unwrap_or(true)||before!=after;
+        if roster_changed {me=self.my_name().unwrap_or_else(|_|self.configured_name.clone());}
         let current_peers=after.as_ref().map_or(0,|roster|roster.devices.iter().filter(|d|d.node_id!=self.me()).count().min(u32::MAX as usize) as u32);
-        let mut report=finish_net_workspaces(me,serving,local,before.as_ref(),after.as_ref(),answers,omitted_peers,current_peers);
+        let mut report=finish_net_workspaces(me,serving,local,roster_changed,after.as_ref(),answers,NetPeerCounts {omitted:omitted_peers,current:current_peers});
         // Local List remains exact. If it plus metadata would exceed the
         // control frame, omit network inventory explicitly, rather than lose
         // the whole response or falsely call an incomplete view complete.
@@ -1574,16 +1591,22 @@ fn validate_net_observation(serving:bool,workspaces:Vec<(String,Option<[u8;32]>)
     NetObservation {state:NetWorkspacePeerState::Observed,serving:Some(serving),workspaces}
 }
 
+struct NetPeerCounts {
+    omitted: u32,
+    current: u32,
+}
+
 fn finish_net_workspaces(
-    me:String,serving:bool,local:Vec<WorkspaceInfo>,before:Option<&Roster>,after:Option<&Roster>,
-    mut answers:BTreeMap<String,NetObservation>,mut omitted_peers:u32,current_peers:u32,
+    me:String,serving:bool,local:Vec<WorkspaceInfo>,roster_changed:bool,after:Option<&Roster>,
+    mut answers:BTreeMap<String,NetObservation>,peer_counts:NetPeerCounts,
 )->NetWorkspaceReport {
-    let mut state=if before!=after {
+    let mut omitted_peers=peer_counts.omitted;
+    let mut state=if roster_changed {
         // The authorization/identity snapshot changed while awaiting RPCs.
         // Do not expose names or heads learned under the old roster.
-        answers.clear();omitted_peers=current_peers;
+        answers.clear();omitted_peers=peer_counts.current;
         NetWorkspaceViewState::RosterChanged
-    } else if before.is_none() {
+    } else if after.is_none() {
         answers.clear();omitted_peers=0;
         NetWorkspaceViewState::NotJoined
     } else {NetWorkspaceViewState::Complete};
@@ -1630,7 +1653,7 @@ mod r414_tests {
     fn local(name:&str,head:Option<String>)->WorkspaceInfo {WorkspaceInfo {name:name.into(),head,changes:3,agents:vec![]}}
     fn report(local:Vec<WorkspaceInfo>, answers:BTreeMap<String,NetObservation>)->NetWorkspaceReport {
         let r=roster(1,1);
-        finish_net_workspaces("me".into(),false,local,Some(&r),Some(&r),answers,0,2)
+        finish_net_workspaces("me".into(),false,local,false,Some(&r),answers,NetPeerCounts {omitted:0,current:2})
     }
 
     /// covers: R414
@@ -1677,7 +1700,7 @@ mod r414_tests {
         for after in changed {
             let answers=BTreeMap::from([("old-peer".into(),validate_net_observation(true,vec![("old-secret".into(),Some([9;32]))]))]);
             let local=vec![local("local",None)];
-            let out=finish_net_workspaces("me".into(),false,local.clone(),Some(&before),after.as_ref(),answers,0,0);
+            let out=finish_net_workspaces("me".into(),false,local.clone(),Some(&before)!=after.as_ref(),after.as_ref(),answers,NetPeerCounts {omitted:0,current:0});
             assert_eq!(out.state,NetWorkspaceViewState::RosterChanged);
             assert_eq!(out.local,local);
             assert_eq!(out.workspaces.len(),1);assert_eq!(out.workspaces[0].name,"local");
@@ -1697,7 +1720,7 @@ mod r414_tests {
         assert_eq!(out.state,NetWorkspaceViewState::Partial);
         assert!(out.workspaces.is_empty());
         assert!(out.peers.iter().all(|p|p.serving.is_none()));
-        let out=finish_net_workspaces("me".into(),false,vec![local("local",None)],None,None,BTreeMap::new(),0,0);
+        let out=finish_net_workspaces("me".into(),false,vec![local("local",None)],false,None,BTreeMap::new(),NetPeerCounts {omitted:0,current:0});
         assert_eq!(out.state,NetWorkspaceViewState::NotJoined);
         assert_eq!(out.workspaces[0].name,"local");
         let rows=(0..NET_LIST_MAX_HOLDERS).map(|i|local(&format!("w{i}"),None)).collect();

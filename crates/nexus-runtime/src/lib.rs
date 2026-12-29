@@ -6940,6 +6940,87 @@ mod tests {
 
     /// covers: R414
     #[tokio::test]
+    async fn r414_owner_stale_roster_reply_never_pushes_metadata() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"stale-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),None);
+        let list=node.drive(DriveRequest::ListNet,None,server);
+        let remote=async {
+            let mut stream=incoming.recv().await.unwrap();
+            let header:RequestHeader=read_msg(&mut stream).await.unwrap();
+            assert!(matches!(&header.principal,Principal::Device));
+            assert_eq!(header.request("stale-peer").unwrap(),Request::DriveInfo);
+            write_response(&mut stream,&Response::Error(err(ErrorCode::StaleRoster,"stale fixture"))).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let ((),(),answer)=tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::join!(list,remote,client.rx.recv())
+        }).await.unwrap();
+        match answer {
+            Some(CtlResponse::Drive(DriveResponse::NetWorkspaces(r)))=>{
+                assert_eq!(r.state,nexus_wire::NetWorkspaceViewState::Partial);
+                assert!(r.local.is_empty()&&r.workspaces.is_empty());
+                assert_eq!(r.peers.len(),1);
+                assert_eq!(r.peers[0].state,nexus_wire::NetWorkspacePeerState::Error);
+                assert!(r.peers[0].serving.is_none());
+            }
+            other=>panic!("unexpected R414 reply: {other:?}"),
+        }
+        assert!(incoming.try_recv().is_err(),"read-only ListNet opened a roster push RPC");
+    }
+
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_owner_roster_epoch_cancels_inflight_probe() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"old-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),None);
+        let (done_tx,done_rx)=tokio::sync::oneshot::channel();
+        let list=async {
+            node.drive(DriveRequest::ListNet,None,server).await;
+            done_tx.send(()).unwrap();
+        };
+        let remote=async {
+            let mut stream=incoming.recv().await.unwrap();
+            let header:RequestHeader=read_msg(&mut stream).await.unwrap();
+            assert_eq!(header.request("old-peer").unwrap(),Request::DriveInfo);
+            // Hold the old stream open without answering. The epoch must
+            // cancel it even if the final roster value looks identical.
+            node.roster_epoch.send_modify(|v| *v+=1);
+            done_rx.await.unwrap();
+            drop(stream);
+        };
+        let ((),(),answer)=tokio::time::timeout(Duration::from_secs(1),async {
+            tokio::join!(list,remote,client.rx.recv())
+        }).await.unwrap();
+        match answer {
+            Some(CtlResponse::Drive(DriveResponse::NetWorkspaces(r)))=>{
+                assert_eq!(r.state,nexus_wire::NetWorkspaceViewState::RosterChanged);
+                assert!(r.local.is_empty()&&r.workspaces.is_empty()&&r.peers.is_empty());
+            }
+            other=>panic!("unexpected R414 reply: {other:?}"),
+        }
+        assert!(incoming.try_recv().is_err());
+    }
+
+    /// covers: R414
+    #[tokio::test]
     async fn r414_agent_list_net_never_opens_owner_remote_probe() {
         use nexus_wire::{DriveRequest,DriveResponse};
         let peer=NodeId([2;32]);

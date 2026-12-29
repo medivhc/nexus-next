@@ -1552,6 +1552,6 @@
 - 自动 transit 每节点每分钟新建上限（默认 4，`NEXUS_TRANSIT_AUTO_NEW_PER_MIN`）、同一对端冷却（默认 120s）、服务端拒绝/排队退避跨目标共享（30s 起翻倍，成功清除）；承担方 `max_connections` 达上限改为软上限 + 有界排队（`transit.queued` 事件、`TransitReport.queued` 可观测，非 `denied` 风暴）；路径质量恢复/未选用回收时主动撤下 transit 候选并释放 UDP 端点会话。
 
 ### R414 全网工作区视图：`nexus drive ls` 无路径时了解工作区与各设备已知头
-- 状态：候选实现（测试已编写，尚未运行；见 [需求与验收](docs/feature-points/drive-ls-net.md)）
+- 状态：已实现（候选源码已落地，完整 CI 未通过，真实跨机验收尚未运行；见 [需求与验收](docs/feature-points/drive-ls-net.md)）
 - 本机所有者无路径时可查询本机及名册中已回应的设备知道哪些工作区、各设备自己的头、设备是否开启存储服务；不把未回应当作空、不选择所谓全局最新头、不证明完整副本。Agent 保持原有获准本机列表，绝不借本机 Device 身份探测远端。
 - 固定整体查询预算、有界并发和清单；名册在查询中改变时丢弃远端结果。JSON 的旧 `workspaces` 本机字段保持兼容，另加 `network_workspaces` 和 `network_view`。带路径的 ls 与现有 discover 行为不变。
