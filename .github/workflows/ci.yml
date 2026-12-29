@@ -79,6 +79,8 @@ jobs:
           python3 tools/ci_shards.py verify-coverage
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
+          python3 -m unittest discover -s tools -p 'test_ci_test_inventory.py' -q
+          python3 -m unittest discover -s tools -p 'test_ci_l2_a_grouped_gate.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_impact.py' -q
           python3 -m unittest discover -s tools -p 'test_android_proxy_navigation.py' -q
           python3 -m unittest discover -s tools -p 'test_android_capture_diagnostic.py' -q
@@ -94,6 +96,10 @@ jobs:
           python3 tools/budget_check.py --self-test
           python3 tools/budget_check.py --config-only
           tools/formal_check.sh --static-only
+      - name: Install Rust toolchain for Cargo metadata (no compilation)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Verify declared integration target inventory (no compilation)
+        run: python3 tools/ci_test_inventory.py
 
   smoke:
     # Smaller Rust signal, parallel to Full CI; this is not a substitute for L0–L3.
@@ -378,6 +384,9 @@ jobs:
     env:
       NEXUS_CI_PR_MODE: ${{ needs.plan.outputs.selection_mode != 'full_backstop' && '1' || '0' }}
       NEXUS_CI_GROUP: ${{ matrix.group }}
+      # Default off. Only the explicit same-repository pilot PR's required L2-A shard can opt in.
+      NEXUS_CI_L2_A_GROUPED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'test/ci-l2-a-formal-optin' && matrix.group == 'l2-sim-a' && '1' || '0' }}
+      NEXUS_CI_L2_A_PR_HEAD: ${{ github.event.pull_request.head.sha }}
       NEXUS_CI_LOG: /tmp/nexus-ci-${{ matrix.group }}.log
       NEXUS_CI_TIMINGS: target/ci/timings-${{ matrix.group }}.jsonl
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -465,6 +474,15 @@ jobs:
           name: ci-timing-${{ matrix.group }}
           path: target/ci/timings-${{ matrix.group }}.jsonl
           if-no-files-found: ignore
+
+      - name: Upload explicit formal L2-A pilot receipt
+        if: always() && env.NEXUS_CI_L2_A_GROUPED == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-l2-a-formal-receipt
+          path: target/ci/l2-a-grouped-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload shard log on failure
         if: failure()

@@ -75,6 +75,11 @@ def selection(paths, event):
     # infer optional cases from a narrow filename list in that situation.
     if plan.compat:
         return True, list(ALL_CASES)
+    # Android-only Rust has no native CI test shard or reverse consumer.
+    # Host clippy does not compile target_os=android JNI, and new/shared
+    # modules cannot be assigned to one optional AOSP journey safely.
+    if any(path.startswith("crates/nexus-android/") for path in paths):
+        return True, list(ALL_CASES)
     run = bool(cases) or any(fnmatchcase(path, pat) for path in paths for pat in PRODUCT_PATHS)
     return run, cases if run else []
 

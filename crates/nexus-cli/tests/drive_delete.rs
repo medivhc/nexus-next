@@ -65,6 +65,15 @@ scenario! {
         assert_eq!(c["sync"]["state"], "pushed", "{c}");
         assert_eq!(w.cli("anchor", &["drive", "cat", "shared:/a.txt"]).await.stdout, "alpha");
 
+        // 在线但关闭存储服务并不是删除，保留上次确认的远端提交。
+        w.cli_ok("anchor", &["drive", "serve", "off"]).await;
+        let unavailable = w.cli_ok("laptop", &["drive", "sync", "shared"]).await;
+        assert_eq!(unavailable["state"], "offline", "{unavailable}");
+        assert_eq!(unavailable["remote"], c["commit"], "{unavailable}");
+        w.cli_ok("anchor", &["drive", "serve", "on"]).await;
+        let same = w.cli_ok("laptop", &["drive", "sync", "shared"]).await;
+        assert_eq!(same["state"], "same", "{same}");
+
         // 在存储设备上删掉：名册里没有了，内容读不到。
         let v = w.cli_ok("anchor", &["drive", "delete", "shared"]).await;
         assert_eq!(v["deleted"], "shared");
@@ -75,6 +84,10 @@ scenario! {
         let s = w.cli_ok("laptop", &["drive", "sync", "shared"]).await;
         assert_eq!(s["state"], "missing", "{s}");
         assert!(s["message"].as_str().unwrap().contains("已经没有工作区"), "{s}");
+        assert_eq!(s["head"], c["commit"], "{s}");
+        assert!(s["remote"].is_null(), "{s}");
+        let location = w.cli_ok("laptop", &["drive", "where", "shared:/a.txt"]).await;
+        assert_eq!(location["synced"], false, "{location}");
         let text = w.cli("laptop", &["drive", "sync", "shared"]).await;
         assert!(text.stdout.contains("存储设备上已经没有这个工作区"), "{}", text.stdout);
         // 本机副本照旧可读。
@@ -85,5 +98,62 @@ scenario! {
         assert_eq!(v["deleted"], "shared");
         assert!(names(&w.cli_ok("laptop", &["drive", "ls"]).await).is_empty());
         assert_eq!(w.cli("laptop", &["drive", "cat", "shared:/a.txt"]).await.code, 109);
+    },
+}
+
+scenario! {
+    name: missing_replica_does_not_hide_known_heads_or_confuse_unavailable_storage,
+    covers: "R259, R230",
+    nodes: ["laptop", "anchor", "desktop", "nas"],
+    real: yes,
+    run: |w: World| async move {
+        w.network("laptop", &["anchor", "desktop", "nas"]).await;
+        for device in ["anchor", "desktop", "nas"] {
+            w.cli_ok(device, &["drive", "serve", "on"]).await;
+        }
+        let created = w.cli_ok("laptop", &["drive", "create", "mixed"]).await;
+        assert_eq!(created["replicas"].as_array().map(Vec::len), Some(3), "{created}");
+        let dir = local_tree(&[("a.txt", b"alpha")]);
+        w.cli_ok("laptop", &["drive", "import", dir.path().to_str().unwrap(), "mixed:/"]).await;
+        let c = w.cli_ok("laptop", &["drive", "commit", "mixed", "-m", "first"]).await;
+        assert_eq!(c["sync"]["state"], "pushed", "{c}");
+        for device in ["anchor", "desktop", "nas"] {
+            assert_eq!(w.cli(device, &["drive", "cat", "mixed:/a.txt"]).await.stdout, "alpha");
+        }
+
+        // No confirmed head or missing registration: unavailable, not deleted.
+        w.take_offline("nas");
+        for device in ["anchor", "desktop"] {
+            w.cli_ok(device, &["drive", "serve", "off"]).await;
+        }
+        let unavailable = w.cli_ok("laptop", &["drive", "sync", "mixed"]).await;
+        assert_eq!(unavailable["state"], "offline", "{unavailable}");
+        assert_eq!(unavailable["remote"], c["commit"], "{unavailable}");
+
+        // One known head must take precedence over another reachable missing replica.
+        for device in ["anchor", "desktop"] {
+            w.cli_ok(device, &["drive", "serve", "on"]).await;
+        }
+        w.cli_ok("anchor", &["drive", "delete", "mixed"]).await;
+        let known = w.cli_ok("laptop", &["drive", "sync", "mixed"]).await;
+        assert_eq!(known["state"], "same", "{known}");
+        assert_eq!(known["remote"], c["commit"], "{known}");
+        assert_eq!(w.cli("anchor", &["drive", "ls", "mixed:/"]).await.code, 109);
+
+        // With no remaining known head, explicitly missing is distinct from
+        // the offline and non-serving observations. This says nothing about
+        // the inaccessible devices and never deletes the local copy.
+        w.cli_ok("desktop", &["drive", "serve", "off"]).await;
+        let v = w.cli_ok("laptop", &["drive", "replica", "ls", "mixed"]).await;
+        let states: std::collections::BTreeMap<_, _> = v["replicas"].as_array().unwrap().iter()
+            .map(|r| (r["device"].as_str().unwrap(), r["state"].as_str().unwrap())).collect();
+        assert_eq!(states, std::collections::BTreeMap::from([
+            ("anchor", "missing"), ("desktop", "not_serving"), ("nas", "offline")
+        ]), "{v}");
+        let missing = w.cli_ok("laptop", &["drive", "sync", "mixed"]).await;
+        assert_eq!(missing["state"], "missing", "{missing}");
+        assert_eq!(missing["head"], c["commit"], "{missing}");
+        assert!(missing["remote"].is_null(), "{missing}");
+        assert_eq!(w.cli("laptop", &["drive", "cat", "mixed:/a.txt"]).await.stdout, "alpha");
     },
 }
