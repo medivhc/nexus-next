@@ -1,0 +1,110 @@
+# Source-only owner diagnostic. Formal ci.yml and all required checks stay untouched.
+name: Owner scenarios same-job warm diagnostic (no gate credit)
+on:
+  push:
+    branches: [test/ci-scenarios-warm-20261229]
+    paths:
+      - '.github/workflows/ci-scenarios-warm.yml'
+      - 'tools/ci_scenarios_warm.py'
+permissions:
+  contents: read
+concurrency:
+  group: owner-ci-scenarios-warm-20261229
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/test/ci-scenarios-warm-20261229' && github.actor == 'medivhc' && github.triggering_actor == 'medivhc' && github.run_attempt == 1 && !github.event.forced && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact owner-only checkout before runner prep
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_ACTOR" = medivhc
+          test "$GITHUB_TRIGGERING_ACTOR" = medivhc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_WORKFLOW_REF" = 'medivhc/nexus-next/.github/workflows/ci-scenarios-warm.yml@refs/heads/test/ci-scenarios-warm-20261229'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA 8ef80f70aa88e695084603ca2c3e349f5404fec0"
+          test "$(git rev-parse 'HEAD^1^{tree}')" = e08bbf1d74ba98754eee28cd720b961ab862195a
+          test "$(git diff-tree --no-commit-id --diff-filter=A --name-only -r HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-scenarios-warm.yml tools/ci_scenarios_warm.py)"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ci-scenarios-warm.yml tools/ci_scenarios_warm.py)"
+          printf '%s  %s\n' fe6461e9213f9cfe9a154ba29b3a127b08d5d118cc686cdb1716f9fed5cdd358 tools/ci_scenarios_warm.py | sha256sum -c -
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Free disk space on disposable hosted runner (same as formal)
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get clean || true
+          df -h /
+      - name: Install FUSE (same as formal)
+        run: |
+          sudo apt-get install -y fuse3
+          sudo chmod 666 /dev/fuse
+          ls -l /dev/fuse "$(command -v fusermount3)"
+      - name: Install exact current formal Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Verify exact toolchain
+        run: |
+          set -euo pipefail
+          cargo_path="$(rustup which cargo)"
+          rustc_path="$(rustup which rustc)"
+          printf '%s  %s\n' 94932ba64f36893d35c9045b92e0e2412dd99f2d088af9398e5e44bbb347278b "$cargo_path" | sha256sum -c -
+          printf '%s  %s\n' f7e796f38a878f4be6f05a8cea03f77e5eee535c0a0746589d6f93d1a534526b "$rustc_path" | sha256sum -c -
+      - name: Cache cargo registry and git (restore only; same as formal)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Identify exact checkout and toolchain for target cache
+        id: target-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout="$(git rev-parse HEAD)"
+          identity="$( { rustc -vV; cargo -V; printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_INCREMENTAL"; sha256sum Cargo.lock; } | sha256sum | cut -d ' ' -f 1 )"
+          echo "key=ci-full-target-v2-${checkout}-${identity}" >> "$GITHUB_OUTPUT"
+      - name: Restore exact cargo target cache (never spoof baseline key)
+        uses: actions/cache/restore@v4
+        with:
+          path: target
+          key: ${{ steps.target-key.outputs.key }}
+      - name: Install compiler object cache
+        id: compiler-cache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Probe compiler cache before starting build
+        env:
+          CACHE_SETUP_OUTCOME: ${{ steps.compiler-cache.outcome }}
+        run: bash tools/ci_cache_preflight.sh
+      - name: Both complete original shards on one runner, actual independent tests
+        run: python3 -B tools/ci_scenarios_warm.py
+      - name: Actual compiler cache statistics
+        if: always()
+        run: sccache --show-stats || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: owner-scenarios-warm-receipt
+          path: ${{ runner.temp }}/scenarios-warm-receipt.json
+          retention-days: 3
+          if-no-files-found: warn
+
