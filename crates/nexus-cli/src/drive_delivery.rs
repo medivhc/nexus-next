@@ -1521,11 +1521,11 @@ mod tests {
                 server.tx.send(CtlResponse::PipeData(response)).await.unwrap();
                 if name=="stall" {
                     while let Some(input)=server.rx.recv().await {
-                        if matches!(input,Input::Cancel) {
+                        if matches!(&input,Input::Cancel) {
                             cancelled.store(true,std::sync::atomic::Ordering::SeqCst);
                             break;
                         }
-                        assert!(!matches!(input,Input::CloseStdin),"hedged attempt degraded to FIN");
+                        assert!(!matches!(&input,Input::CloseStdin),"hedged attempt degraded to FIN");
                     }
                 } else { let _=server.tx.send(CtlResponse::PipeEnd).await; }
             });
@@ -1541,7 +1541,7 @@ mod tests {
         let file=File {content:identity(expected),size:expected.len() as u64,exec:false};
         let serial=Source {kind:SourceKind::Http,locator:"nexus-http://home/serial/a.bin?q=1".into(),content:file.content};
         assert_eq!(attempt_source(&ctl,&file,&serial,None,&DeliveryHttp::Default,false).await.unwrap(),expected);
-        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".into(),"serial".into(),false)]);
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"serial".to_string(),false)]);
         let stall=Source {locator:"nexus-http://home/stall/a.bin?q=1".into(),..serial.clone()};
         let backup=Source {locator:"nexus-http://home/backup/a.bin?q=1".into(),..serial.clone()};
         let (tx,rx)=tokio::sync::watch::channel(0);
@@ -1550,7 +1550,7 @@ mod tests {
             attempt_source(&ctl,&file,&backup,None,&DeliveryHttp::Default,true),
             rx,Duration::from_millis(20))).await.unwrap().unwrap();
         assert_eq!(result,expected);
-        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".into(),"serial".into(),false),("home".into(),"stall".into(),true),("home".into(),"backup".into(),true)]);
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"serial".to_string(),false),("home".to_string(),"stall".to_string(),true),("home".to_string(),"backup".to_string(),true)]);
         tokio::time::timeout(Duration::from_secs(3),async {
             while !ctl.cancelled.load(std::sync::atomic::Ordering::SeqCst) {tokio::task::yield_now().await;}
         }).await.unwrap();
@@ -1564,7 +1564,7 @@ mod tests {
         let file=File {content:identity(expected),size:expected.len() as u64,exec:false};
         let source=Source {kind:SourceKind::Http,locator:"nexus-http://home/files/a.bin?q=1".into(),content:file.content};
         assert_eq!(attempt_source(&ctl,&file,&source,None,&DeliveryHttp::Default,true).await,Err(AttemptFailure::Rejected));
-        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".into(),"files".into(),true)]);
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"files".to_string(),true)]);
     }
 
     #[cfg(target_os = "linux")]
