@@ -1248,6 +1248,31 @@ pub(super) async fn private_download_with_source<C: Ctl, S: PrivateStreamSource>
             Err(e) => return Err(local(e)),
         }
         private_tree_state(&result, &desired, true)?;
+        // A lost registered-source receipt is recovered with a fresh admission.
+        // The existing verified content is not deleted or transferred again, but
+        // do not return a successful receipt under stale authority or scope.
+        if let (Some(source), Some(deadline)) = (source, deadline) {
+            let fresh: Vec<_> = desired.files.iter()
+                .map(|(rel, file)| (remote_path(&base, rel), file)).collect();
+            let requests: Vec<_> = fresh.iter().map(|(path, file)| PrivateSourceRequest {
+                job, path, commit: at, content: file.content, size: file.size,
+            }).collect();
+            if Instant::now() >= deadline {
+                return Err(invalid("文件下载授权已失效"));
+            }
+            tokio::time::timeout_at(deadline.into(), source.verify_before_publication(&requests))
+                .await.map_err(|_| invalid("文件下载授权已失效"))?
+                .map_err(|_| invalid("文件下载授权已失效"))?;
+            let _guard = source.publication_guard(&requests)
+                .map_err(|_| invalid("文件下载授权已失效"))?;
+            if Instant::now() >= deadline {
+                return Err(invalid("文件下载授权已失效"));
+            }
+            return Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
+                "files": desired.files.len(), "bytes": total, "path": result,
+                "reused_files": desired.files.len(), "reused_payload_bytes": total,
+                "materialized_payload_bytes": 0u64}));
+        }
         return Ok(serde_json::json!({"ok": true, "snapshot": at, "job": job,
             "files": desired.files.len(), "bytes": total, "path": result,
             "reused_files": desired.files.len(), "reused_payload_bytes": total,

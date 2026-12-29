@@ -122,6 +122,73 @@ public final class WorkspaceDownloadJobTest {
         check(restarted.snapshot().request.sameIdentity(confirmed));
         restarted.resume("net", own, r -> { throw new AssertionError("registered must not downgrade"); });
         check(queue.isEmpty() && restarted.snapshot().result.phase == WorkspaceDownloadJob.Phase.FAILED);
+        // The generic runner still cannot replay a registered task. Fresh
+        // confirmation must use exactly the durable request, not edited fields.
+        WorkspaceDownloadJob.Request retrySource = restarted.registeredRecoveryRequest("net", own);
+        check(retrySource.sameIdentity(confirmed));
+        for (WorkspaceDownloadJob.Request bad : new WorkspaceDownloadJob.Request[] {
+                new WorkspaceDownloadJob.Request("net", own, "demo:/different", COMMIT,
+                        confirmed.jobId, confirmed.mode, confirmed.sourceId, 1),
+                new WorkspaceDownloadJob.Request("net", own, confirmed.path, "f".repeat(64),
+                        confirmed.jobId, confirmed.mode, confirmed.sourceId, 1),
+                new WorkspaceDownloadJob.Request("net", own, confirmed.path, COMMIT,
+                        confirmed.jobId, confirmed.mode, "other-source", 1),
+                new WorkspaceDownloadJob.Request("other", other, confirmed.path, COMMIT,
+                        confirmed.jobId, confirmed.mode, confirmed.sourceId, 1),
+                new WorkspaceDownloadJob.Request("net", own, confirmed.path, COMMIT,
+                        java.util.UUID.randomUUID().toString(), confirmed.mode, confirmed.sourceId, 1)
+        }) {
+            int[] counts = {0, 0};
+            rejectRecovery(() -> restarted.startReconfirmedRegistered(recovery(bad, counts)));
+            check(counts[0] == 1 && counts[1] == 0 && queue.isEmpty());
+        }
+        reject(() -> new WorkspaceDownloadJob.Request("net", own, confirmed.path, COMMIT,
+                confirmed.jobId, confirmed.mode, confirmed.sourceId, 2));
+        Path durable = own.resolve("workspace-download.request");
+        byte[] valid = Files.readAllBytes(durable);
+        // Replacing the request with another valid task between preparation and
+        // confirmation must not silently retarget the old confirmation.
+        java.util.Properties changed = new java.util.Properties();
+        try (java.io.InputStream in = Files.newInputStream(durable)) { changed.load(in); }
+        changed.setProperty("job", java.util.UUID.randomUUID().toString());
+        try (java.io.OutputStream out = Files.newOutputStream(durable)) { changed.store(out, null); }
+        byte[] replacement = Files.readAllBytes(durable);
+        int[] retarget = {0, 0};
+        rejectRecovery(() -> restarted.startReconfirmedRegistered(recovery(retrySource, retarget)));
+        check(retarget[0] == 1 && retarget[1] == 0 && queue.isEmpty());
+        check(java.util.Arrays.equals(replacement, Files.readAllBytes(durable)));
+        Files.write(durable, valid);
+        restarted.restore("net", own);
+        Files.writeString(durable, "version=2\nmode=registered-source\n");
+        int[] staleCounts = {0, 0};
+        rejectRecovery(() -> restarted.startReconfirmedRegistered(recovery(retrySource, staleCounts)));
+        check(staleCounts[0] == 1 && staleCounts[1] == 0 && queue.isEmpty());
+        Files.write(durable, valid);
+        restarted.restore("net", own);
+        WorkspaceDownloadJob.Request fresh = restarted.registeredRecoveryRequest("net", own);
+        int[] counts = {0, 0};
+        restarted.startReconfirmedRegistered(recovery(fresh, counts));
+        check(restarted.snapshot().request.sameIdentity(confirmed));
+        check(queue.size() == 1 && counts[1] == 0);
+        queue.remove().run();
+        check(counts[0] == 1 && counts[1] == 1);
+        check(restarted.snapshot().result.phase == WorkspaceDownloadJob.Phase.SUCCEEDED);
+        check(restarted.snapshot().result.reusedPayloadBytes == 42);
+        int[] replay = {0, 0};
+        rejectRecovery(() -> restarted.startReconfirmedRegistered(recovery(fresh, replay)));
+        check(replay[0] == 1 && replay[1] == 0 && queue.isEmpty());
+        // Process death also loses a success receipt: only the request survives.
+        // It starts no jobs automatically; explicit fresh approval can recover.
+        WorkspaceDownloadJob afterSuccess = new WorkspaceDownloadJob(deferred);
+        afterSuccess.restore("net", own);
+        check(queue.isEmpty() && afterSuccess.snapshot().result.phase == WorkspaceDownloadJob.Phase.FAILED);
+        check(afterSuccess.snapshot().request.sameIdentity(confirmed));
+        int[] afterCounts = {0, 0};
+        afterSuccess.startReconfirmedRegistered(recovery(afterSuccess.registeredRecoveryRequest("net", own), afterCounts));
+        check(queue.size() == 1);
+        queue.remove().run();
+        check(afterCounts[0] == 1 && afterCounts[1] == 1);
+        check(afterSuccess.snapshot().result.phase == WorkspaceDownloadJob.Phase.SUCCEEDED);
         System.out.println("WorkspaceDownloadJobTest passed");
         } finally {
             Files.deleteIfExists(own.resolve("workspace-download.request"));
@@ -130,6 +197,27 @@ public final class WorkspaceDownloadJobTest {
             Files.delete(other);
             Files.delete(root);
         }
+    }
+
+    private static WorkspaceDownloadJob.ApprovedRegistered recovery(WorkspaceDownloadJob.Request expected, int[] counts) {
+        return new WorkspaceDownloadJob.ApprovedRegistered() {
+            @Override public WorkspaceDownloadJob.Request request() { return expected; }
+            @Override public void cancel() {}
+            @Override public void dispose() { counts[0]++; }
+            @Override public WorkspaceDownloadJob.Result run(WorkspaceDownloadJob.Request request) {
+                check(request.sameIdentity(expected));
+                counts[1]++;
+                return WorkspaceDownloadJob.Result.successWithPayload(1, 42, true, 42, true, 0);
+            }
+        };
+    }
+
+    private interface RecoveryAction { void run() throws Exception; }
+    private static void rejectRecovery(RecoveryAction action) throws Exception {
+        try {
+            action.run();
+            throw new AssertionError("unexpected recovery");
+        } catch (IllegalArgumentException | IllegalStateException | java.io.IOException expected) {}
     }
 
     private static void check(boolean value) {

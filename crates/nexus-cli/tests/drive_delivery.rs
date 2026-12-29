@@ -779,12 +779,61 @@ fn scoped_source_uses_native_manifest_and_private_publication() {
         assert_eq!(source.opens.get(), 1);
         assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old!");
         assert_eq!(fs::read(owner.join("content/z")).unwrap(), b"tail");
-        let revoked_after_publish = Source::new("resume", pin, "publish-denied");
-        let duplicate = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &revoked_after_publish).await;
-        assert_eq!(duplicate["ok"], true);
-        assert_eq!(source.opens.get(), 1);
+        // Recovery needs current authorization even when content was published
+        // already. Revocation must not delete the old content or make a body GET.
+        for mode in ["owner-denied", "publish-denied"] {
+            let revoked_after_publish = Source::new("resume", pin, mode);
+            let denied = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &revoked_after_publish).await;
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(revoked_after_publish.opens.get(), 0);
+            assert_eq!(revoked_after_publish.owner_checks.get(), 1);
+            assert_eq!(fs::read(owner.join("content/a")).unwrap(), b"old!");
+        }
+        let fresh = Source::new("resume", pin, "good");
+        let duplicate = download_private_from_source(&no_cat, dir.path(), "resume", "work:/", pin, &fresh).await;
+        assert_eq!(duplicate["ok"], true, "{duplicate}");
+        assert_eq!(duplicate["reused_payload_bytes"], 8);
         assert_eq!(duplicate["materialized_payload_bytes"], 0);
-        assert_eq!(revoked_after_publish.opens.get(), 0);
+        assert_eq!(fresh.opens.get(), 0);
+        assert_eq!(fresh.owner_checks.get(), 1);
+
+        // Exact single-file case used by Android HTTPS. A verified staged file
+        // after publication denial can be published with new authorization
+        // without a second source body; existing content can then be recovered.
+        let first = Source::new("one-file", pin, "publish-denied");
+        let denied = download_private_from_source(&no_cat, dir.path(), "one-file", "work:/a", pin, &first).await;
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_eq!(first.opens.get(), 1);
+        let one = dir.path().join("downloads/one-file");
+        assert_eq!(fs::read(one.join(".partial/a")).unwrap(), b"old!");
+        assert!(!one.join("content").exists());
+        let allowed = Source::new("one-file", pin, "good");
+        let recovered = download_private_from_source(&no_cat, dir.path(), "one-file", "work:/a", pin, &allowed).await;
+        assert_eq!(recovered["ok"], true, "{recovered}");
+        assert_eq!(recovered["reused_payload_bytes"], 4);
+        assert_eq!(recovered["materialized_payload_bytes"], 0);
+        assert_eq!(allowed.opens.get(), 0);
+        assert!(!one.join(".partial").exists());
+        let mut expired = Source::new("one-file", pin, "good");
+        expired.deadline = std::time::Instant::now();
+        let denied = download_private_from_source(&no_cat, dir.path(), "one-file", "work:/a", pin, &expired).await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(expired.opens.get(), 0);
+        assert_eq!(expired.owner_checks.get(), 0);
+        assert_eq!(fs::read(one.join("content/a")).unwrap(), b"old!");
+        let changed = Source::new("one-file", pin, "good");
+        let denied = download_private_from_source(&no_cat, dir.path(), "one-file", "work:/z", pin, &changed).await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(changed.opens.get(), 0);
+        assert_eq!(changed.owner_checks.get(), 0);
+        let fresh = Source::new("one-file", pin, "good");
+        let receipt = download_private_from_source(&no_cat, dir.path(), "one-file", "work:/a", pin, &fresh).await;
+        assert_eq!(receipt["ok"], true, "{receipt}");
+        assert_eq!(receipt["reused_payload_bytes"], 4);
+        assert_eq!(receipt["materialized_payload_bytes"], 0);
+        assert_eq!(fresh.opens.get(), 0);
+        assert_eq!(fresh.owner_checks.get(), 1);
+        assert_eq!(fs::read(one.join("content/a")).unwrap(), b"old!");
     });
 }
 
