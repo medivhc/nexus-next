@@ -159,6 +159,9 @@ pub struct PkarrPublisherBuilder {
     /// Taken from the endpoint in `into_address_lookup`.
     #[cfg(not(wasm_browser))]
     proxy_url: Option<Url>,
+    /// Endpoint-bound absence means direct; standalone builders keep system defaults.
+    #[cfg(not(wasm_browser))]
+    proxy_from_endpoint: bool,
 }
 
 impl PkarrPublisherBuilder {
@@ -173,6 +176,8 @@ impl PkarrPublisherBuilder {
             dns_resolver: None,
             #[cfg(not(wasm_browser))]
             proxy_url: None,
+            #[cfg(not(wasm_browser))]
+            proxy_from_endpoint: false,
         }
     }
 
@@ -232,11 +237,12 @@ impl PkarrPublisherBuilder {
         let pkarr_client = PkarrRelayClient::new(self.pkarr_relay);
 
         #[cfg(not(wasm_browser))]
-        let pkarr_client = PkarrRelayClient::with_proxy(
+        let pkarr_client = PkarrRelayClient::with_proxy_policy(
             self.pkarr_relay,
             tls_config,
             self.dns_resolver.unwrap_or_default(),
             self.proxy_url,
+            self.proxy_from_endpoint,
         );
 
         PkarrPublisher::new(
@@ -261,6 +267,7 @@ impl AddressLookupBuilder for PkarrPublisherBuilder {
         #[cfg(not(wasm_browser))]
         {
             self.proxy_url = endpoint.proxy_url().cloned();
+            self.proxy_from_endpoint = true;
         }
         let tls_config = endpoint.tls_config().clone();
         Ok(self.build(endpoint.secret_key().clone(), tls_config))
@@ -458,6 +465,9 @@ pub struct PkarrResolverBuilder {
     /// Taken from the endpoint in `into_address_lookup`.
     #[cfg(not(wasm_browser))]
     proxy_url: Option<Url>,
+    /// Endpoint-bound absence means direct; standalone builders keep system defaults.
+    #[cfg(not(wasm_browser))]
+    proxy_from_endpoint: bool,
 }
 
 impl PkarrResolverBuilder {
@@ -474,11 +484,12 @@ impl PkarrResolverBuilder {
         let pkarr_client = PkarrRelayClient::new(self.pkarr_relay);
 
         #[cfg(not(wasm_browser))]
-        let pkarr_client = PkarrRelayClient::with_proxy(
+        let pkarr_client = PkarrRelayClient::with_proxy_policy(
             self.pkarr_relay,
             tls_config,
             self.dns_resolver.unwrap_or_default(),
             self.proxy_url,
+            self.proxy_from_endpoint,
         );
 
         PkarrResolver { pkarr_client }
@@ -497,6 +508,7 @@ impl AddressLookupBuilder for PkarrResolverBuilder {
         #[cfg(not(wasm_browser))]
         {
             self.proxy_url = endpoint.proxy_url().cloned();
+            self.proxy_from_endpoint = true;
         }
         let tls_config = endpoint.tls_config().clone();
         Ok(self.build(tls_config))
@@ -531,6 +543,8 @@ impl PkarrResolver {
             dns_resolver: None,
             #[cfg(not(wasm_browser))]
             proxy_url: None,
+            #[cfg(not(wasm_browser))]
+            proxy_from_endpoint: false,
         }
     }
 
@@ -626,11 +640,12 @@ impl PkarrRelayClient {
         pkarr_relay_url: Url,
         endpoint: &Endpoint,
     ) -> Result<Self, crate::endpoint::EndpointError> {
-        Ok(Self::with_proxy(
+        Ok(Self::with_proxy_policy(
             pkarr_relay_url,
             endpoint.tls_config().clone(),
             endpoint.dns_resolver()?.clone(),
             endpoint.proxy_url().cloned(),
+            true,
         ))
     }
 
@@ -642,7 +657,24 @@ impl PkarrRelayClient {
         dns_resolver: DnsResolver,
         proxy_url: Option<Url>,
     ) -> Self {
+        Self::with_proxy_policy(pkarr_relay_url, tls_config, dns_resolver, proxy_url, false)
+    }
+
+    #[cfg(not(wasm_browser))]
+    fn with_proxy_policy(
+        pkarr_relay_url: Url,
+        tls_config: rustls::ClientConfig,
+        dns_resolver: DnsResolver,
+        proxy_url: Option<Url>,
+        proxy_from_endpoint: bool,
+    ) -> Self {
         let mut builder = reqwest_client_builder(tls_config, dns_resolver);
+        // When the caller supplied an endpoint, its proxy policy is authoritative:
+        // no configured proxy means direct, never reqwest's ambient system proxy.
+        // Standalone clients/builders keep their existing reqwest defaults.
+        if proxy_from_endpoint {
+            builder = builder.no_proxy();
+        }
         if let Some(proxy_url) = proxy_url {
             match reqwest::Proxy::all(proxy_url.clone()) {
                 Ok(proxy) => builder = builder.proxy(proxy),
