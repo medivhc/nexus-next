@@ -1234,7 +1234,7 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 四层判定（R150，见 `nexus_net_core::app_route`）：
     /// 1. `.internal` 与全局拒绝/出口策略；2. 应用交叉规则；3. 整应用动作（受管 `app_routes`，没有时是本机按应用出口 R112）；
     /// 4. 其余全局规则与默认出站。归属不明且有应用规则时 fail-closed；只有平台已验证的 legacy 出口
-    /// 且不存在可能匹配目标的交叉规则、没有受管整应用配置时，才能保留该出口。
+    ///    且不存在可能匹配目标的交叉规则、没有受管整应用配置时，才能保留该出口。
     pub(crate) fn managed_route_layer(&self, target: &Target, routing: &TunRouting) -> app_route::Layered {
         let decision = self.decide_route(target);
         if app_route::global_is_hard(&decision) {
