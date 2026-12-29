@@ -355,6 +355,35 @@ async fn workspace<C: Ctl>(ctl: &C, locator: &str, size: u64) -> Result<Vec<u8>,
     }
 }
 
+// Diagnostic build only: numeric, body-byte counters, no names, URLs or payloads.
+#[cfg(target_os = "linux")]
+struct AttemptProbe {
+    file_no: usize,
+    source_no: usize,
+    size: u64,
+    started: Instant,
+    start_us: u128,
+    first_data_us: std::cell::Cell<Option<u128>>,
+    last_data_us: std::cell::Cell<Option<u128>>,
+    bytes: std::cell::Cell<usize>,
+    outcome: std::cell::Cell<&'static str>,
+}
+#[cfg(target_os = "linux")]
+tokio::task_local! { static ATTEMPT_PROBE: AttemptProbe; }
+#[cfg(target_os = "linux")]
+impl Drop for AttemptProbe {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let row = serde_json::json!({
+            "file_no":self.file_no,"source_no":self.source_no,"expected_bytes":self.size,
+            "start_us":self.start_us,"data_bytes":self.bytes.get(),"first_data_us":self.first_data_us.get(),
+            "last_data_us":self.last_data_us.get(),"end_us":self.started.elapsed().as_micros(),
+            "outcome":self.outcome.get(),
+        });
+        let _ = writeln!(std::io::stderr().lock(), "NX_DELIVERY_ATTEMPT {row}");
+    }
+}
+
 // Only the delivery HTTP client uses this cancellation guard. A losing race
 // must also shut down the Hyper connection driver (not just drop its body).
 #[cfg(target_os = "linux")]
@@ -381,7 +410,7 @@ async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin 
     let _abort = AbortDriver(driver.abort_handle());
     let resp = sender.send_request(request).await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    if progress.is_none() {
+    if progress.is_none() && ATTEMPT_PROBE.try_with(|_| ()).is_err() {
         // Preserve the default sequential and alternate HTTP collector.
         let collected = Limited::new(resp.into_body(), max).collect().await.map_err(|e| e.to_string())?;
         return if status == 200 { Ok(collected.to_bytes().to_vec()) } else { Err(format!("HTTP {status}")) };
@@ -395,6 +424,12 @@ async fn delivery_http1<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin 
         if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
             if !data.is_empty() {
                 bytes.extend_from_slice(&data);
+                let _ = ATTEMPT_PROBE.try_with(|p| {
+                    let elapsed = p.started.elapsed().as_micros();
+                    if p.first_data_us.get().is_none() { p.first_data_us.set(Some(elapsed)); }
+                    p.last_data_us.set(Some(elapsed));
+                    p.bytes.set(bytes.len());
+                });
                 if let Some(progress) = progress {
                     progress.send_replace(bytes.len());
                 }
@@ -667,6 +702,29 @@ async fn attempt_source<C: Ctl>(
 }
 
 #[cfg(target_os = "linux")]
+async fn traced_attempt<C:Ctl>(ctl:&C,file:&File,source:&Source,
+    progress:Option<&tokio::sync::watch::Sender<usize>>,http_mode:&DeliveryHttp,hedged:bool,
+    file_no:usize,source_no:usize)->Result<Vec<u8>,AttemptFailure> {
+    let attempt=attempt_source(ctl,file,source,progress,http_mode,hedged);
+    if source.kind == SourceKind::Http && std::env::var_os("NEXUS_DIAG_DELIVERY_ATTEMPTS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        static PROBE_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let origin=PROBE_ORIGIN.get_or_init(Instant::now);
+        let started=Instant::now();
+        let probe=AttemptProbe {file_no,source_no,size:file.size,started,start_us:started.duration_since(*origin).as_micros(),
+            first_data_us:std::cell::Cell::new(None),last_data_us:std::cell::Cell::new(None),
+            bytes:std::cell::Cell::new(0),outcome:std::cell::Cell::new("dropped")};
+        ATTEMPT_PROBE.scope(probe,async {
+            let result=attempt.await;
+            ATTEMPT_PROBE.with(|p|p.outcome.set(match result {
+                Ok(_)=>"verified",Err(AttemptFailure::Timeout)=>"timeout",Err(AttemptFailure::Transport)=>"transport",
+                Err(AttemptFailure::Integrity)=>"integrity",Err(AttemptFailure::Rejected)=>"rejected",
+            }));
+            result
+        }).await
+    } else {attempt.await}
+}
+
+#[cfg(target_os = "linux")]
 fn source_failure(index: usize, source: &Source, failure: AttemptFailure) -> String {
     let kind = if source.kind == SourceKind::Http { "HTTP" } else { "Workspace" };
     format!("#{} {kind}: {}", index + 1, failure.label())
@@ -767,7 +825,7 @@ async fn deliver_with_http<C: Ctl>(
     }
     let mut transferred_bytes = 0;
     let mut transferred = Vec::new();
-    for file_plan in plan.files {
+    for (file_no,file_plan) in plan.files.into_iter().enumerate() {
         let file = &desired.files[&file_plan.path];
         let mut accepted = None;
         let mut failures = Vec::new();
@@ -780,8 +838,8 @@ async fn deliver_with_http<C: Ctl>(
             if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
                 let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
                 match hedge_two(
-                    attempt_source(ctl, file, source, Some(&progress_tx), http_mode,true),
-                    attempt_source(ctl, file, second, None, http_mode,true),
+                    traced_attempt(ctl,file,source,Some(&progress_tx),http_mode,true,file_no,index),
+                    traced_attempt(ctl,file,second,None,http_mode,true,file_no,index+1),
                     progress_rx, HTTP_HEDGE_IDLE,
                 ).await {
                     Ok(bytes) => {
@@ -795,7 +853,7 @@ async fn deliver_with_http<C: Ctl>(
                 }
                 index += 2;
             } else {
-                match attempt_source(ctl, file, source, None, http_mode,false).await {
+                match traced_attempt(ctl,file,source,None,http_mode,false,file_no,index).await {
                     Ok(bytes) => {
                         accepted = Some(bytes);
                         break;
