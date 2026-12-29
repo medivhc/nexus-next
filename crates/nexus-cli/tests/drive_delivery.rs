@@ -132,6 +132,176 @@ fn pinned_directory_delivery() {
 
 
 #[test]
+fn bounded_parallel_http_directory_delivery_and_failed_fallback_is_atomic() {
+    use nexus_cli::{Captured, Ctl};
+    use nexus_runtime::CtlClient;
+    use nexus_wire::{CtlRequest, DriveRequest};
+    use std::{io, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+    use tokio::sync::{Barrier, oneshot};
+
+    struct FaultCtl<'a> {
+        inner: &'a nexus_cli::UnixCtl,
+        blocked: AtomicUsize,
+    }
+    impl Ctl for FaultCtl<'_> {
+        async fn open(&self, req: CtlRequest) -> io::Result<CtlClient> {
+            if let CtlRequest::Drive(DriveRequest::Cat { path, .. }) = &req {
+                if path == "work:/c" {
+                    self.blocked.fetch_add(1, Ordering::SeqCst);
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "injected CAS failure"));
+                }
+            }
+            self.inner.open(req).await
+        }
+    }
+
+    async fn serve(body: Vec<u8>, corrupt_c: bool)
+        -> (std::net::SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<(Vec<String>, usize)>)
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let body = Arc::new(body);
+            let gate = Arc::new(Barrier::new(2));
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut handlers = tokio::task::JoinSet::new();
+            let mut count = 0;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let index = count;
+                        count += 1;
+                        assert!(count <= 3, "unexpected extra HTTP request");
+                        let (body, gate, active, peak) =
+                            (Arc::clone(&body), Arc::clone(&gate), Arc::clone(&active), Arc::clone(&peak));
+                        handlers.spawn(async move {
+                            let mut stream = BufReader::new(stream);
+                            let mut line = String::new();
+                            stream.read_line(&mut line).await.unwrap();
+                            let route = line.split_whitespace().nth(1).unwrap().to_owned();
+                            while !line.is_empty() && line != "\r\n" {
+                                line.clear();
+                                stream.read_line(&mut line).await.unwrap();
+                            }
+                            let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(n, Ordering::SeqCst);
+                            if index < 2 {
+                                // Both first requests must reach the server before either
+                                // gets a body. Keep the observation window long enough to
+                                // catch a forbidden third 512 KiB request in a 1 MiB batch.
+                                tokio::time::timeout(Duration::from_secs(5), gate.wait()).await.unwrap();
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            let mut bytes = (*body).clone();
+                            if corrupt_c && route == "/c" { bytes[0] ^= 1; }
+                            let mut stream = stream.into_inner();
+                            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+                            stream.write_all(&bytes).await.unwrap();
+                            route
+                        });
+                    }
+                }
+            }
+            let mut routes = Vec::new();
+            while let Some(r) = handlers.join_next().await { routes.push(r.unwrap()); }
+            routes.sort();
+            (routes, peak.load(Ordering::SeqCst))
+        });
+        (endpoint, stop_tx, task)
+    }
+
+    run_real(&["laptop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let fail_dest = dir.path().join("failed");
+        let sources = dir.path().join("sources.json");
+        let out = dest.to_str().unwrap();
+        let fail_out = fail_dest.to_str().unwrap();
+        let src = sources.to_str().unwrap();
+        w.cli_ok("laptop", &["drive", "create", "work"]).await;
+        w.cli_ok("laptop", &["drive", "mkdir", "work:/empty"]).await;
+        for path in ["work:/a", "work:/b", "work:/c", "work:/d"] {
+            assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", path, "--exec"], b"old").await.code, 0);
+        }
+        assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", "work:/keep"], b"keep").await.code, 0);
+        let v1 = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v1"]).await;
+        let pin1 = v1["commit"].as_str().unwrap();
+        for target in [out, fail_out] {
+            w.cli_ok("laptop", &["drive", "deliver", "work:/", target, "--at", pin1]).await;
+        }
+        let body = nexus_testkit::pseudo_random(512 * 1024, 73);
+        for path in ["work:/a", "work:/b", "work:/c", "work:/d"] {
+            assert_eq!(w.cli_with_stdin("laptop", &["drive", "put", path, "--exec"], &body).await.code, 0);
+        }
+        let v2 = w.cli_ok("laptop", &["drive", "commit", "work", "-m", "v2"]).await;
+        let pin2 = v2["commit"].as_str().unwrap();
+        let old = content(&w, pin1, "work:/a").await;
+        let new = content(&w, pin2, "work:/a").await;
+        let before = w.cli_ok("laptop", &["drive", "log", "work"]).await;
+        for (target, extra) in [
+            (dir.path().join("missing-budget"), vec!["--jobs", "3"]),
+            (dir.path().join("hedge-mix"), vec!["--jobs", "3", "--parallel-body-budget-mib", "1", "--race"]),
+        ] {
+            let mut args = vec!["drive", "deliver", "work:/", target.to_str().unwrap(), "--at", pin2];
+            args.extend(extra);
+            assert_ne!(w.cli("laptop", &args).await.code, 0);
+            assert!(!target.exists());
+        }
+
+        for (corrupt, target) in [(false, out), (true, fail_out)] {
+            let (endpoint, stop, task) = serve(body.clone(), corrupt).await;
+            let http = |route: &str, hash: &str| json!({"kind": "http", "locator": format!("http://{endpoint}/{route}"), "content":hash});
+            write_sources(&sources, json!({
+                "a": [http("wrong-identity", &old), http("a", &new)],
+                "b": [http("b", &new)],
+                "c": [http("c", &new)],
+                "d": [{"kind":"workspace","locator":format!("work:/d@{pin2}"),"content":&new}, http("must-not-reach", &new)]
+            }));
+            let args = ["drive", "deliver", "work:/", target, "--at", pin2, "--from", pin1,
+                "--sources", src, "--jobs", "3", "--parallel-body-budget-mib", "1", "--json"];
+            if corrupt {
+                let inner = nexus_cli::UnixCtl::new(&w.data_dir("laptop"), None);
+                let ctl = FaultCtl { inner: &inner, blocked: AtomicUsize::new(0) };
+                let mut sink = Captured::default();
+                let cli = nexus_cli::parse(args, &mut sink).unwrap();
+                let mut stdin = tokio::io::empty();
+                assert_ne!(nexus_cli::run_client(&cli.cmd, &ctl, &mut stdin, &mut sink).await, 0);
+                assert_eq!(ctl.blocked.load(Ordering::SeqCst), 1);
+                assert!(String::from_utf8_lossy(&sink.stderr).contains("integrity"));
+                for name in ["a", "b", "c", "d"] {
+                    assert_eq!(fs::read(fail_dest.join(name)).unwrap(), b"old");
+                }
+                assert!(fail_dest.join("empty").is_dir());
+                assert_eq!(fs::read(fail_dest.join("keep")).unwrap(), b"keep");
+            } else {
+                let report = w.cli_ok("laptop", &args[..args.len()-1]).await;
+                assert_eq!(report["snapshot"], pin2);
+                assert_eq!(report["transferred"], json!(["a","b","c","d"]));
+                assert_eq!(report["reused"], json!(["keep"]));
+                assert_eq!(report["transferred_bytes"], 4 * body.len());
+                for name in ["a", "b", "c", "d"] {
+                    assert_eq!(fs::read(dest.join(name)).unwrap(), body);
+                    assert_ne!(fs::metadata(dest.join(name)).unwrap().permissions().mode() & 0o111, 0);
+                }
+                assert!(dest.join("empty").is_dir());
+                assert_eq!(fs::read(dest.join("keep")).unwrap(), b"keep");
+            }
+            stop.send(()).unwrap();
+            let (routes, peak) = task.await.unwrap();
+            assert_eq!(routes, ["a", "b", "c"].map(|s| format!("/{s}")));
+            assert_eq!(peak, 2, "two concurrently pending HTTP bodies; third must not enter first batch");
+        }
+        assert_eq!(w.cli_ok("laptop", &["drive", "log", "work"]).await, before);
+        assert!(!fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".nexus-deliver-")));
+    });
+}
+
+#[test]
 fn renamed_directory_content_reuses_verified_baseline_across_nodes() {
     run_real(&["laptop", "anchor", "desktop"], env!("CARGO_BIN_EXE_nexus"), |w| async move {
         let dir = tempfile::tempdir().unwrap();
