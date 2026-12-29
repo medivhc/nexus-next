@@ -1071,6 +1071,8 @@ pub enum DriveRequest {
     ReplicaRemove { ws: String, device: String, force: bool },
     /// 本机作为存储设备时，马上和其他存储设备对齐登记在这里的工作区（R232；平时定时进行）。
     Reconcile,
+    /// Owner network metadata plus legacy local listing; Agent stays local-only.
+    ListNet,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1101,6 +1103,8 @@ pub enum DriveResponse {
     Replicas(DriveReplicas),
     /// 存储设备之间对齐的结果（R232）。
     Reconciled(Vec<DriveReconcile>),
+    /// Read-only observed network metadata; not an inventory or replica proof.
+    NetWorkspaces(NetWorkspaceReport),
 }
 
 /// 一次只读的远端工作区发现。每台设备分别保留状态，绝不把未回应当成空目录。
@@ -1124,6 +1128,50 @@ pub enum DriveDiscoveryState {
 pub struct DriveDiscoveryWorkspace {
     pub name: String,
     pub head: Option<String>,
+}
+
+/// R414 owner-only network metadata. Local rows retain the original List schema.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetWorkspaceReport {
+    pub local: Vec<WorkspaceInfo>,
+    pub workspaces: Vec<NetWorkspaceInfo>,
+    pub peers: Vec<NetWorkspacePeer>,
+    pub roster_version: Option<u64>,
+    pub state: NetWorkspaceViewState,
+    pub omitted_peers: u32,
+    pub omitted_local: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetWorkspaceViewState { Complete, Partial, NotJoined, RosterChanged }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetWorkspaceInfo {
+    pub name: String,
+    /// Per-device observations, never an inferred global latest commit.
+    pub holders: Vec<NetWorkspaceHolder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetWorkspaceHolder {
+    pub device: String,
+    pub local: bool,
+    /// Device-wide storage enabled flag; not proof this workspace has all CAS data.
+    pub serving: bool,
+    pub head: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetWorkspacePeerState { Observed, Unreachable, Error, BudgetExceeded, InventoryLimit }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetWorkspacePeer {
+    pub device: String,
+    pub state: NetWorkspacePeerState,
+    /// Only present for an actually accepted DriveInfo response.
+    pub serving: Option<bool>,
 }
 
 /// 一个工作区的副本（R230）。
@@ -2872,6 +2920,20 @@ impl FrameDecoder {
 
 #[cfg(test)]
 mod tests {
+    /// covers: R414
+    #[test]
+    fn drive_list_net_local_wire_append_only() {
+        assert_eq!(postcard::to_allocvec(&super::DriveRequest::List).unwrap(),vec![5]);
+        assert_eq!(postcard::to_allocvec(&super::DriveRequest::ListNet).unwrap(),vec![27]);
+        assert_eq!(postcard::to_allocvec(&super::DriveResponse::Workspaces(vec![])).unwrap(),vec![1,0]);
+        let report=super::NetWorkspaceReport {local:vec![],workspaces:vec![],peers:vec![],roster_version:None,
+            state:super::NetWorkspaceViewState::NotJoined,omitted_peers:0,omitted_local:0};
+        let r=super::DriveResponse::NetWorkspaces(report);
+        let bytes=postcard::to_allocvec(&r).unwrap();
+        assert_eq!(bytes[0],21);
+        assert_eq!(postcard::from_bytes::<super::DriveResponse>(&bytes).unwrap(),r);
+    }
+
     use super::*;
     use nexus_core_proto::{NodeId, Timestamp};
 

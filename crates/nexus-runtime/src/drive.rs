@@ -4,6 +4,7 @@
 //! 目录树的根；写入只是产生新的对象和新的根（写时复制），旧的根不受影响。
 
 use crate::{err, internal, load, save, CtlServer, Node};
+use nexus_core_proto::roster::Roster;
 use nexus_drive_core::chunk::Chunker;
 use nexus_drive_core::path::{valid_workspace, DrivePath};
 use nexus_drive_core::tree::{self, ChangeKind, DriveError, Entry, Rebase, Store};
@@ -15,6 +16,7 @@ use nexus_sys::System;
 use nexus_wire::{
     AgentCredential, CtlResponse, DriveChange, DriveCommitInfo, DriveEntryInfo, DriveRequest, DriveResponse, DriveSyncReport, DriveWhere,
     DriveDiscoveryNode, DriveDiscoveryState, DriveDiscoveryWorkspace, ErrorCode, Input, Request, Response, WireError, WorkspaceInfo,    DriveAgentChanges,
+    NetWorkspaceReport, NetWorkspaceInfo, NetWorkspaceHolder, NetWorkspacePeer, NetWorkspacePeerState, NetWorkspaceViewState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,6 +61,9 @@ pub(crate) struct Recording {
 const BATCH: usize = 8192;
 /// 问一台设备是不是存储设备的时限。
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const NET_LIST_MAX_PEERS: usize = 64;
+const NET_LIST_PEER_WORKSPACES: usize = 512;
+const NET_LIST_MAX_HOLDERS: usize = 2048;
 
 /// 提交号前缀至少这么长。
 const MIN_PREFIX: usize = 8;
@@ -186,6 +191,7 @@ impl<T: Transport, S: System> Node<T, S> {
             DriveRequest::Put { path, exec } => self.drive_put(&path, exec, agent.as_ref(), &mut server).await,
             DriveRequest::Create { ws, replicas } => self.drive_create(&ws, replicas).await,
             DriveRequest::List => self.drive_list(agent.as_ref()),
+            DriveRequest::ListNet => self.drive_list_net(agent.as_ref()).await,
             DriveRequest::Discover => self.drive_discover().await,
             DriveRequest::Serve { on } => self.drive_serve(on),
             DriveRequest::Sync { ws } => self.drive_sync(&ws).await.map(DriveResponse::Synced),
@@ -431,6 +437,64 @@ impl<T: Transport, S: System> Node<T, S> {
             })).await);
         }
         Ok(DriveResponse::Discovered(nodes))
+    }
+
+    /// R414: owner network metadata. An Agent invoking the new request must
+    /// receive precisely its old grant-filtered local List, never a Device
+    /// principal fan-out (that would expose ungranted remote metadata).
+    async fn drive_list_net(&self, agent: Option<&AgentCredential>) -> Result<DriveResponse, WireError> {
+        if agent.is_some() { return self.drive_list(agent); }
+        let local=match self.drive_list(None)? {
+            DriveResponse::Workspaces(rows)=>rows,
+            _=>return Err(internal("本机工作区列表回应异常")),
+        };
+        let mut me=self.my_name().unwrap_or_else(|_|self.configured_name.clone());
+        let serving=self.drive_state.borrow().serving;
+        let before=self.roster();
+        let mut answers=BTreeMap::new();
+        let mut omitted_peers=0;
+        if let Some(roster)=before.as_ref() {
+            use futures_util::StreamExt;
+            let mut others=roster.devices.iter().filter(|d|d.node_id!=self.me()).cloned().collect::<Vec<_>>();
+            others.sort_by(|a,b|a.name.cmp(&b.name));
+            omitted_peers=others.len().saturating_sub(NET_LIST_MAX_PEERS).min(u32::MAX as usize) as u32;
+            others.truncate(NET_LIST_MAX_PEERS);
+            for d in &others {answers.insert(d.name.clone(),NetObservation::unknown(NetWorkspacePeerState::BudgetExceeded));}
+            // A single deadline covers the entire snapshot of peers, not N
+            // sequential timeouts. At most 8 RPCs in flight. Unstarted or
+            // unfinished observations remain explicitly unknown.
+            let deadline=tokio::time::Instant::now()+PROBE_TIMEOUT;
+            let pending=futures_util::stream::iter(others).map(|d|async move {
+                let result=match tokio::time::timeout(PROBE_TIMEOUT,self.request(&d,Request::DriveInfo,None)).await {
+                    Ok(Ok((Response::DriveInfo {serving,workspaces},_)))=>validate_net_observation(serving,workspaces),
+                    Ok(Ok(_))=>NetObservation::unknown(NetWorkspacePeerState::Error),
+                    Ok(Err(_))=>NetObservation::unknown(NetWorkspacePeerState::Unreachable),
+                    Err(_)=>NetObservation::unknown(NetWorkspacePeerState::Unreachable),
+                };
+                (d.name,result)
+            }).buffer_unordered(8);
+            tokio::pin!(pending);
+            while let Ok(Some((name,observation)))=tokio::time::timeout_at(deadline,pending.next()).await {
+                answers.insert(name,observation);
+            }
+        }
+        let after=self.roster();
+        if before!=after {me=self.my_name().unwrap_or_else(|_|self.configured_name.clone());}
+        let current_peers=after.as_ref().map_or(0,|roster|roster.devices.iter().filter(|d|d.node_id!=self.me()).count().min(u32::MAX as usize) as u32);
+        let mut report=finish_net_workspaces(me,serving,local,before.as_ref(),after.as_ref(),answers,omitted_peers,current_peers);
+        // Local List remains exact. If it plus metadata would exceed the
+        // control frame, omit network inventory explicitly, rather than lose
+        // the whole response or falsely call an incomplete view complete.
+        if nexus_wire::encode(&CtlResponse::Drive(DriveResponse::NetWorkspaces(report.clone()))).is_err() {
+            report.omitted_local=report.local.len().min(u32::MAX as usize) as u32;
+            report.omitted_peers=current_peers;
+            report.workspaces.clear();report.peers.clear();
+            if report.state==NetWorkspaceViewState::Complete {report.state=NetWorkspaceViewState::Partial;}
+            if nexus_wire::encode(&CtlResponse::Drive(DriveResponse::NetWorkspaces(report.clone()))).is_err() {
+                return Err(err(ErrorCode::InvalidInput,"工作区列表超出控制通道帧上限"));
+            }
+        }
+        Ok(DriveResponse::NetWorkspaces(report))
     }
 
     /// 在提交历史里按前缀找提交（从头沿父提交往回走）。
@@ -848,7 +912,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(err(ErrorCode::Denied, "agent 不能执行管理操作"))
             }
             DriveRequest::Replicas { ws } => self.drive_agent_may(agent, ws, false).await,
-            DriveRequest::List => Ok(()),
+            DriveRequest::List | DriveRequest::ListNet => Ok(()),
             DriveRequest::Ls { path, .. } | DriveRequest::Cat { path, .. } | DriveRequest::Where { path } => {
                 self.drive_agent_may(agent, &ws_of(path), false).await
             }
@@ -1487,5 +1551,160 @@ fn report(state: &str, head: Option<Hash>, remote: Option<Hash>, message: &str) 
         head: head.map(|h| h.to_string()),
         remote: remote.map(|h| h.to_string()),
         message: message.into(),
+    }
+}
+
+#[derive(Debug)]
+struct NetObservation {
+    state: NetWorkspacePeerState,
+    serving: Option<bool>,
+    workspaces: Vec<(String,Option<[u8;32]>)>,
+}
+impl NetObservation {
+    fn unknown(state:NetWorkspacePeerState)->Self {Self {state,serving:None,workspaces:vec![]}}
+}
+
+fn validate_net_observation(serving:bool,workspaces:Vec<(String,Option<[u8;32]>)>)->NetObservation {
+    if workspaces.len()>NET_LIST_PEER_WORKSPACES {return NetObservation::unknown(NetWorkspacePeerState::InventoryLimit);}
+    let mut names=std::collections::BTreeSet::new();
+    // Reject the whole ambiguous response (the same rule as Discover).
+    if workspaces.iter().any(|(name,_)|!valid_workspace(name)||!names.insert(name.clone())) {
+        return NetObservation::unknown(NetWorkspacePeerState::Error);
+    }
+    NetObservation {state:NetWorkspacePeerState::Observed,serving:Some(serving),workspaces}
+}
+
+fn finish_net_workspaces(
+    me:String,serving:bool,local:Vec<WorkspaceInfo>,before:Option<&Roster>,after:Option<&Roster>,
+    mut answers:BTreeMap<String,NetObservation>,mut omitted_peers:u32,current_peers:u32,
+)->NetWorkspaceReport {
+    let mut state=if before!=after {
+        // The authorization/identity snapshot changed while awaiting RPCs.
+        // Do not expose names or heads learned under the old roster.
+        answers.clear();omitted_peers=current_peers;
+        NetWorkspaceViewState::RosterChanged
+    } else if before.is_none() {
+        answers.clear();omitted_peers=0;
+        NetWorkspaceViewState::NotJoined
+    } else {NetWorkspaceViewState::Complete};
+    let omitted_local=local.len().saturating_sub(NET_LIST_MAX_HOLDERS).min(u32::MAX as usize) as u32;
+    let mut holders=0;
+    let mut all:BTreeMap<String,Vec<NetWorkspaceHolder>>=BTreeMap::new();
+    for w in local.iter().take(NET_LIST_MAX_HOLDERS) {
+        all.entry(w.name.clone()).or_default().push(NetWorkspaceHolder {
+            device:me.clone(),local:true,serving,head:w.head.clone(),
+        });
+        holders+=1;
+    }
+    let mut peers=Vec::new();
+    for (device,mut observation) in answers {
+        if holders+observation.workspaces.len()>NET_LIST_MAX_HOLDERS {
+            observation=NetObservation::unknown(NetWorkspacePeerState::InventoryLimit);
+        }
+        if let Some(serving)=observation.serving {
+            for (name,head) in observation.workspaces {
+                all.entry(name).or_default().push(NetWorkspaceHolder {
+                    device:device.clone(),local:false,serving,head:head.map(|h|Hash(h).to_string()),
+                });
+                holders+=1;
+            }
+        }
+        peers.push(NetWorkspacePeer {device,state:observation.state,serving:observation.serving});
+    }
+    if state==NetWorkspaceViewState::Complete &&
+        (omitted_peers>0||omitted_local>0||peers.iter().any(|p|p.state!=NetWorkspacePeerState::Observed)) {
+        state=NetWorkspaceViewState::Partial;
+    }
+    NetWorkspaceReport {local,workspaces:all.into_iter().map(|(name,holders)|NetWorkspaceInfo {name,holders}).collect(),
+        peers,roster_version:after.map(|r|r.version),state,omitted_peers,omitted_local}
+}
+
+#[cfg(test)]
+mod r414_tests {
+    use super::*;
+    use nexus_core_proto::PublicKey;
+
+    fn roster(root:u8,version:u64)->Roster {
+        Roster {root:PublicKey([root;32]),version,devices:vec![],revoked_agents:vec![],web_keys:vec![],anchor:None}
+    }
+    fn local(name:&str,head:Option<String>)->WorkspaceInfo {WorkspaceInfo {name:name.into(),head,changes:3,agents:vec![]}}
+    fn report(local:Vec<WorkspaceInfo>, answers:BTreeMap<String,NetObservation>)->NetWorkspaceReport {
+        let r=roster(1,1);
+        finish_net_workspaces("me".into(),false,local,Some(&r),Some(&r),answers,0,2)
+    }
+
+    /// covers: R414
+    #[test]
+    fn r414_per_device_heads_and_storage_flags_without_latest_claim() {
+        let local=vec![local("shared",Some("a".repeat(64)))];
+        let answers=BTreeMap::from([
+            ("z-device".into(),validate_net_observation(false,vec![("shared".into(),Some([2;32]))])),
+            ("anchor".into(),validate_net_observation(true,vec![("shared".into(),Some([3;32])),("fresh".into(),None)])),
+        ]);
+        let out=report(local.clone(),answers);
+        assert_eq!(out.local,local);
+        assert_eq!(out.state,NetWorkspaceViewState::Complete);
+        assert_eq!(out.workspaces.iter().map(|w|w.name.as_str()).collect::<Vec<_>>(),["fresh","shared"]);
+        let h=&out.workspaces[1].holders;
+        assert_eq!(h.iter().map(|h|h.device.as_str()).collect::<Vec<_>>(),["me","anchor","z-device"]);
+        assert_eq!(h[0].head,Some("a".repeat(64)));assert!(h[0].local);
+        assert_eq!(h[1].head,Some(Hash([3;32]).to_string()));assert!(h[1].serving);
+        assert_eq!(h[2].head,Some(Hash([2;32]).to_string()));assert!(!h[2].serving);
+    }
+
+    /// covers: R414
+    #[test]
+    fn r414_rejects_duplicate_invalid_and_oversized_peer_inventory() {
+        for list in [
+            vec![("same".into(),None),("same".into(),Some([1;32]))],
+            vec![("valid".into(),None),("bad/name".into(),None)],
+        ] {
+            let o=validate_net_observation(true,list);
+            assert_eq!(o.state,NetWorkspacePeerState::Error);
+            assert!(o.workspaces.is_empty()&&o.serving.is_none());
+        }
+        let list=(0..NET_LIST_PEER_WORKSPACES+1).map(|i|(format!("w{i}"),None)).collect();
+        let o=validate_net_observation(true,list);
+        assert_eq!(o.state,NetWorkspacePeerState::InventoryLimit);
+        assert!(o.workspaces.is_empty()&&o.serving.is_none());
+    }
+
+    /// covers: R414
+    #[test]
+    fn r414_roster_change_discards_all_old_scope_remote_names_and_heads() {
+        let before=roster(1,7);
+        let changed=[Some(roster(1,8)),Some(roster(2,7)),None];
+        for after in changed {
+            let answers=BTreeMap::from([("old-peer".into(),validate_net_observation(true,vec![("old-secret".into(),Some([9;32]))]))]);
+            let local=vec![local("local",None)];
+            let out=finish_net_workspaces("me".into(),false,local.clone(),Some(&before),after.as_ref(),answers,0,0);
+            assert_eq!(out.state,NetWorkspaceViewState::RosterChanged);
+            assert_eq!(out.local,local);
+            assert_eq!(out.workspaces.len(),1);assert_eq!(out.workspaces[0].name,"local");
+            assert!(out.peers.is_empty());
+            assert_eq!(out.roster_version,after.as_ref().map(|r|r.version));
+        }
+    }
+
+    /// covers: R414
+    #[test]
+    fn r414_offline_and_budget_never_become_empty_observed_inventory() {
+        let answers=BTreeMap::from([
+            ("offline".into(),NetObservation::unknown(NetWorkspacePeerState::Unreachable)),
+            ("budget".into(),NetObservation::unknown(NetWorkspacePeerState::BudgetExceeded)),
+        ]);
+        let out=report(vec![],answers);
+        assert_eq!(out.state,NetWorkspaceViewState::Partial);
+        assert!(out.workspaces.is_empty());
+        assert!(out.peers.iter().all(|p|p.serving.is_none()));
+        let out=finish_net_workspaces("me".into(),false,vec![local("local",None)],None,None,BTreeMap::new(),0,0);
+        assert_eq!(out.state,NetWorkspaceViewState::NotJoined);
+        assert_eq!(out.workspaces[0].name,"local");
+        let rows=(0..NET_LIST_MAX_HOLDERS).map(|i|local(&format!("w{i}"),None)).collect();
+        let out=report(rows,BTreeMap::from([("peer".into(),validate_net_observation(true,vec![("extra".into(),None)]))]));
+        assert_eq!(out.state,NetWorkspaceViewState::Partial);
+        assert_eq!(out.peers[0].state,NetWorkspacePeerState::InventoryLimit);
+        assert!(out.peers[0].serving.is_none());
+        assert!(!out.workspaces.iter().any(|w|w.name=="extra"));
     }
 }

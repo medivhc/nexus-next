@@ -6896,6 +6896,69 @@ mod tests {
         }
     }
 
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_owner_roster_changes_during_actual_metadata_rpc() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"old-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),None);
+        let list=node.drive(DriveRequest::ListNet,None,server);
+        let remote=async {
+            let mut stream=incoming.recv().await.unwrap();
+            let header:RequestHeader=read_msg(&mut stream).await.unwrap();
+            assert!(matches!(&header.principal,Principal::Device));
+            assert_eq!(header.request("old-peer").unwrap(),Request::DriveInfo);
+            // The remote reply is from the already-requested old peer, but
+            // the current signed authority roster revokes it before receipt.
+            let mut changed=node.roster().unwrap();
+            changed.devices.retain(|d|d.node_id!=peer);
+            changed.version+=1;
+            node.trust.borrow_mut().roster=Some(changed.sign(&root));
+            write_response(&mut stream,&Response::DriveInfo {serving:true,workspaces:vec![("old-secret".into(),Some([9;32]))]}).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let ((),(),answer)=tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::join!(list,remote,client.rx.recv())
+        }).await.unwrap();
+        match answer {
+            Some(CtlResponse::Drive(DriveResponse::NetWorkspaces(r)))=>{
+                assert_eq!(r.state,nexus_wire::NetWorkspaceViewState::RosterChanged);
+                assert!(r.local.is_empty()&&r.workspaces.is_empty()&&r.peers.is_empty());
+                assert_eq!(r.roster_version,Some(node.roster_version()));
+            }
+            other=>panic!("unexpected R414 reply: {other:?}"),
+        }
+    }
+
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_agent_list_net_never_opens_owner_remote_probe() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"private-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let issued=node.agent_issue("reader".into(),&["drive.read@*/drive/allowed".into()],10000).unwrap();
+        let agent=AgentCredential::decode(&issued.credential).unwrap();
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),Some(agent.clone()));
+        tokio::time::timeout(Duration::from_secs(1),node.drive(DriveRequest::ListNet,Some(agent),server)).await.unwrap();
+        assert!(matches!(client.rx.recv().await,Some(CtlResponse::Drive(DriveResponse::Workspaces(rows))) if rows.is_empty()));
+        assert!(incoming.try_recv().is_err(),"Agent ListNet opened an owner-device remote probe");
+    }
+
     /// FP-7.1-02：不认识的请求得到说明版本的回应，而不是连接被断开。
     #[tokio::test]
     async fn unknown_request_gets_a_version_answer() {
