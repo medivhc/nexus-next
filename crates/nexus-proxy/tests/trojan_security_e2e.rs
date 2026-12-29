@@ -4,7 +4,6 @@
 //! Trojan 出站安全加固、严格证书校验、认证失败负向、背压流控与外部互操作验证套件。
 
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -545,47 +544,112 @@ async fn trojan_handshake_timeout_fails_closed_on_stalled_server() {
     assert!(!err.to_string().contains("timeout-pw"));
 }
 
-/// 外部真实节点互操作探针（默认 `#[ignore]`，不进 CI）：
-/// 使用公开 `dial_outbound` + 严格 `allow_insecure_tls: false`（`webpki_roots` 公共根校验）
-/// 对真实 Trojan 节点发起 HTTP 往返。节点参数仅经环境变量 `NEXUS_TROJAN_NODE`
-/// （格式：`ip|port|sni|password`）传入，输出只含脱敏状态分类，绝不打印地址或口令。
+// An HTTP prefix (even HTTP 200) cannot prove the intended target was reached.
+// The owned backend alone generates an unpredictable response; the wrong arm
+// completes before the correct arm and must produce zero backend connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "external-interop: needs NEXUS_TROJAN_NODE"]
-async fn external_trojan_node_strict_tls_http_roundtrip() {
-    let Ok(spec) = std::env::var("NEXUS_TROJAN_NODE") else {
-        println!("INTEROP_RESULT=NOT_RUN");
-        return;
+async fn trojan_intended_target_challenge_rejects_http_decoy() {
+    let (cert_der, acceptor) = make_cert_and_server_cfg("proof.trojan.local", false);
+    let correct = "fixture-only-auth";
+    let expected_hash = trojan_password_hex(correct);
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let request = b"GET /owned-proof HTTP/1.1\r\nHost: owned-fixture\r\nConnection: close\r\n\r\n";
+    let decoy = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ndecoy";
+
+    // Wrong arm: the upstream deliberately returns a syntactically valid HTTP
+    // 200 rather than going to the intended backend. Join the server first,
+    // then independently confirm zero backend connections before starting good.
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let wrong_acceptor = acceptor.clone();
+    let wrong_expected = expected_hash.clone();
+    let wrong_server = async move {
+        let (tcp, _) = server.accept().await.unwrap();
+        let mut tls = wrong_acceptor.accept(tcp).await.unwrap();
+        let mut hdr = [0u8; 59];
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(&hdr[56..], b"\r\n\x01");
+        assert_ne!(&hdr[..56], wrong_expected.as_bytes());
+        let (atyp, host, port) = read_trojan_socks_addr(&mut tls).await.unwrap();
+        assert_eq!((atyp, host, port), (1, backend_addr.ip().to_string(), backend_addr.port()));
+        let mut data = vec![0; request.len()];
+        tls.read_exact(&mut data).await.unwrap();
+        assert_eq!(data.as_slice(), &request[..]);
+        tls.write_all(decoy).await.unwrap();
+        tls.shutdown().await.unwrap();
     };
-    let fields: Vec<&str> = spec.splitn(4, '|').collect();
-    assert_eq!(fields.len(), 4, "bad NEXUS_TROJAN_NODE");
-    let addr: SocketAddr = format!("{}:{}", fields[0], fields[1]).parse().unwrap();
-    let target = TargetAddr::new("example.com", 80);
-    let outbound = OutboundSpec::Trojan {
-        addr,
-        sni: fields[2].to_string(),
-        password: fields[3].to_string(),
-        allow_insecure_tls: false,
+    let wrong = async {
+        let mut stream = dial_trojan_with_roots(server_addr, "proof.trojan.local", "fixture-wrong-auth",
+            &TargetAddr::new(backend_addr.ip().to_string(), backend_addr.port()),
+            std::slice::from_ref(&cert_der), TROJAN_HANDSHAKE_TIMEOUT).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        reply
     };
-    let res = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut s = dial_outbound(&outbound, &target).await?;
-        s.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-            .await?;
-        let mut buf = [0u8; 64];
-        let mut n = 0;
-        while n < 12 {
-            let k = s.read(&mut buf[n..]).await?;
-            if k == 0 {
-                break;
-            }
-            n += k;
+    let (wrong_reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(wrong, wrong_server)
+    }).await.unwrap();
+    assert_eq!(wrong_reply.as_slice(), &decoy[..]);
+    assert!(tokio::time::timeout(Duration::from_millis(80), backend.accept()).await.is_err(),
+        "wrong arm must have zero intended backend connections");
+
+    // Correct arm: only this independently observed backend generates the
+    // random body. No nonce is supplied by the client request or proxy.
+    let backend_task = async move {
+        let (mut s, _) = backend.accept().await.unwrap();
+        let mut data = vec![0; request.len()];
+        s.read_exact(&mut data).await.unwrap();
+        assert_eq!(data.as_slice(), &request[..]);
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).unwrap();
+        let mut body = String::new();
+        for byte in nonce {
+            use std::fmt::Write;
+            write!(&mut body, "{byte:02x}").unwrap();
         }
-        Ok::<_, io::Error>(buf[..n].starts_with(b"HTTP/1."))
-    })
-    .await;
-    match res {
-        Ok(Ok(true)) => println!("INTEROP_RESULT=PASS"),
-        Ok(Ok(false)) => println!("INTEROP_RESULT=BAD_REPLY"),
-        Ok(Err(e)) => println!("INTEROP_RESULT=FAIL:{:?}", e.kind()),
-        Err(_) => println!("INTEROP_RESULT=FAIL:Timeout"),
-    }
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes();
+        s.write_all(&response).await.unwrap();
+        s.shutdown().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), backend.accept()).await.is_err(),
+            "correct arm must have exactly one intended backend connection");
+        response
+    };
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let good_server = async move {
+        let (tcp, _) = server.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut hdr = [0u8; 59];
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(&hdr[56..], b"\r\n\x01");
+        assert_eq!(&hdr[..56], expected_hash.as_bytes());
+        let (atyp, host, port) = read_trojan_socks_addr(&mut tls).await.unwrap();
+        assert_eq!((atyp, host, port), (1, backend_addr.ip().to_string(), backend_addr.port()));
+        let mut data = vec![0; request.len()];
+        tls.read_exact(&mut data).await.unwrap();
+        let mut up = TcpStream::connect(backend_addr).await.unwrap();
+        up.write_all(&data).await.unwrap();
+        let mut bytes = Vec::new();
+        up.read_to_end(&mut bytes).await.unwrap();
+        tls.write_all(&bytes).await.unwrap();
+        tls.shutdown().await.unwrap();
+    };
+    let good = async {
+        let mut stream = dial_trojan_with_roots(server_addr, "proof.trojan.local", correct,
+            &TargetAddr::new(backend_addr.ip().to_string(), backend_addr.port()),
+            std::slice::from_ref(&cert_der), TROJAN_HANDSHAKE_TIMEOUT).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let (reply, (), expected) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(good, good_server, backend_task)
+    }).await.unwrap();
+    assert_eq!(reply, expected);
+    assert_ne!(wrong_reply, expected);
 }
