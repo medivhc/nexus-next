@@ -141,6 +141,12 @@ pub enum DriveCmd {
         /// 仅对不超过 16 MiB 的相邻 HTTP 候选，首路连续 3 秒无数据时最多两路竞速
         #[arg(long)]
         race: bool,
+        /// 同时尝试的文件数（1 到 8；默认串行；仅并行首个 HTTP 来源，不与 --race 同用）
+        #[arg(long, default_value_t = 1)]
+        jobs: u8,
+        /// 并行批次声明的 HTTP 响应体总预算（MiB，1 到 128；--jobs 大于 1 时必填，不是线路流量或内存上限）
+        #[arg(long)]
+        parallel_body_budget_mib: Option<u16>,
         #[arg(long)]
         json: bool,
     },
@@ -370,8 +376,8 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
         DriveCmd::Source { .. } => return fail(sink, crate::EXIT_DENIED, "denied", "来源授权必须走本机所有者入口"),
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
         #[cfg(target_os = "linux")]
-        DriveCmd::Deliver { path, dest, at, from, sources, race, json } => {
-            return match delivery::deliver(ctl, path, dest, at, from.as_deref(), sources.as_deref(), *race).await {
+        DriveCmd::Deliver { path, dest, at, from, sources, race, jobs, parallel_body_budget_mib, json } => {
+            return match delivery::deliver_configured(ctl, path, dest, at, from.as_deref(), sources.as_deref(), (*race, *jobs, *parallel_body_budget_mib)).await {
                 Ok(report) => {
                     let text = if *json {
                         let mut value = serde_json::to_value(&report).expect("交付报告可序列化");

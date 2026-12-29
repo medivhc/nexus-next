@@ -9,7 +9,7 @@ use nexus_drive_core::{
 };
 use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse};
 #[cfg(target_os = "linux")]
-use nexus_drive_core::delivery::{plan_directory, Source, SourceKind};
+use nexus_drive_core::delivery::{plan_directory, FilePlan, Source, SourceKind};
 #[cfg(target_os = "linux")]
 use serde::Deserialize;
 use std::{
@@ -600,6 +600,118 @@ fn source_failure(index: usize, source: &Source, failure: AttemptFailure) -> Str
     format!("#{} {kind}: {}", index + 1, failure.label())
 }
 
+// The opt-in bound covers the sum of declared HTTP response body sizes in a
+// batch. It is not a process RSS bound, transport/wire quota, or path speed
+// claim. Workspace Cat and the existing two-source hedge remain serial.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ParallelLimits {
+    jobs: usize,
+    body_bytes: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ParallelLimits {
+    fn serial() -> Self { Self { jobs: 1, body_bytes: MAX_FILE } }
+
+    fn configured(jobs: u8, budget_mib: Option<u16>, race: bool) -> Result<Self, Failure> {
+        if !(1..=8).contains(&jobs) {
+            return Err(invalid("--jobs 必须为 1 到 8"));
+        }
+        if jobs == 1 {
+            if budget_mib.is_some() {
+                return Err(invalid("--parallel-body-budget-mib 仅用于 --jobs 大于 1"));
+            }
+            return Ok(Self::serial());
+        }
+        if race {
+            return Err(invalid("--jobs 大于 1 暂不支持与 --race 同时使用"));
+        }
+        let budget = budget_mib.ok_or_else(|| invalid("--jobs 大于 1 必须明确指定 --parallel-body-budget-mib"))?;
+        if !(1..=128).contains(&budget) {
+            return Err(invalid("--parallel-body-budget-mib 必须为 1 到 128"));
+        }
+        Ok(Self { jobs: usize::from(jobs), body_bytes: u64::from(budget) * 1024 * 1024 })
+    }
+
+    fn batch_len(self, files: &[FilePlan], desired: &Snapshot) -> usize {
+        if self.jobs == 1 { return 0; }
+        let mut count = 0;
+        let mut reserved = 0u64;
+        for p in files.iter().take(self.jobs) {
+            // A Workspace-first file is a barrier; never reorder its sources
+            // or overlap CAS prefetch with an HTTP batch.
+            if !p.sources.first().is_some_and(|s| s.kind == SourceKind::Http) { break; }
+            let size = desired.files[&p.path].size;
+            let Some(next) = reserved.checked_add(size) else { break; };
+            if next > self.body_bytes { break; }
+            reserved = next;
+            count += 1;
+        }
+        count
+    }
+
+    fn check_plan(self, files: &[FilePlan], desired: &Snapshot) -> Result<(), Failure> {
+        if self.jobs > 1 && files.iter().any(|p| {
+            p.sources.first().is_some_and(|s| s.kind == SourceKind::Http)
+                && desired.files[&p.path].size > self.body_bytes
+        }) {
+            return Err(invalid("HTTP 文件超过并行响应体预算；请增加预算或使用 --jobs 1"));
+        }
+        Ok(())
+    }
+}
+
+// No detached scheduler tasks: all first-source HTTP attempts in the bounded
+// batch are awaited, even on a failed attempt, before any serial fallback.
+#[cfg(target_os = "linux")]
+async fn drain_first_attempts<'a, F, Fut>(files: &'a [FilePlan], fetch: F)
+    -> Vec<Result<Vec<u8>, AttemptFailure>>
+where
+    F: FnMut(&'a FilePlan) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+{
+    futures_util::future::join_all(files.iter().map(fetch)).await
+}
+
+#[cfg(target_os = "linux")]
+async fn fetch_file<C: Ctl>(
+    ctl: &C, file_plan: &FilePlan, file: &File, race: bool, http_mode: &DeliveryHttp,
+    start: usize, mut failures: Vec<String>,
+) -> Result<Vec<u8>, Failure> {
+    let sources = if race { unique_sources(file_plan.sources.clone()) } else { file_plan.sources.clone() };
+    let mut index = start;
+    while let Some(source) = sources.get(index) {
+        // Only race adjacent HTTP sources. Workspace Cat can prefetch all CAS
+        // chunks, so dropping its client future cannot prove transfer cancel.
+        if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
+            let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
+            match hedge_two(
+                attempt_source(ctl, file, source, Some(&progress_tx), http_mode),
+                attempt_source(ctl, file, second, None, http_mode),
+                progress_rx, HTTP_HEDGE_IDLE,
+            ).await {
+                Ok(bytes) => return Ok(bytes),
+                Err((a, b)) => {
+                    failures.push(source_failure(index, source, a));
+                    failures.push(source_failure(index + 1, second, b));
+                }
+            }
+            index += 2;
+        } else {
+            match attempt_source(ctl, file, source, None, http_mode).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(failure) => failures.push(source_failure(index, source, failure)),
+            }
+            index += 1;
+        }
+    }
+    Err(invalid(format!(
+        "无法从任何来源取得经过验证的文件：{}（{}）",
+        file_plan.path, failures.join(", ")
+    )))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) async fn deliver<C: Ctl>(
     ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>, race: bool,
@@ -608,11 +720,32 @@ pub(super) async fn deliver<C: Ctl>(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn deliver_configured<C: Ctl>(
+    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
+    options: (bool, u8, Option<u16>),
+) -> Result<Report, Failure> {
+    let (race, jobs, budget_mib) = options;
+    let limits = ParallelLimits::configured(jobs, budget_mib, race)?;
+    if limits.jobs == 1 {
+        return deliver(ctl, path, dest, at, from, sources, race).await;
+    }
+    deliver_impl(ctl, path, dest, at, from, sources, (false, &DeliveryHttp::Default, limits)).await
+}
+
+#[cfg(target_os = "linux")]
 async fn deliver_with_http<C: Ctl>(
     ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
     mode: (bool, &DeliveryHttp),
 ) -> Result<Report, Failure> {
-    let (race, http_mode) = mode;
+    deliver_impl(ctl, path, dest, at, from, sources, (mode.0, mode.1, ParallelLimits::serial())).await
+}
+
+#[cfg(target_os = "linux")]
+async fn deliver_impl<C: Ctl>(
+    ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
+    mode: (bool, &DeliveryHttp, ParallelLimits),
+) -> Result<Report, Failure> {
+    let (race, http_mode, limits) = mode;
     let base: DrivePath = path.parse().map_err(invalid)?;
     let dest = destination(dest)?;
     let original = dir_identity(&dest)?;
@@ -670,6 +803,7 @@ async fn deliver_with_http<C: Ctl>(
         }
     }
     let plan = plan_directory(desired.files.iter().map(|(p, f)| (p.clone(), f.content)), &present_for_plan, source_map);
+    limits.check_plan(&plan.files, &desired)?;
     let parent = dest.parent().expect("目标有上级目录");
     let stage = tempfile::Builder::new().prefix(".nexus-deliver-").tempdir_in(parent).map_err(local)?;
     let target = stage.path().join("tree");
@@ -693,54 +827,43 @@ async fn deliver_with_http<C: Ctl>(
         // Apply the desired executable bit, not the donor's mode.
         write_file(rel, &bytes)?;
     }
-    let mut transferred_bytes = 0;
-    let mut transferred = Vec::new();
-    for file_plan in plan.files {
-        let file = &desired.files[&file_plan.path];
-        let mut accepted = None;
-        let mut failures = Vec::new();
-        let sources = if race { unique_sources(file_plan.sources) } else { file_plan.sources };
-        let mut index = 0;
-        while let Some(source) = sources.get(index) {
-            // Only race adjacent HTTP sources. A daemon can prefetch all CAS
-            // chunks before answering Cat, so dropping a Workspace client's
-            // future is not sufficient to cancel that underlying transfer.
-            if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
-                let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
-                match hedge_two(
-                    attempt_source(ctl, file, source, Some(&progress_tx), http_mode),
-                    attempt_source(ctl, file, second, None, http_mode),
-                    progress_rx, HTTP_HEDGE_IDLE,
-                ).await {
-                    Ok(bytes) => {
-                        accepted = Some(bytes);
-                        break;
-                    }
-                    Err((a, b)) => {
-                        failures.push(source_failure(index, source, a));
-                        failures.push(source_failure(index + 1, second, b));
-                    }
-                }
-                index += 2;
-            } else {
-                match attempt_source(ctl, file, source, None, http_mode).await {
-                    Ok(bytes) => {
-                        accepted = Some(bytes);
-                        break;
-                    }
-                    Err(failure) => failures.push(source_failure(index, source, failure)),
-                }
-                index += 1;
+    let mut cursor = 0;
+    while cursor < plan.files.len() {
+        let count = limits.batch_len(&plan.files[cursor..], &desired);
+        if count == 0 {
+            // Default serial execution, Workspace-first, or an isolated
+            // fallback. No unresolved CAS work is deliberately overlapped.
+            let p = &plan.files[cursor];
+            let bytes = fetch_file(ctl, p, &desired.files[&p.path], race, http_mode, 0, Vec::new()).await?;
+            write_file(&p.path, &bytes)?;
+            cursor += 1;
+            continue;
+        }
+        let batch = &plan.files[cursor..cursor + count];
+        let results = drain_first_attempts(batch, |p| {
+            attempt_source(ctl, &desired.files[&p.path], &p.sources[0], None, http_mode)
+        }).await;
+        let mut fallback = Vec::new();
+        // Drop *all* successful response bodies before a serial fallback may
+        // allocate its own body (including a Workspace Cat prefetch).
+        for (p, result) in batch.iter().zip(results) {
+            match result {
+                Ok(bytes) => write_file(&p.path, &bytes)?,
+                Err(failure) => fallback.push((p, failure)),
             }
         }
-        let bytes = accepted.ok_or_else(|| invalid(format!(
-            "无法从任何来源取得经过验证的文件：{}（{}）",
-            file_plan.path, failures.join(", ")
-        )))?;
-        write_file(&file_plan.path, &bytes)?;
-        transferred_bytes += file.size;
-        transferred.push(file_plan.path);
+        for (p, failure) in fallback {
+            let bytes = fetch_file(ctl, p, &desired.files[&p.path], false, http_mode, 1,
+                vec![source_failure(0, &p.sources[0], failure)]).await?;
+            write_file(&p.path, &bytes)?;
+        }
+        cursor += count;
     }
+    // Original deterministic plan order, never the order of HTTP completion.
+    let transferred: Vec<_> = plan.files.iter().map(|p| p.path.clone()).collect();
+    let transferred_bytes = plan.files.iter().try_fold(0u64, |total, p| {
+        total.checked_add(desired.files[&p.path].size).ok_or_else(|| invalid("交付字节计数溢出"))
+    })?;
 
     // The destination and its parent are dedicated to this command; do not run concurrent writers.
     // Revalidate after all downloads and atomically install the complete tree.
@@ -1380,6 +1503,61 @@ mod tests {
         assert_eq!(fs::read(dest.join("nested/keep")).unwrap(), b"keep");
         assert!(dest.join("empty").is_dir());
         println!("PASS Rust pinned directory {mode} elapsed={elapsed:.6}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn parallel_first_http_batches_bound_jobs_bytes_and_drain() {
+        use std::cell::Cell;
+        let wanted = identity(b"x");
+        let mut desired = Snapshot::default();
+        let make = |name: &str, kind| FilePlan { path: name.into(), content: wanted,
+            sources: vec![Source { kind, locator: "unused".into(), content: wanted }] };
+        let files = vec![make("a", SourceKind::Http), make("b", SourceKind::Http),
+            make("c", SourceKind::Http), make("d", SourceKind::Workspace), make("e", SourceKind::Http)];
+        for p in &files {
+            desired.files.insert(p.path.clone(), File { content: wanted, size: 512 * 1024, exec: false });
+        }
+        assert!(ParallelLimits::configured(0, Some(1), false).is_err());
+        assert!(ParallelLimits::configured(9, Some(1), false).is_err());
+        assert!(ParallelLimits::configured(3, None, false).is_err());
+        assert!(ParallelLimits::configured(1, Some(1), false).is_err());
+        assert!(ParallelLimits::configured(3, Some(0), false).is_err());
+        assert!(ParallelLimits::configured(3, Some(129), false).is_err());
+        assert!(ParallelLimits::configured(3, Some(1), true).is_err());
+        let limits = ParallelLimits::configured(3, Some(1), false).ok().unwrap();
+        assert_eq!(ParallelLimits::serial().batch_len(&files, &desired), 0);
+        assert_eq!(limits.batch_len(&files, &desired), 2);
+        assert_eq!(limits.batch_len(&files[2..], &desired), 1);
+        assert_eq!(limits.batch_len(&files[3..], &desired), 0, "Workspace-first is a barrier");
+        desired.files.get_mut("e").unwrap().size = 1024 * 1024 + 1;
+        assert!(limits.check_plan(&files, &desired).is_err());
+        desired.files.get_mut("e").unwrap().size = 512 * 1024;
+        assert!(limits.check_plan(&files, &desired).is_ok());
+
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let bytes = Cell::new(0u64);
+        let peak_bytes = Cell::new(0u64);
+        let results = drain_first_attempts(&files[..limits.batch_len(&files, &desired)], |p| {
+            let (active, peak, bytes, peak_bytes) = (&active, &peak, &bytes, &peak_bytes);
+            let size = desired.files[&p.path].size;
+            async move {
+                active.set(active.get() + 1);
+                peak.set(peak.get().max(active.get()));
+                bytes.set(bytes.get() + size);
+                peak_bytes.set(peak_bytes.get().max(bytes.get()));
+                tokio::task::yield_now().await;
+                active.set(active.get() - 1);
+                bytes.set(bytes.get() - size);
+                if p.path == "a" { Err(AttemptFailure::Integrity) } else { Ok(b"b".to_vec()) }
+            }
+        }).await;
+        assert_eq!(results, vec![Err(AttemptFailure::Integrity), Ok(b"b".to_vec())]);
+        assert_eq!(active.get(), 0);
+        assert_eq!(bytes.get(), 0);
+        assert_eq!(peak.get(), 2);
+        assert_eq!(peak_bytes.get(), 1024 * 1024);
     }
 
     #[cfg(target_os = "linux")]
