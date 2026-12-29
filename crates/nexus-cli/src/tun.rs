@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 /// 建网卡、启动协议栈。网卡在常驻程序退出时随之消失。
 #[cfg(target_os = "android")]
@@ -70,6 +70,12 @@ pub type AppRouter = Arc<dyn Fn(u8, SocketAddr, SocketAddr) -> Option<TunRouting
 /// TUN activity is sampled at most once every two seconds.
 pub type TrafficObserver = Box<dyn Fn() + Send>;
 
+// A flow flood must not enqueue an unbounded number of blocking JNI calls.
+const MAX_APP_CLASSIFICATIONS: usize = 32;
+fn try_attribution_slot(slots: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, &'static str> {
+    slots.clone().try_acquire_owned().map_err(|_| "app_attribution_busy")
+}
+
 pub fn run_stack(
     dev: tun_rs::AsyncDevice,
     pool: &FakePool,
@@ -96,10 +102,12 @@ pub(crate) fn spawn_stack(
     let dns = std::net::IpAddr::V4(pool.dns());
     let full_capture = router.is_some();
     let is_dns = move |dst: SocketAddr| dst.port() == 53 && (full_capture || dst.ip() == dns);
+    let attribution_slots = Arc::new(Semaphore::new(MAX_APP_CLASSIFICATIONS));
     Ok(tokio::spawn(async move {
         loop {
             let next = tokio::select! {
                 biased;
+                _ = entry.closed() => return,
                 _ = failed.recv() => {
                     eprintln!("nexus daemon: 虚拟网卡的收发已停止");
                     return;
@@ -112,8 +120,16 @@ pub(crate) fn spawn_stack(
                 }
                 Ok(ipstack::IpStackStream::Tcp(tcp)) => {
                     let dst = tcp.peer_addr();
-                    let routing = match classify_flow(&router, 6, tcp.local_addr(), dst).await {
-                        Ok(routing) => routing,
+                    let Some(router) = router.clone() else {
+                        if entry.send(TunInbound::Tcp { stream: Box::new(TunTcp::new(tcp)), dst, routing: TunRouting::FakeIp }).is_err() {
+                            return;
+                        }
+                        continue;
+                    };
+                    // Never queue for a permit: an overloaded attribution path
+                    // rejects the new flow instead of consuming unbounded JNI work.
+                    let permit = match try_attribution_slot(&attribution_slots) {
+                        Ok(permit) => permit,
                         Err(reason) => {
                             if entry.send(TunInbound::Denied { dst, protocol: FlowProtocol::Tcp, reason }).is_err() {
                                 return;
@@ -121,16 +137,21 @@ pub(crate) fn spawn_stack(
                             continue;
                         }
                     };
-                    if entry
-                        .send(TunInbound::Tcp {
-                            stream: Box::new(TunTcp::new(tcp)),
-                            dst,
-                            routing,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    let entry = entry.clone();
+                    tokio::spawn(async move {
+                        if entry.is_closed() {
+                            return;
+                        }
+                        let inbound = match classify_flow(router, 6, tcp.local_addr(), dst, permit, &entry).await {
+                            Ok(routing) => TunInbound::Tcp {
+                                stream: Box::new(TunTcp::new(tcp)),
+                                dst,
+                                routing,
+                            },
+                            Err(reason) => TunInbound::Denied { dst, protocol: FlowProtocol::Tcp, reason },
+                        };
+                        let _ = entry.send(inbound);
+                    });
                 }
                 Ok(ipstack::IpStackStream::Udp(udp)) if is_dns(udp.peer_addr()) => {
                     tokio::spawn(serve_udp_dns(udp, entry.clone(), full_capture));
@@ -138,8 +159,14 @@ pub(crate) fn spawn_stack(
                 // 其余的 UDP：交给节点按目标转发到已发布服务或出口。
                 Ok(ipstack::IpStackStream::Udp(udp)) => {
                     let dst = udp.peer_addr();
-                    let routing = match classify_flow(&router, 17, udp.local_addr(), dst).await {
-                        Ok(routing) => routing,
+                    let Some(router) = router.clone() else {
+                        if entry.send(TunInbound::Udp { stream: Box::new(udp), dst, routing: TunRouting::FakeIp }).is_err() {
+                            return;
+                        }
+                        continue;
+                    };
+                    let permit = match try_attribution_slot(&attribution_slots) {
+                        Ok(permit) => permit,
                         Err(reason) => {
                             if entry.send(TunInbound::Denied { dst, protocol: FlowProtocol::Udp, reason }).is_err() {
                                 return;
@@ -147,16 +174,21 @@ pub(crate) fn spawn_stack(
                             continue;
                         }
                     };
-                    if entry
-                        .send(TunInbound::Udp {
-                            stream: Box::new(udp),
-                            dst,
-                            routing,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    let entry = entry.clone();
+                    tokio::spawn(async move {
+                        if entry.is_closed() {
+                            return;
+                        }
+                        let inbound = match classify_flow(router, 17, udp.local_addr(), dst, permit, &entry).await {
+                            Ok(routing) => TunInbound::Udp {
+                                stream: Box::new(udp),
+                                dst,
+                                routing,
+                            },
+                            Err(reason) => TunInbound::Denied { dst, protocol: FlowProtocol::Udp, reason },
+                        };
+                        let _ = entry.send(inbound);
+                    });
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -169,24 +201,32 @@ pub(crate) fn spawn_stack(
 }
 
 async fn classify_flow(
-    router: &Option<AppRouter>,
+    router: AppRouter,
     protocol: u8,
     src: SocketAddr,
     dst: SocketAddr,
+    permit: OwnedSemaphorePermit,
+    entry: &mpsc::UnboundedSender<TunInbound>,
 ) -> Result<TunRouting, &'static str> {
-    let Some(router) = router.clone() else {
-        return Ok(TunRouting::FakeIp);
-    };
     let transport = if protocol == 6 { "TCP" } else { "UDP" };
     if dst.port() == 853 {
         eprintln!("nexus daemon: {transport} {dst}：按应用接管时使用 VPN 的受控 DNS");
         return Err("controlled_dns_required");
     }
-    let routing = tokio::task::spawn_blocking(move || router(protocol, src, dst))
+    let callback_entry = entry.clone();
+    let routing = tokio::task::spawn_blocking(move || {
+        // Hold admission until the actual blocking callback exits, even if
+        // the async task awaiting it is cancelled.
+        let _permit = permit;
+        if callback_entry.is_closed() {
+            return None;
+        }
+        router(protocol, src, dst)
+    })
         .await
         .ok()
         .flatten();
-    if routing.is_none() {
+    if routing.is_none() && !entry.is_closed() {
         eprintln!("nexus daemon: {transport} {dst}：无法确认应用归属或共享 UID 的策略冲突");
     }
     routing.ok_or("unattributed_application")
@@ -490,5 +530,60 @@ impl AsyncWrite for PacketPipe {
     }
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    #[test]
+    fn attribution_slots_are_shared_and_fail_closed_without_waiting() {
+        let slots = Arc::new(Semaphore::new(MAX_APP_CLASSIFICATIONS));
+        let mut held = (0..MAX_APP_CLASSIFICATIONS).map(|_| try_attribution_slot(&slots).unwrap()).collect::<Vec<_>>();
+        assert!(matches!(try_attribution_slot(&slots), Err("app_attribution_busy")));
+        drop(held.pop());
+        assert!(try_attribution_slot(&slots).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_holds_slot_until_blocking_callback_exits() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = try_attribution_slot(&slots).unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let router: AppRouter = Arc::new(move |_, _, _| {
+            let _ = started_tx.lock().unwrap().take().unwrap().send(());
+            let _ = release_rx.lock().unwrap().recv();
+            None
+        });
+        let (entry, _receiver) = mpsc::unbounded_channel();
+        let src = "198.18.0.1:1234".parse().unwrap();
+        let dst = "192.0.2.1:443".parse().unwrap();
+        let task = tokio::spawn(async move { classify_flow(router, 6, src, dst, permit, &entry).await });
+        started_rx.await.unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        // Dropping the async waiter must NOT make another JNI slot available.
+        assert!(matches!(try_attribution_slot(&slots), Err("app_attribution_busy")));
+        release_tx.send(()).unwrap();
+        let _released = tokio::time::timeout(Duration::from_secs(2), slots.clone().acquire_owned()).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn attribution_normal_and_closed_entry_release_slot() {
+        let slots = Arc::new(Semaphore::new(1));
+        let src = "198.18.0.1:1234".parse().unwrap();
+        let dst = "192.0.2.1:443".parse().unwrap();
+        let (entry, receiver) = mpsc::unbounded_channel();
+        let router: AppRouter = Arc::new(|_, _, _| Some(TunRouting::FakeIp));
+        assert!(matches!(classify_flow(router, 6, src, dst, try_attribution_slot(&slots).unwrap(), &entry).await, Ok(TunRouting::FakeIp)));
+        assert_eq!(slots.available_permits(), 1);
+        drop(receiver);
+        let never: AppRouter = Arc::new(|_, _, _| panic!("closed entry must not call JNI"));
+        assert!(matches!(classify_flow(never, 17, src, dst, try_attribution_slot(&slots).unwrap(), &entry).await, Err("unattributed_application")));
+        assert_eq!(slots.available_permits(), 1);
     }
 }
