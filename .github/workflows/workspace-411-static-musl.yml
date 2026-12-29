@@ -1,0 +1,215 @@
+name: 'Workspace #411 exact static musl diagnostic artifact'
+on:
+  push:
+    branches: [test/workspace-411-static-musl-20261229]
+    paths: ['.github/workflows/workspace-411-static-musl.yml']
+permissions:
+  contents: read
+jobs:
+  musl-artifact:
+    if: github.repository == 'medivhc/nexus-next' && github.ref == 'refs/heads/test/workspace-411-static-musl-20261229' && github.actor == 'medivhc' && github.triggering_actor == 'medivhc' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: 3a99ee7a7710df5d2051d1d71c261c0bfdc14bfe
+      EXPECTED_PARENT: 3a99ee7a7710df5d2051d1d71c261c0bfdc14bfe
+      TOOLCHAIN: 1.101.0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_STRIP: symbols
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate and switch to pristine pinned diagnostic source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$EXPECTED_PARENT"
+          test "$(git rev-list --parents -n1 HEAD | wc -w)" = 2
+          test "$(git diff --name-only HEAD^1 HEAD)" = .github/workflows/workspace-411-static-musl.yml
+          git rev-parse HEAD^{tree} > "$RUNNER_TEMP/candidate-tree"
+          git checkout --detach "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          test "$(git rev-parse HEAD^{tree})" = 08feb3575f3f95588cf275339bb3797d20e4e7f6
+          git rev-parse HEAD^{tree} > "$RUNNER_TEMP/source-tree"
+          sha256sum Cargo.lock > "$RUNNER_TEMP/lock-before"
+      - name: Install exact compiler
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
+          rustc +"$TOOLCHAIN" --version | grep -E '^rustc 1\.101\.0 '
+          rustc +"$TOOLCHAIN" -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          test "$(sha256sum "$(rustup which --toolchain "$TOOLCHAIN" rustc)" | cut -d' ' -f1)" = f7e796f38a878f4be6f05a8cea03f77e5eee535c0a0746589d6f93d1a534526b
+          test "$(sha256sum "$(rustup which --toolchain "$TOOLCHAIN" cargo)" | cut -d' ' -f1)" = 94932ba64f36893d35c9045b92e0e2412dd99f2d088af9398e5e44bbb347278b
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-ci-full-v1
+          shared-key: ci-full-registry
+          add-job-id-key: false
+          cache-targets: false
+          cache-all-crates: true
+          save-if: false
+      - name: Install release-proven pinned musl cross-build tools
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-unknown-linux-musl
+          rustup target list --toolchain "$TOOLCHAIN" --installed | grep -Fx x86_64-unknown-linux-musl
+          pip install --user ziglang==0.13.0
+          test "$(python3 -m ziglang version)" = 0.13.0
+          cargo +"$TOOLCHAIN" install --locked cargo-zigbuild --version 0.25.1
+          cargo +"$TOOLCHAIN" install --list > "$RUNNER_TEMP/installed-cargo-tools"
+          grep -Fx 'cargo-zigbuild v0.25.1:' "$RUNNER_TEMP/installed-cargo-tools"
+          test "$(command -v cargo-zigbuild)" = "$HOME/.cargo/bin/cargo-zigbuild"
+          sha256sum "$HOME/.cargo/bin/cargo-zigbuild" > "$RUNNER_TEMP/zigbuild-sha"
+      - name: Build identical pinned source as static musl and require clean ABI smoke
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/musl-cli-target"
+          test ! -e "$CARGO_TARGET_DIR"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = 08feb3575f3f95588cf275339bb3797d20e4e7f6
+          test -z "$(git status --porcelain)"
+          sha256sum -c "$RUNNER_TEMP/lock-before"
+          cargo +"$TOOLCHAIN" zigbuild --locked -p nexus-cli --bin nexus --target x86_64-unknown-linux-musl
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          sha256sum -c "$RUNNER_TEMP/lock-before"
+          BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/nexus"
+          test -f "$BIN"
+          test ! -L "$BIN"
+          file "$BIN" | tee "$RUNNER_TEMP/elf-file"
+          grep -E 'ELF 64-bit.*x86-64.*(statically linked|static-pie linked)' "$RUNNER_TEMP/elf-file"
+          readelf -hW "$BIN" > "$RUNNER_TEMP/elf-header"
+          readelf -lW "$BIN" > "$RUNNER_TEMP/elf-program"
+          readelf -dW "$BIN" > "$RUNNER_TEMP/elf-dynamic"
+          readelf -VW "$BIN" > "$RUNNER_TEMP/elf-version"
+          grep -E 'Class:[[:space:]]+ELF64' "$RUNNER_TEMP/elf-header"
+          grep -E 'Machine:[[:space:]]+Advanced Micro Devices X86-64' "$RUNNER_TEMP/elf-header"
+          if grep -Eq 'INTERP|Requesting program interpreter' "$RUNNER_TEMP/elf-program"; then echo "unexpected ELF interpreter" >&2; exit 1; fi
+          if grep -Eq '\(NEEDED\)' "$RUNNER_TEMP/elf-dynamic"; then echo "unexpected dynamic dependency" >&2; exit 1; fi
+          if grep -Eq 'GLIBC_' "$RUNNER_TEMP/elf-version"; then echo "unexpected GLIBC version reference" >&2; exit 1; fi
+          "$BIN" --version > "$RUNNER_TEMP/version.out" 2> "$RUNNER_TEMP/version.err"
+          test "$(cat "$RUNNER_TEMP/version.out")" = 'nexus 0.6.13'
+          test ! -s "$RUNNER_TEMP/version.err"
+          "$BIN" --help > "$RUNNER_TEMP/help.out" 2> "$RUNNER_TEMP/help.err"
+          test -s "$RUNNER_TEMP/help.out"
+          test ! -s "$RUNNER_TEMP/help.err"
+          "$BIN" drive deliver --help > "$RUNNER_TEMP/deliver-help.out" 2> "$RUNNER_TEMP/deliver-help.err"
+          test ! -s "$RUNNER_TEMP/deliver-help.err"
+          grep -F -- '--jobs' "$RUNNER_TEMP/deliver-help.out"
+          grep -F -- '--parallel-body-budget-mib' "$RUNNER_TEMP/deliver-help.out"
+          echo WORKSPACE_MUSL_STATIC_NO_INTERP_NO_NEEDED_NO_GLIBC_STDERR_FREE
+          df -h "$RUNNER_TEMP"
+      - name: Package once, hash binary and bounded parts
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/native-cli-artifact"
+          BIN="$RUNNER_TEMP/musl-cli-target/x86_64-unknown-linux-musl/debug/nexus"
+          export BIN
+          gzip -n -9 -c "$BIN" > "$RUNNER_TEMP/nexus.gz"
+          split -b 12m -d -a 2 "$RUNNER_TEMP/nexus.gz" "$RUNNER_TEMP/native-cli-artifact/nexus.gz.part-"
+          python3 -B - <<'PY'
+          import hashlib,json,os,subprocess
+          from pathlib import Path
+          temp=Path(os.environ["RUNNER_TEMP"]); folder=temp/"native-cli-artifact"
+          def describe(p):
+              with p.open("rb") as f: h=hashlib.file_digest(f,"sha256").hexdigest()
+              return {"name":p.name,"size":p.stat().st_size,"sha256":h}
+          parts=[describe(p) for p in sorted(folder.glob("nexus.gz.part-*"))]
+          assert 1<=len(parts)<=8 and all(0<p["size"]<=12*1024*1024 for p in parts)
+          manifest={"schema":1,"diagnostic_only":True,"directory_http_concurrency_candidate":True,"typed_hedge_telemetry_claim":False,"formal_gate_credit":False,"reuse_authorized":False,"source_sha":os.environ["SOURCE_SHA"],
+            "source_tree":(temp/"source-tree").read_text().strip(),
+            "candidate_sha":os.environ["GITHUB_SHA"],"candidate_tree":(temp/"candidate-tree").read_text().strip(),
+            "first_parent":os.environ["EXPECTED_PARENT"],"run_id":os.environ["GITHUB_RUN_ID"],
+            "run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],"target":"x86_64-unknown-linux-musl","abi_static_verified":True,"fresh_native_tests_run":False,"real_cross_host_verified":False,
+            "profile":"dev-opt1-deps-opt2-debug0-strip-symbols-incremental-off",
+            "rustc":subprocess.check_output(["rustc","+1.101.0","-vV"],text=True).strip(),
+            "cargo":subprocess.check_output(["cargo","+1.101.0","--version"],text=True).strip(),
+            "cargo_lock_sha256":describe(Path("Cargo.lock"))["sha256"],
+            "zig":subprocess.check_output(["python3","-m","ziglang","version"],text=True).strip(),
+            "cargo_zigbuild":"cargo-zigbuild v0.25.1","cargo_zigbuild_install_record_sha256":describe(temp/"installed-cargo-tools")["sha256"],
+            "cargo_zigbuild_binary_sha256":(temp/"zigbuild-sha").read_text().split()[0],
+            "abi_checks":{"no_interp":True,"no_needed":True,"no_glibc_versions":True,"version_stderr_empty":True,"help_stderr_empty":True},
+            "binary":describe(Path(os.environ["BIN"])),"gzip":describe(temp/"nexus.gz"),"parts":parts}
+          assert sum(p["size"] for p in parts)==manifest["gzip"]["size"]
+          (folder/"manifest.json").write_text(json.dumps(manifest,sort_keys=True,indent=2)+"\n")
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f: print("parts="+str(len(parts)),file=f)
+          print(json.dumps(manifest,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-411-musl-manifest
+          path: ${{ runner.temp }}/native-cli-artifact/manifest.json
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 0 }}
+        with:
+          name: workspace-411-musl-part-00
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-00
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 1 }}
+        with:
+          name: workspace-411-musl-part-01
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-01
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 2 }}
+        with:
+          name: workspace-411-musl-part-02
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-02
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 3 }}
+        with:
+          name: workspace-411-musl-part-03
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-03
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 4 }}
+        with:
+          name: workspace-411-musl-part-04
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-04
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 5 }}
+        with:
+          name: workspace-411-musl-part-05
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-05
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 6 }}
+        with:
+          name: workspace-411-musl-part-06
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-06
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ steps.package.outputs.parts > 7 }}
+        with:
+          name: workspace-411-musl-part-07
+          path: ${{ runner.temp }}/native-cli-artifact/nexus.gz.part-07
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
