@@ -126,7 +126,7 @@ pub(crate) fn approval_detail(body: &Request, action: &Action) -> String {
         Request::Exec(spec) | Request::ExecWithReason { spec, .. } => argv(spec),
         Request::SessionAttach { name, .. } | Request::SessionAttachVerified { name, .. } => format!("连上终端会话 {name}"),
         Request::SessionKill { name } => format!("结束终端会话 {name}"),
-        Request::SvcConnect { name } | Request::SvcDatagram { name } => format!("连接服务 {name}"),
+        Request::SvcConnect { name } | Request::WorkspaceHttpConnect { name } | Request::SvcDatagram { name } => format!("连接服务 {name}"),
         Request::SvcGroupConnect { name, port } => format!("连接端口组 {name} 的 {port}/tcp"),
         Request::SvcGroupDatagram { name, port } => format!("向端口组 {name} 的 {port}/udp 发数据报"),
         Request::ExitConnect { target } | Request::ExitDatagram { target } => format!("经出口访问 {target}"),

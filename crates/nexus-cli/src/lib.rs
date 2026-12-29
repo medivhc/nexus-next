@@ -5446,6 +5446,62 @@ async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(session: &mut CtlClie
     }
 }
 
+/// Only the internal Workspace HTTP forwarding path uses this typed request.
+/// An old local daemon cannot decode it; do not silently fall back to Connect.
+async fn open_workspace_http<C: Ctl>(ctl: &C, node: &str, name: &str, hedged: bool) -> Result<CtlClient, (i32, &'static str, String)> {
+    let mut session = ctl.open(CtlRequest::WorkspaceHttpConnect { node: node.to_string(), name: name.to_string(), hedged }).await
+        .map_err(|_| (EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", "Workspace HTTP cancel support requires a matching local daemon".to_string()))?;
+    match session.rx.recv().await {
+        Some(CtlResponse::Ok) => Ok(session),
+        Some(CtlResponse::Error(e)) => {
+            let (code, kind) = exit_for(e.code);
+            Err((code, kind, e.message))
+        }
+        _ => Err((EXIT_INTERNAL, "internal", "Workspace HTTP cancel support unavailable; update local daemon".to_string())),
+    }
+}
+
+/// Dedicated HTTP caller owns the whole connection. Its EOF/error means abandon
+/// this request, not generic TCP half-close. The ordinary pipe() above is unchanged.
+async fn workspace_http_pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(session: &mut CtlClient, input: &mut R, output: &mut W) {
+    let tx = &session.tx;
+    let rx = &mut session.rx;
+    let upstream = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf).await {
+                Ok(n) if n > 0 => {
+                    if tx.send(Input::Stdin(buf[..n].to_vec())).await.is_err() { return false; }
+                }
+                _ => return true,
+            }
+        }
+    };
+    let downstream = async {
+        while let Some(resp) = rx.recv().await {
+            match resp {
+                CtlResponse::PipeData(b) => {
+                    if output.write_all(&b).await.is_err() || output.flush().await.is_err() { return true; }
+                }
+                _ => {
+                    let _ = output.shutdown().await;
+                    return false;
+                }
+            }
+        }
+        false
+    };
+    // Cancellation remains observable while output write is backpressured.
+    let cancelled = tokio::select! {
+        result = upstream => result,
+        result = downstream => result,
+    };
+    if cancelled {
+        // Even losing the local channel is abortive for this typed session.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), tx.send(Input::Cancel)).await;
+    }
+}
+
 /// `nexus connect <设备>/<服务>`：标准输入输出接到服务上。
 async fn connect_stdio<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, node: &str, name: &str, port: Option<u16>, stdin: &mut R, sink: &mut K) -> i32 {
     let mut session = match open_connect(ctl, node, name, port).await {

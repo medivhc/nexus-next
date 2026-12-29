@@ -28,7 +28,8 @@ pub const WIRE_VERSION: u16 = 19;
 /// 19.35: experimental Task Authority owner operations (native only).
 /// 19.36: native typed Task Authority target operations.
 /// 19.37: explicit root/authority-pinned native Task Authority owner V2.
-pub const WIRE_MINOR: u16 = 37;
+/// 19.38: native typed HTTP service connect, atomic publisher-side protocol validation.
+pub const WIRE_MINOR: u16 = 38;
 /// 单帧上限。超过即视为协议错误。
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -410,6 +411,9 @@ pub enum Request {
     TaskAuthorityTarget { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::TargetRequest },
     #[cfg(not(target_arch = "wasm32"))]
     TaskAuthorityOwnerV2 { root: PublicKey, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
+    /// Owner-device-only HTTP tunnel: validate current published protocol before opening the stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    WorkspaceHttpConnect { name: String },
 }
 
 /// 测速（R196）：对端接受的时长范围（毫秒）。
@@ -935,6 +939,8 @@ impl Request {
     pub fn class(&self) -> TrafficClass {
         match self {
             Request::Exec(_) => TrafficClass::Normal,
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::WorkspaceHttpConnect { .. } => TrafficClass::Bulk,
             Request::SvcConnect { .. }
             | Request::ExitConnect { .. }
             | Request::DriveGet { .. }
@@ -1994,6 +2000,9 @@ pub enum CtlRequest {
     TaskAuthorityOwnerContext,
     /// Owner-local activation adapter: exact daemon context, no legacy fallback.
     TaskAuthorityOwnerBoundV2 { root: PublicKey, owner: NodeId, boot: [u8; 16], roster_generation: u64, authority: NodeId, request: nexus_core_proto::task_authority::OwnerRequest },
+    /// Owner-only typed HTTP tunnel for an explicit Nexus HTTP delivery source.
+    /// Hedged attempts abort on Cancel/drop; serial attempts retain generic FIN semantics.
+    WorkspaceHttpConnect { node: String, name: String, hedged: bool },
 }
 
 /// 一台登记的签名审批设备（R137），给人看。
@@ -2872,6 +2881,35 @@ impl FrameDecoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_http_local_request_is_append_only() {
+        let old=super::CtlRequest::Connect { node:"home".into(),name:"web".into() };
+        let old_bytes=postcard::to_allocvec(&old).unwrap();
+        // Exact historical Connect discriminant; preserve ordinary clients.
+        assert_eq!(old_bytes[0],39);
+        let new=super::CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into(),hedged:true};
+        let bytes=postcard::to_allocvec(&new).unwrap();
+        // Appended after all 182 historical local variants.
+        assert_eq!(&bytes[..2],&[0xb6,0x01]);
+        assert!(matches!(postcard::from_bytes::<super::CtlRequest>(&bytes).unwrap(),
+            super::CtlRequest::WorkspaceHttpConnect {node,name,hedged:true} if node=="home" && name=="web"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn workspace_http_remote_request_is_append_only() {
+        let old=super::Request::SvcConnect { name:"web".into() };
+        assert_eq!(postcard::to_allocvec(&old).unwrap(),vec![10,3,b'w',b'e',b'b']);
+        let typed=super::Request::WorkspaceHttpConnect { name:"web".into() };
+        let bytes=postcard::to_allocvec(&typed).unwrap();
+        assert_eq!(bytes,vec![80,3,b'w',b'e',b'b']);
+        assert_eq!(typed.class(),super::TrafficClass::Bulk);
+        assert_eq!(typed.class().priority(),old.class().priority());
+        let header=super::RequestHeader::new(0,nexus_core_proto::authz::Principal::Device,&typed);
+        assert_eq!(header.minor,38);
+        assert_eq!(header.request("test").unwrap(),typed);
+    }
+
     use super::*;
     use nexus_core_proto::{NodeId, Timestamp};
 
