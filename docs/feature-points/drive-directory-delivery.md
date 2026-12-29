@@ -23,6 +23,16 @@ nexus drive deliver work:/src ./out --at <下一个完整提交号> --from <上�
 
 每个候选都必须与目标快照内容标识一致；返回的数据也会重新验长和校验。如果 HTTP 返回错误、超时、重定向或错误内容，会继续下一候选。 每个来源的时间预算为 30 秒准备时间加上按 64 KiB/s 计算的文件大小预算（128 MiB 时上限 2078 秒），超出则回退。如果所有来源都失败，错误按来源序号和类型给出 `timeout`、`transport` 或 `integrity`，不包含来源 URL 或底层错误内容。这个预算不是带宽保证，也不是流式进度。仅支持全文件交付，不支持断点续传；单个文件上限 128 MiB。保留空目录和文件的可执行位，不交付符号链接或特殊文件。JSON 报告中的 `transferred_bytes` 是成功交付的远端文件逻辑字节数，不统计失败候选的额外流量。
 
+### 显式 Nexus HTTP 来源（仅 Linux 目录交付）
+
+在有权限访问的已发布 HTTP 服务上，可以将来源 locator 写成 `nexus-http://节点/服务/文件路径?查询参数`，使用原有的 `kind: "http"` 和同一目标文件内容标识。例如：
+
+```json
+{"kind":"http","locator":"nexus-http://home/files/artifacts/file.bin","content":"<完整文件内容标识>"}
+```
+
+仅接入已发布为 HTTP 的单个 Nexus 服务，远端每次连接时检查服务协议。此明确来源不把任意 `http://`、`https://` 或 localhost 链接改成 Nexus 路由，也不支持任意代理、HTTPS 降级或 URL 内凭据。HTTP Host 为 `服务.节点.internal`，请求路径及查询参数来自 locator。旧端不支持该来源时不会自动以普通 TCP 重试；可继续独立列出的后续候选或原 Workspace 来源。在默认串行交付、仅一个来源或超过竞速大小限制时使用正常半关闭语义；仅符合 `--race` 双 HTTP 候选条件的显式 Nexus 来源使用可取消流。仍以完整内容校验与原子目录发布为准，不保证物理链路节省或更快。
+
 ### Independent Linux hosts (2026-12-22)
 
 The delivery implementation at `fa69f10` passed a synthetic transfer from

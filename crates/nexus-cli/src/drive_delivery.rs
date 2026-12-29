@@ -488,6 +488,76 @@ where
     }
 }
 
+// Explicit Nexus HTTP source locators select a named, publisher-validated
+// HTTP service; an ordinary HTTP(S) URL (including localhost) never opts in.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct NexusHttpLocator { node: String, service: String, target: String, authority: String }
+
+#[cfg(target_os = "linux")]
+fn nexus_http_locator(locator: &str) -> Result<NexusHttpLocator, AttemptFailure> {
+    let invalid=|| AttemptFailure::Rejected;
+    if locator.len()>8192 || !locator.starts_with("nexus-http://") {return Err(invalid());}
+    let url=url::Url::parse(locator).map_err(|_|invalid())?;
+    if url.scheme()!="nexus-http" || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some() || url.fragment().is_some() {return Err(invalid());}
+    let segment=|s:&str| !s.is_empty() && s.len()<=64 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-' || b==b'_');
+    let node=url.host_str().filter(|s|segment(s)).ok_or_else(invalid)?;
+    let path=url.path().strip_prefix('/').ok_or_else(invalid)?;
+    let (service,rest)=path.split_once('/').unwrap_or((path,""));
+    if !segment(service) {return Err(invalid());}
+    let mut target=format!("/{rest}");
+    if let Some(q)=url.query() {target.push('?');target.push_str(q);}
+    Ok(NexusHttpLocator {node:node.into(),service:service.into(),target,authority:format!("{service}.{node}.internal")})
+}
+
+// Explicit scoped local control session. If a losing future or timeout is
+// dropped before complete body collection, signal cancel without waiting for
+// more DATA. Even if the queue is closed/full, dropping the owned session
+// closes the local control channel (the typed pump also treats that as abort).
+#[cfg(target_os = "linux")]
+struct CancelHttpAttempt(Option<tokio::sync::mpsc::Sender<nexus_wire::Input>>);
+#[cfg(target_os = "linux")]
+impl Drop for CancelHttpAttempt {
+    fn drop(&mut self) {
+        if let Some(tx)=self.0.take() { let _=tx.try_send(nexus_wire::Input::Cancel); }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn nexus_http<C:Ctl>(ctl:&C, locator:&str, size:u64,
+    progress:Option<&tokio::sync::watch::Sender<usize>>, hedged:bool)->Result<Vec<u8>,AttemptFailure> {
+    use http_body_util::Full;
+    use hyper::{body::Bytes,header,Request};
+    let parsed=nexus_http_locator(locator)?;
+    let request=Request::get(parsed.target.as_str()).header(header::HOST,parsed.authority.as_str())
+        .body(Full::new(Bytes::new())).map_err(|_|AttemptFailure::Rejected)?;
+    // Explicit typed source is never silently reinterpreted as ordinary TCP,
+    // including UnsupportedVersion from an older peer. The file plan can
+    // still use another separately supplied source or its Workspace fallback.
+    let mut session=crate::open_workspace_http(ctl,&parsed.node,&parsed.service,hedged).await
+        .map_err(|(code,_,_)| if matches!(code,crate::EXIT_VERSION|crate::EXIT_DENIED|crate::EXIT_INVALID_INPUT|crate::EXIT_NOT_FOUND) {
+            AttemptFailure::Rejected
+        } else { AttemptFailure::Transport })?;
+    let mut cancel=CancelHttpAttempt(hedged.then(||session.tx.clone()));
+    let (client,peer)=tokio::io::duplex(256*1024);
+    let (mut rd,mut wr)=tokio::io::split(peer);
+    let transfer=delivery_http1(client,request,size as usize,progress);
+    let bridge=async {
+        if hedged {crate::workspace_http_pipe(&mut session,&mut rd,&mut wr).await;}
+        else {crate::pipe(&mut session,&mut rd,&mut wr).await;}
+    };
+    tokio::pin!(transfer,bridge);
+    let result=tokio::select! {
+        result=&mut transfer => result,
+        _=&mut bridge => transfer.await,
+    };
+    // A complete response does not need abort. checked_attempt independently
+    // verifies the exact pinned manifest before the directory is published.
+    if result.is_ok() {cancel.0=None;}
+    result.map_err(|_|AttemptFailure::Transport)
+}
+
 // An exact duplicate of the same kind and locator must not be attempted twice.
 // Keep the original order and avoid logging locators (they may be signed URLs).
 #[cfg(target_os = "linux")]
@@ -591,9 +661,11 @@ enum DeliveryHttp {
 
 #[cfg(target_os = "linux")]
 impl DeliveryHttp {
-    async fn get(&self, source: &Source, file: &File,
-                 progress: Option<&tokio::sync::watch::Sender<usize>>) -> Result<Vec<u8>, AttemptFailure> {
+    async fn get<C:Ctl>(&self, ctl:&C, source: &Source, file: &File,
+                 progress: Option<&tokio::sync::watch::Sender<usize>>, hedged:bool) -> Result<Vec<u8>, AttemptFailure> {
         match self {
+            Self::Default if source.locator.starts_with("nexus-http:") =>
+                nexus_http(ctl,&source.locator,file.size,progress,hedged).await,
             Self::Default => http(&source.locator, file.size, progress).await.map_err(|_| AttemptFailure::Transport),
             #[cfg(test)]
             Self::Bound(allowed) => {
@@ -612,12 +684,11 @@ impl DeliveryHttp {
 #[cfg(target_os = "linux")]
 async fn attempt_source<C: Ctl>(
     ctl: &C, file: &File, source: &Source,
-    progress: Option<&tokio::sync::watch::Sender<usize>>, http_mode: &DeliveryHttp,
-    file_no: usize, source_no: usize,
+    progress: Option<&tokio::sync::watch::Sender<usize>>, http_mode: &DeliveryHttp, hedged:bool,
 ) -> Result<Vec<u8>, AttemptFailure> {
     let attempt = async {
         match source.kind {
-            SourceKind::Http => http_mode.get(source, file, progress).await,
+            SourceKind::Http => http_mode.get(ctl,source,file,progress,hedged).await,
             SourceKind::Workspace => {
                 // Test mode must not mask a failed bound HTTP path by falling
                 // back to local CAS or an unbound network.
@@ -627,27 +698,30 @@ async fn attempt_source<C: Ctl>(
             }
         }
     };
+    checked_attempt(file, source_deadline(file.size), attempt).await
+}
+
+#[cfg(target_os = "linux")]
+async fn traced_attempt<C:Ctl>(ctl:&C,file:&File,source:&Source,
+    progress:Option<&tokio::sync::watch::Sender<usize>>,http_mode:&DeliveryHttp,hedged:bool,
+    file_no:usize,source_no:usize)->Result<Vec<u8>,AttemptFailure> {
+    let attempt=attempt_source(ctl,file,source,progress,http_mode,hedged);
     if source.kind == SourceKind::Http && std::env::var_os("NEXUS_DIAG_DELIVERY_ATTEMPTS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         static PROBE_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let origin = PROBE_ORIGIN.get_or_init(Instant::now);
-        let started = Instant::now();
-        let probe = AttemptProbe {
-            file_no, source_no, size:file.size, started, start_us:started.duration_since(*origin).as_micros(),
-            first_data_us:std::cell::Cell::new(None), last_data_us:std::cell::Cell::new(None),
-            bytes:std::cell::Cell::new(0), outcome:std::cell::Cell::new("dropped"),
-        };
-        ATTEMPT_PROBE.scope(probe, async {
-            let result = checked_attempt(file, source_deadline(file.size), attempt).await;
-            ATTEMPT_PROBE.with(|p| p.outcome.set(match result {
-                Ok(_) => "verified", Err(AttemptFailure::Timeout) => "timeout",
-                Err(AttemptFailure::Transport) => "transport", Err(AttemptFailure::Integrity) => "integrity",
-                Err(AttemptFailure::Rejected) => "rejected",
+        let origin=PROBE_ORIGIN.get_or_init(Instant::now);
+        let started=Instant::now();
+        let probe=AttemptProbe {file_no,source_no,size:file.size,started,start_us:started.duration_since(*origin).as_micros(),
+            first_data_us:std::cell::Cell::new(None),last_data_us:std::cell::Cell::new(None),
+            bytes:std::cell::Cell::new(0),outcome:std::cell::Cell::new("dropped")};
+        ATTEMPT_PROBE.scope(probe,async {
+            let result=attempt.await;
+            ATTEMPT_PROBE.with(|p|p.outcome.set(match result {
+                Ok(_)=>"verified",Err(AttemptFailure::Timeout)=>"timeout",Err(AttemptFailure::Transport)=>"transport",
+                Err(AttemptFailure::Integrity)=>"integrity",Err(AttemptFailure::Rejected)=>"rejected",
             }));
             result
         }).await
-    } else {
-        checked_attempt(file, source_deadline(file.size), attempt).await
-    }
+    } else {attempt.await}
 }
 
 #[cfg(target_os = "linux")]
@@ -751,7 +825,7 @@ async fn deliver_with_http<C: Ctl>(
     }
     let mut transferred_bytes = 0;
     let mut transferred = Vec::new();
-    for (file_no, file_plan) in plan.files.into_iter().enumerate() {
+    for (file_no,file_plan) in plan.files.into_iter().enumerate() {
         let file = &desired.files[&file_plan.path];
         let mut accepted = None;
         let mut failures = Vec::new();
@@ -764,8 +838,8 @@ async fn deliver_with_http<C: Ctl>(
             if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
                 let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
                 match hedge_two(
-                    attempt_source(ctl, file, source, Some(&progress_tx), http_mode, file_no, index),
-                    attempt_source(ctl, file, second, None, http_mode, file_no, index + 1),
+                    traced_attempt(ctl,file,source,Some(&progress_tx),http_mode,true,file_no,index),
+                    traced_attempt(ctl,file,second,None,http_mode,true,file_no,index+1),
                     progress_rx, HTTP_HEDGE_IDLE,
                 ).await {
                     Ok(bytes) => {
@@ -779,7 +853,7 @@ async fn deliver_with_http<C: Ctl>(
                 }
                 index += 2;
             } else {
-                match attempt_source(ctl, file, source, None, http_mode, file_no, index).await {
+                match traced_attempt(ctl,file,source,None,http_mode,false,file_no,index).await {
                     Ok(bytes) => {
                         accepted = Some(bytes);
                         break;
@@ -1450,6 +1524,116 @@ mod tests {
         assert!(!can_race(false, 1, &source, &other));
         assert!(!can_race(true, MAX_RACE_FILE + 1, &source, &other));
         assert!(!can_race(true, 1, &source, &workspace));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nexus_http_typed_locator_rejects_ambiguous_destinations() {
+        let parsed=nexus_http_locator("nexus-http://home/files/a.bin?q=1").unwrap();
+        assert_eq!(parsed,NexusHttpLocator {node:"home".into(),service:"files".into(),target:"/a.bin?q=1".into(),authority:"files.home.internal".into()});
+        for bad in ["http://127.0.0.1/a","https://home/files/a","nexus-http://home","nexus-http://home//a","nexus-http://home:80/files/a",
+                    "nexus-http://user@home/files/a","nexus-http://home/files/a#x","nexus-http://home/%66iles/a","nexus-http://home.example/files/a"] {
+            assert_eq!(nexus_http_locator(bad),Err(AttemptFailure::Rejected),"{bad}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct TestNexusHttp {
+        calls: std::cell::RefCell<Vec<(String,String,bool)>>,
+        old: bool,
+        old_local: bool,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[cfg(target_os = "linux")]
+    impl Ctl for TestNexusHttp {
+        async fn open(&self,req:CtlRequest)->io::Result<nexus_runtime::CtlClient> {
+            let (node,name,hedged)=match &req {
+                CtlRequest::WorkspaceHttpConnect {node,name,hedged}=>(node.clone(),name.clone(),*hedged),
+                _=>panic!("typed source silently changed control request"),
+            };
+            self.calls.borrow_mut().push((node,name.clone(),hedged));
+            let ((_,_,mut server),client)=nexus_runtime::ctl_session(req,None);
+            if self.old_local {drop(server);return Ok(client);}
+            if self.old {
+                server.tx.send(CtlResponse::Error(nexus_wire::WireError::new(nexus_wire::ErrorCode::UnsupportedVersion,"old remote"))).await.unwrap();
+                return Ok(client);
+            }
+            server.tx.send(CtlResponse::Ok).await.unwrap();
+            let cancelled=self.cancelled.clone();
+            tokio::spawn(async move {
+                use nexus_wire::Input;
+                let mut request=Vec::new();
+                loop {
+                    match server.rx.recv().await {
+                        Some(Input::Stdin(b))=>request.extend(b),
+                        _=>panic!("HTTP request not sent"),
+                    }
+                    if request.windows(4).any(|w|w==b"\r\n\r\n") {break;}
+                }
+                let request=String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.starts_with("get /a.bin?q=1 http/1.1\r\n"));
+                assert!(request.contains(&format!("host: {name}.home.internal")));
+                let mut response=b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n".to_vec();
+                if name!="stall" {response.extend_from_slice(b"expected");}
+                server.tx.send(CtlResponse::PipeData(response)).await.unwrap();
+                if name=="stall" {
+                    while let Some(input)=server.rx.recv().await {
+                        if matches!(&input,Input::Cancel) {
+                            cancelled.store(true,std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        assert!(!matches!(&input,Input::CloseStdin),"hedged attempt degraded to FIN");
+                    }
+                } else { let _=server.tx.send(CtlResponse::PipeEnd).await; }
+            });
+            Ok(client)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nexus_http_typed_serial_and_hedged_only_cancel_loser() {
+        let ctl=TestNexusHttp::default();
+        let expected=b"expected";
+        let file=File {content:identity(expected),size:expected.len() as u64,exec:false};
+        let serial=Source {kind:SourceKind::Http,locator:"nexus-http://home/serial/a.bin?q=1".into(),content:file.content};
+        assert_eq!(attempt_source(&ctl,&file,&serial,None,&DeliveryHttp::Default,false).await.unwrap(),expected);
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"serial".to_string(),false)]);
+        let stall=Source {locator:"nexus-http://home/stall/a.bin?q=1".into(),..serial.clone()};
+        let backup=Source {locator:"nexus-http://home/backup/a.bin?q=1".into(),..serial.clone()};
+        let (tx,rx)=tokio::sync::watch::channel(0);
+        let result=tokio::time::timeout(Duration::from_secs(3),hedge_two(
+            attempt_source(&ctl,&file,&stall,Some(&tx),&DeliveryHttp::Default,true),
+            attempt_source(&ctl,&file,&backup,None,&DeliveryHttp::Default,true),
+            rx,Duration::from_millis(20))).await.unwrap().unwrap();
+        assert_eq!(result,expected);
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"serial".to_string(),false),("home".to_string(),"stall".to_string(),true),("home".to_string(),"backup".to_string(),true)]);
+        tokio::time::timeout(Duration::from_secs(3),async {
+            while !ctl.cancelled.load(std::sync::atomic::Ordering::SeqCst) {tokio::task::yield_now().await;}
+        }).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nexus_http_typed_unsupported_never_retries_generic() {
+        let ctl=TestNexusHttp {old:true,..Default::default()};
+        let expected=b"expected";
+        let file=File {content:identity(expected),size:expected.len() as u64,exec:false};
+        let source=Source {kind:SourceKind::Http,locator:"nexus-http://home/files/a.bin?q=1".into(),content:file.content};
+        assert_eq!(attempt_source(&ctl,&file,&source,None,&DeliveryHttp::Default,true).await,Err(AttemptFailure::Rejected));
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"files".to_string(),true)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nexus_http_typed_unknown_local_daemon_never_retries_generic() {
+        let ctl=TestNexusHttp {old_local:true,..Default::default()};
+        let expected=b"expected";
+        let file=File {content:identity(expected),size:expected.len() as u64,exec:false};
+        let source=Source {kind:SourceKind::Http,locator:"nexus-http://home/files/a.bin?q=1".into(),content:file.content};
+        assert_eq!(attempt_source(&ctl,&file,&source,None,&DeliveryHttp::Default,true).await,Err(AttemptFailure::Transport));
+        assert_eq!(ctl.calls.borrow().as_slice(),&[("home".to_string(),"files".to_string(),true)]);
     }
 
     #[cfg(target_os = "linux")]

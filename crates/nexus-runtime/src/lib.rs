@@ -367,6 +367,40 @@ enum OpenError {
     Io(io::Error),
 }
 
+// Only scoped hedged HTTP uses abort=true. Generic and serial opens preserve
+// normal stream Drop/FIN semantics. A partially written request or pending
+// response can otherwise outlive cancellation of the opening future.
+struct OpeningServiceStream<C: Connection> {
+    stream: Option<C::Stream>,
+    abort: bool,
+}
+impl<C: Connection> OpeningServiceStream<C> {
+    fn new(stream: C::Stream, abort: bool) -> Self { Self { stream: Some(stream), abort } }
+    fn stream_mut(&mut self) -> &mut C::Stream { self.stream.as_mut().expect("opening stream") }
+    fn finish(mut self) -> C::Stream { self.stream.take().expect("opening stream") }
+}
+impl<C: Connection> Drop for OpeningServiceStream<C> {
+    fn drop(&mut self) {
+        if self.abort {
+            if let Some(stream) = self.stream.as_mut() { C::abort_stream(stream); }
+        }
+    }
+}
+
+// Typed HTTP clients send bytes only after CtlResponse::Ok. Any input
+// (including Cancel) or channel EOF before ACK abandons the attempt.
+// Biased selection avoids even polling the open for an abandoned request.
+// This cannot undo a remote TCP dial already sent.
+async fn before_workspace_http_ack<T>(
+    server: &mut CtlServer, open: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = server.rx.recv() => None,
+        result = open => Some(result),
+    }
+}
+
 /// R270 / F12②: 把打开执行通道的失败归类成 wire 错误。
 /// 连接超时（5 秒内没建立通道，命令尚未开始）单独标 `ConnectTimeout`，
 /// 与命令启动后超过 `--timeout` 未返回的 `ExecResult.timed_out` 区分开。
@@ -584,6 +618,7 @@ fn required_action(body: &Request, node: &str) -> Result<Option<Action>, WireErr
         | Request::Connectivity(_)
         | Request::TaskAuthorityOwner(_)
         | Request::TaskAuthorityTarget { .. }
+        | Request::TaskAuthorityOwnerV2 { .. }
         | Request::RootRotate { .. }
         | Request::JoinOffer { .. }
         | Request::WebEnroll { .. }
@@ -1503,6 +1538,22 @@ impl<T: Transport, S: System> Node<T, S> {
                 Ok(reply) => Response::TaskAuthorityOwner(reply), Err(e) => Response::Error(e),
             });
         }
+        if let Request::TaskAuthorityOwnerV2 { root, authority, request } = body {
+            // Check the explicit network/device pin before touching durable state.
+            // The authenticated transport peer, not a request field, is the owner.
+            if self.trust.borrow().root != Some(root) || self.me() != authority
+                || !matches!(header.principal, Principal::Device) {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "Task Authority owner pin or principal mismatch")));
+            }
+            // Initial own-Device client slice supports only the safe echo capability.
+            if matches!(&request, task_authority::OwnerRequest::Submit { capability, .. } if capability != "echo") {
+                return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "Task Authority V2 capability denied")));
+            }
+            return Dispatch::Reply(match self.authority_owner(peer, &header.principal, request) {
+                Ok(reply) => Response::TaskAuthorityOwnerV2 { root, authority, reply },
+                Err(e) => Response::Error(e),
+            });
+        }
         if let Request::TaskAuthorityTarget { root, authority, request } = body {
             if self.trust.borrow().root != Some(root) || self.me() != authority {
                 return Dispatch::Reply(Response::Error(err(ErrorCode::Denied, "Task Authority pin mismatch")));
@@ -1751,6 +1802,137 @@ impl<T: Transport, S: System> Node<T, S> {
             Response::TaskAuthorityOwner(reply) => Ok(CtlResponse::TaskAuthorityOwner(reply)),
             _ => Err(err(ErrorCode::UnsupportedVersion, "Task Authority response unsupported")),
         }
+    }
+
+    fn checked_owner_v2_response(root: PublicKey, authority: NodeId, owner: NodeId,
+        request: &task_authority::OwnerRequest, response: Response)
+        -> Result<CtlResponse, WireError> {
+        match response {
+            Response::TaskAuthorityOwnerV2 { root: actual_root, authority: actual_authority, reply }
+                if actual_root == root && actual_authority == authority => {
+                    use task_authority::{OwnerReply, OwnerRequest};
+                    let valid = match (request, &reply) {
+                        (OwnerRequest::Submit { target, capability, input, key, ttl_ms }, OwnerReply::Receipt(r)) => {
+                            let ttl = if *ttl_ms == 0 { nexus_core_proto::job::DEFAULT_TTL_MS } else { *ttl_ms };
+                            r.authority == authority && r.target == *target && r.job.owner == owner.to_string()
+                                && r.job.id.len() == 64 && r.job.id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                                && r.job.capability == *capability && r.job.input == *input
+                                && r.job.idempotency_key.as_deref() == Some(key.as_str())
+                                && r.job.expires_at.0 == r.job.created_at.0.saturating_add(ttl)
+                        }
+                        (OwnerRequest::Status { id }, OwnerReply::Receipt(r)) =>
+                            r.authority == authority && r.job.owner == owner.to_string() && r.job.id == *id,
+                        (OwnerRequest::Cancel { .. }, OwnerReply::Canceled) => true,
+                        _ => false,
+                    };
+                    if !valid { return Err(err(ErrorCode::Denied, "Task Authority owner reply does not match request")); }
+                    Ok(CtlResponse::TaskAuthorityOwnerV2 { root, authority, reply })
+                }
+            Response::TaskAuthorityOwnerV2 { .. } => Err(err(ErrorCode::Denied, "Task Authority owner reply pin mismatch")),
+            _ => Err(err(ErrorCode::UnsupportedVersion, "Task Authority Owner V2 response unsupported")),
+        }
+    }
+
+    // Read-only native context. Boot and roster revision are generated by the
+    // running daemon, not request input. This is not the caller's profile
+    // activation token; the trusted profile manager must also guard that.
+    fn ctl_authority_owner_context(&self) -> Result<CtlResponse, WireError> {
+        self.verify_cached_grant_if_present()?;
+        let trust = self.trust.borrow();
+        let root = trust.root.ok_or_else(|| err(ErrorCode::Denied, "Task Authority requires enrollment"))?;
+        let roster = trust.roster.as_ref().ok_or_else(|| err(ErrorCode::Denied, "Task Authority requires roster"))?;
+        let checked = roster.verify(&root).map_err(|_| err(ErrorCode::Denied, "Task Authority roster identity mismatch"))?;
+        let owner = self.me();
+        if root.0 == [0; 32] || owner.0 == [0; 32] || self.policy_epoch == [0; 16]
+            || checked.device(owner).is_none() {
+            return Err(err(ErrorCode::Denied, "Task Authority owner context unavailable"));
+        }
+        Ok(CtlResponse::TaskAuthorityOwnerContext { root, owner, boot: self.policy_epoch,
+            roster_generation: *self.roster_epoch.borrow() })
+    }
+
+    fn check_owner_bound_context(&self, root: PublicKey, owner: NodeId, boot: [u8; 16], roster_generation: u64)
+        -> Result<(), WireError> {
+        match self.ctl_authority_owner_context()? {
+            CtlResponse::TaskAuthorityOwnerContext { root: r, owner: o, boot: b, roster_generation: g }
+                if (r,o,b,g) == (root,owner,boot,roster_generation) => Ok(()),
+            _ => Err(err(ErrorCode::Denied, "Task Authority owner context changed")),
+        }
+    }
+
+    // Dedicated one-shot native path. Check after every connection await before
+    // initiating the request, and again before accepting a response. No roster
+    // push, connection-replace retry or V1 fallback under a retired context.
+    // A send already initiated may have committed despite later invalidation.
+    #[allow(clippy::too_many_arguments)]
+    async fn ctl_authority_owner_bound_v2(&self, root: PublicKey, owner: NodeId,
+        boot: [u8;16], roster_generation: u64, authority: NodeId,
+        request: task_authority::OwnerRequest) -> Result<CtlResponse, WireError> {
+        let current = || self.check_owner_bound_context(root, owner, boot, roster_generation);
+        current()?;
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::Denied, "Authority requires enrollment"))?;
+        let device = roster.device(authority).ok_or_else(|| err(ErrorCode::Denied, "Authority not in roster"))?;
+        if matches!(&request, task_authority::OwnerRequest::Submit { capability, .. } if capability != "echo") {
+            return Err(err(ErrorCode::Denied, "Task Authority V2 capability denied"));
+        }
+        if authority == self.me() {
+            current()?;
+            let reply = self.authority_owner(owner, &Principal::Device, request.clone())?;
+            return Self::checked_owner_v2_response(root, authority, owner, &request,
+                Response::TaskAuthorityOwnerV2 { root, authority, reply });
+        }
+        let unreachable = || err(ErrorCode::Unreachable, "Task Authority bound call uncertain");
+        let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(device.node_id, Proto::Rpc))
+            .await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        current()?;
+        let mut stream = tokio::time::timeout(REQUEST_TIMEOUT, conn.open_bi())
+            .await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        let body = Request::TaskAuthorityOwnerV2 { root, authority, request: request.clone() };
+        current()?;
+        conn.set_priority(&mut stream, body.class().priority());
+        let header = RequestHeader::new(self.roster_version(), Principal::Device, &body);
+        let send = async {
+            write_msg(&mut stream, &header).await?;
+            stream.shutdown().await
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, send).await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        let response = tokio::time::timeout(reply_wait(None), read_response(&mut stream))
+            .await.map_err(|_| unreachable())?.map_err(|_| unreachable())?;
+        current()?;
+        match response {
+            Response::Error(e) => Err(e),
+            response => Self::checked_owner_v2_response(root, authority, owner, &request, response),
+        }
+    }
+
+    async fn ctl_authority_owner_v2(&self, root: PublicKey, authority: NodeId, request: task_authority::OwnerRequest)
+        -> Result<CtlResponse, WireError> {
+        if self.trust.borrow().root != Some(root) {
+            return Err(err(ErrorCode::Denied, "Task Authority owner root pin mismatch"));
+        }
+        let roster = self.roster().ok_or_else(|| err(ErrorCode::Denied, "Authority requires enrollment"))?;
+        let device = roster.device(authority).ok_or_else(|| err(ErrorCode::Denied, "Authority not in roster"))?;
+        if roster.device(self.me()).is_none() {
+            return Err(err(ErrorCode::Denied, "Task Authority owner not in roster"));
+        }
+        if matches!(&request, task_authority::OwnerRequest::Submit { capability, .. } if capability != "echo") {
+            return Err(err(ErrorCode::Denied, "Task Authority V2 capability denied"));
+        }
+        self.verify_cached_grant_if_present()?;
+        if authority == self.me() {
+            let reply = self.authority_owner(self.me(), &Principal::Device, request.clone())?;
+            return Self::checked_owner_v2_response(root, authority, self.me(), &request,
+                Response::TaskAuthorityOwnerV2 { root, authority, reply });
+        }
+        // Existing authenticated Device transport to exact roster ID. No fallback
+        // to Owner V1 or direct jobs: an old peer returns UnsupportedVersion.
+        let response = self.call_node(device, Request::TaskAuthorityOwnerV2 { root, authority, request: request.clone() }, None).await?;
+        if self.trust.borrow().root != Some(root)
+            || !self.roster().is_some_and(|r| r.device(authority).is_some() && r.device(self.me()).is_some()) {
+            return Err(err(ErrorCode::Denied, "Task Authority owner pin changed during call"));
+        }
+        self.verify_cached_grant_if_present()?;
+        Self::checked_owner_v2_response(root, authority, self.me(), &request, response)
     }
 
     fn authority_target(&self, peer: NodeId, principal: &Principal, request: task_authority::TargetRequest)
@@ -2090,6 +2272,18 @@ impl<T: Transport, S: System> Node<T, S> {
                 if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
                 else { Box::pin(self.ctl_authority_owner(authority, request)).await }
             }
+            CtlRequest::TaskAuthorityOwnerContext => {
+                if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
+                else { self.ctl_authority_owner_context() }
+            }
+            CtlRequest::TaskAuthorityOwnerV2 { root, authority, request } => {
+                if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
+                else { Box::pin(self.ctl_authority_owner_v2(root, authority, request)).await }
+            }
+            CtlRequest::TaskAuthorityOwnerBoundV2 { root, owner, boot, roster_generation, authority, request } => {
+                if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
+                else { Box::pin(self.ctl_authority_owner_bound_v2(root, owner, boot, roster_generation, authority, request)).await }
+            }
             CtlRequest::TaskAuthorityTarget { root, authority, request } => {
                 if agent_ref.is_some() { Err(err(ErrorCode::Denied, "Task Authority requires Device")) }
                 else { Box::pin(self.ctl_authority_target(root, authority, request)).await }
@@ -2203,10 +2397,9 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             CtlRequest::AnchorSet { url } => self.anchor_set(url).await.map(CtlResponse::Anchor),
             CtlRequest::Connectivity(req) => self.ctl_connectivity(req).await,
-            CtlRequest::Connect { node, name } => return self.connect(&node, &name, None, agent, server, false).await,
-            CtlRequest::ConnectGroup { node, name, port } => return self.connect(&node, &name, Some(port), agent, server, false).await,
-            CtlRequest::WorkspaceHttpConnect { node, name } => return self.connect(&node, &name, None, agent, server, true).await,
-            CtlRequest::WorkspaceHttpCapability { node, name } => self.workspace_http_validate(&node, &name, agent.as_ref()).await.map(|_| CtlResponse::Ok),
+            CtlRequest::Connect { node, name } => return self.connect(&node, &name, None, agent, server, false, false).await,
+            CtlRequest::ConnectGroup { node, name, port } => return self.connect(&node, &name, Some(port), agent, server, false, false).await,
+            CtlRequest::WorkspaceHttpConnect { node, name, hedged } => return self.connect(&node, &name, None, agent, server, true, hedged).await,
             CtlRequest::PublishGroup { name, host, ports } => self.publish_group(name, host, ports).map(|path| CtlResponse::Published { path }),
             CtlRequest::ServiceGroups { node } => {
                 self.remote_groups(&node, agent_ref).await.map(|(node, groups)| CtlResponse::ServiceGroups { node, groups })
@@ -2377,10 +2570,10 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 带凭据的控制调用：凭据必须属于本网络，而且 agent 不能做管理操作。
     fn check_credential(&self, agent: &AgentCredential, req: &CtlRequest) -> Result<(), WireError> {
-        if matches!(req, CtlRequest::WorkspaceHttpConnect { .. } | CtlRequest::WorkspaceHttpCapability { .. }) {
+        if matches!(req, CtlRequest::WorkspaceHttpConnect { .. }) {
             return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires local owner"));
         }
-        if matches!(req, CtlRequest::TaskAuthorityOwner { .. } | CtlRequest::TaskAuthorityTarget { .. }) {
+        if matches!(req, CtlRequest::TaskAuthorityOwner { .. } | CtlRequest::TaskAuthorityTarget { .. } | CtlRequest::TaskAuthorityOwnerV2 { .. } | CtlRequest::TaskAuthorityOwnerContext | CtlRequest::TaskAuthorityOwnerBoundV2 { .. }) {
             return Err(err(ErrorCode::Denied, "Task Authority requires Device"));
         }
         if matches!(req, CtlRequest::FlowDecisions { .. } | CtlRequest::FlowDecision { .. }) {
@@ -2987,6 +3180,29 @@ impl<T: Transport, S: System> Node<T, S> {
         agent: Option<&AgentCredential>,
         observe: bool,
     ) -> Result<(Response, <T::Conn as Connection>::Stream, SelectedPath), OpenError> {
+        self.open_stream_reply_mode(to, body, agent, observe, false).await
+    }
+
+    async fn open_workspace_http_hedged_stream(
+        &self, to: &Device, body: Request,
+    ) -> Result<<T::Conn as Connection>::Stream, OpenError> {
+        let (response,stream,_)=self.open_stream_reply_mode(to,body,None,false,true).await?;
+        match response {
+            Response::Ok => Ok(stream),
+            Response::Error(e) if e.code==ErrorCode::StaleRoster => Err(OpenError::StaleRoster),
+            Response::Error(e) => Err(OpenError::Remote(e)),
+            other => Err(OpenError::Remote(internal(format!("对方的回应无法理解：{other:?}")))),
+        }
+    }
+
+    async fn open_stream_reply_mode(
+        &self,
+        to: &Device,
+        body: Request,
+        agent: Option<&AgentCredential>,
+        observe: bool,
+        abort_open: bool,
+    ) -> Result<(Response, <T::Conn as Connection>::Stream, SelectedPath), OpenError> {
         self.verify_cached_grant_if_present().map_err(OpenError::Remote)?;
         let timed_out = || OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时"));
         for retry_on_replace in [true, false] {
@@ -2997,10 +3213,10 @@ impl<T: Transport, S: System> Node<T, S> {
                 .map_err(|_| timed_out())?
                 .map_err(OpenError::Io)?;
             let open = async {
-                let mut stream = conn.open_bi().await?;
-                conn.set_priority(&mut stream, priority);
+                let mut stream = OpeningServiceStream::<T::Conn>::new(conn.open_bi().await?,abort_open);
+                conn.set_priority(stream.stream_mut(), priority);
                 let header = RequestHeader::new(self.roster_version(), principal, &body);
-                write_msg(&mut stream, &header).await?;
+                write_msg(stream.stream_mut(), &header).await?;
                 Ok::<_, io::Error>(stream)
             };
             let mut stream = match tokio::time::timeout(REQUEST_TIMEOUT, open).await {
@@ -3011,7 +3227,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(_) => return Err(timed_out()),
             };
             // agent 的请求可能在对方挂起等待审批（M12.1）：等回应的时限放宽到审批超时的上限。
-            let resp: Response = match tokio::time::timeout(reply_wait(agent), read_response(&mut stream)).await {
+            let resp: Response = match tokio::time::timeout(reply_wait(agent), read_response(stream.stream_mut())).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(_)) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
                 Ok(Err(e)) => return Err(OpenError::Io(e)),
@@ -3027,7 +3243,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 conn.trace_exec_connection("out");
             }
             let path = if observe && matches!(&resp, Response::Ok) { conn.selected_path() } else { (None, None) };
-            return Ok((resp, stream, path));
+            return Ok((resp, stream.finish(), path));
         }
         unreachable!()
     }
@@ -3978,14 +4194,14 @@ impl<T: Transport, S: System> Node<T, S> {
             .map(|s|s.addr).ok_or_else(|| err(ErrorCode::Denied,"Workspace HTTP tunnel requires a current published HTTP service"))
     }
 
-    /// Local control capability only: remote support and registration are
-    /// checked atomically by the real typed connect RPC, not at listener bind.
-    async fn workspace_http_validate(&self, node: &str, name: &str, agent: Option<&AgentCredential>) -> Result<(), WireError> {
+    /// Remote support and protocol are checked atomically in the typed RPC.
+    /// Abort support is needed only for an actively hedged attempt.
+    async fn workspace_http_validate(&self, node: &str, name: &str, agent: Option<&AgentCredential>, hedged: bool) -> Result<(), WireError> {
         if agent.is_some() {
             return Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires local owner"));
         }
         let device = self.resolve_for(node, None)?;
-        if device.node_id != self.me() && !<T::Conn as Connection>::supports_stream_abort() {
+        if hedged && device.node_id != self.me() && !<T::Conn as Connection>::supports_stream_abort() {
             return Err(err(ErrorCode::UnsupportedVersion, "Workspace HTTP tunnel requires explicit transport abort support"));
         }
         if !valid_segment(name) {
@@ -3996,12 +4212,12 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// `nexus connect`：调用方一侧把命令行的输入送到服务，把服务的输出送回命令行。
-    async fn connect(&self, node: &str, name: &str, port: Option<u16>, agent: Option<AgentCredential>, server: CtlServer, abortable: bool) {
-        if abortable {
+    async fn connect(&self, node: &str, name: &str, port: Option<u16>, agent: Option<AgentCredential>, mut server: CtlServer, http_only: bool, abortable: bool) {
+        if http_only {
             let validated = if port.is_some() {
                 Err(err(ErrorCode::Denied, "Workspace HTTP tunnel requires one service"))
             } else {
-                self.workspace_http_validate(node,name,agent.as_ref()).await
+                self.workspace_http_validate(node,name,agent.as_ref(),abortable).await
             };
             if let Err(e)=validated {
                 let _ = server.tx.send(CtlResponse::Error(e)).await;
@@ -4009,7 +4225,7 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         }
         let body = match port {
-            None if abortable => Request::WorkspaceHttpConnect { name: name.to_string() },
+            None if http_only => Request::WorkspaceHttpConnect { name: name.to_string() },
             None => Request::SvcConnect { name: name.to_string() },
             Some(port) => Request::SvcGroupConnect { name: name.to_string(), port },
         };
@@ -4026,7 +4242,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(e) => Err(e),
             };
             let addr = check.and_then(|()| match port {
-                None if abortable => self.workspace_http_service_addr(name),
+                None if http_only => self.workspace_http_service_addr(name),
                 None => self.service_addr(name).ok_or_else(|| err(ErrorCode::NotFound, format!("本机没有发布服务 {name}"))),
                 Some(port) => self.group_target(&device.name, name, nexus_net_core::port_group::PortProto::Tcp, port),
             });
@@ -4041,7 +4257,13 @@ impl<T: Transport, S: System> Node<T, S> {
             let (near, far) = tokio::io::duplex(256 * 1024);
             let client = async {
                 let mut near = near;
-                match read_response(&mut near).await {
+                let response=if abortable {
+                    match before_workspace_http_ack(&mut server,read_response(&mut near)).await {
+                        Some(result)=>result,
+                        None=>return true,
+                    }
+                } else {read_response(&mut near).await};
+                match response {
                     Ok(Response::Ok) if abortable => self.pump_workspace_http(near, server, |_| {}).await,
                     Ok(Response::Ok) => { self.pump_pipe(near, server).await; false },
                     Ok(Response::Error(e)) => {
@@ -4060,6 +4282,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 // future on cancellation; a normal completion still drains.
                 tokio::pin!(service, client);
                 tokio::select! {
+                    biased;
                     cancelled = &mut client => {
                         if !cancelled { service.await; }
                     }
@@ -4071,14 +4294,22 @@ impl<T: Transport, S: System> Node<T, S> {
             return;
         }
         for attempt in 0..2 {
-            let failure = match self.open_stream(&device, body.clone(), agent.as_ref()).await {
+            let opened=if abortable {
+                match before_workspace_http_ack(&mut server,self.open_workspace_http_hedged_stream(&device,body.clone())).await {
+                    Some(result)=>result,
+                    None=>return,
+                }
+            } else {self.open_stream(&device,body.clone(),agent.as_ref()).await};
+            let failure = match opened {
                 Ok(stream) => {
                     if abortable { self.pump_workspace_http(stream,server,<T::Conn as Connection>::abort_stream).await; }
                     else { self.pump_pipe(stream,server).await; }
                     return;
                 }
                 Err(OpenError::StaleRoster) if attempt == 0 => {
-                    let _ = self.push_roster(device.node_id).await;
+                    if abortable {
+                        if before_workspace_http_ack(&mut server,self.push_roster(device.node_id)).await.is_none() {return;}
+                    } else {let _ = self.push_roster(device.node_id).await;}
                     continue;
                 }
                 Err(OpenError::StaleRoster) => internal("对方的名册始终比本机旧"),
@@ -6220,10 +6451,10 @@ mod tests {
             node.publish("web".into(),addr,"http".into(),vec![]).unwrap();
             let (local,mut producer)=tokio::io::duplex(4096);
             state.tcp_targets.borrow_mut().insert(addr,local);
-            node.workspace_http_validate("home","web",None).await.unwrap();
+            node.workspace_http_validate("home","web",None,true).await.unwrap();
             assert!(state.tcp_targets.borrow().contains_key(&addr),"capability check opened upstream");
-            let ((_,_,server),mut client)=ctl_session(CtlRequest::Connect { node:"home".into(),name:"web".into() },None);
-            let connect=node.connect("home","web",None,None,server,abortable);
+            let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect { node:"home".into(),name:"web".into(),hedged:abortable },None);
+            let connect=node.connect("home","web",None,None,server,true,abortable);
             let producer_task=async {
                 let mut request=[0u8;3];
                 producer.read_exact(&mut request).await.unwrap();
@@ -6276,9 +6507,9 @@ mod tests {
         node.publish("tcp".into(),addr,"tcp".into(),vec![]).unwrap();
         let (local,_peer)=tokio::io::duplex(128);
         state.tcp_targets.borrow_mut().insert(addr,local);
-        assert!(node.workspace_http_validate("home","tcp",None).await.is_err());
-        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"tcp".into()},None);
-        node.connect("home","tcp",None,None,server,true).await;
+        assert!(node.workspace_http_validate("home","tcp",None,false).await.is_err());
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"tcp".into(),hedged:false},None);
+        node.connect("home","tcp",None,None,server,true,false).await;
         assert!(matches!(client.rx.recv().await,Some(CtlResponse::Error(_))));
         assert!(state.tcp_targets.borrow().contains_key(&addr),"typed denial opened non-HTTP upstream");
     }
@@ -6369,10 +6600,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_http_pre_ack_cancel_never_dials_already_abandoned_service() {
+        let state=Rc::new(TestState::default());
+        let node=Node::new(TestTransport::default(),TestSystem(state.clone()),"home").unwrap();
+        node.init(None).unwrap();
+        let addr="127.0.0.1:19195".parse().unwrap();
+        node.publish("web".into(),addr,"http".into(),vec![]).unwrap();
+        let (local,_producer)=tokio::io::duplex(4096);
+        state.tcp_targets.borrow_mut().insert(addr,local);
+        for explicit in [true,false] {
+            let ((_,_,server),client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into(),hedged:true},None);
+            if explicit {client.tx.send(Input::Cancel).await.unwrap();}
+            drop(client);
+            node.connect("home","web",None,None,server,true,true).await;
+            assert!(state.tcp_targets.borrow().contains_key(&addr),"abandoned request dialed service");
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_http_pre_ack_cancel_drops_in_flight_open() {
+        struct OnDrop<'a>(&'a Cell<bool>);
+        impl Drop for OnDrop<'_> { fn drop(&mut self) {self.0.set(true);} }
+        let ((_,_,mut server),client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into(),hedged:true},None);
+        let started=Notify::new();
+        let dropped=Cell::new(false);
+        let open=async {
+            let _guard=OnDrop(&dropped);
+            started.notify_one();
+            std::future::pending::<()>().await;
+        };
+        let cancel=async {started.notified().await;client.tx.send(Input::Cancel).await.unwrap();};
+        let (answer,())=tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::join!(before_workspace_http_ack(&mut server,open),cancel)
+        }).await.unwrap();
+        assert_eq!(answer,None);
+        assert!(dropped.get());
+    }
+
+    #[test]
+    fn workspace_http_opening_stream_reset_only_when_scoped_and_unfinished() {
+        std::thread_local! { static RESET_COUNT:Cell<u32> = const {Cell::new(0)}; }
+        struct AbortConnection;
+        impl Connection for AbortConnection {
+            type Stream=DuplexStream;
+            fn remote(&self)->NodeId {unreachable!()}
+            fn path_kind(&self)->Option<nexus_core_proto::PathKind> {None}
+            fn supports_stream_abort()->bool {true}
+            fn abort_stream(_: &mut DuplexStream) {RESET_COUNT.with(|x|x.set(x.get()+1));}
+            async fn open_bi(&self)->io::Result<DuplexStream> {unreachable!()}
+            async fn accept_bi(&self)->io::Result<Option<DuplexStream>> {unreachable!()}
+        }
+        RESET_COUNT.with(|x|x.set(0));
+        let (a,_b)=tokio::io::duplex(4096);
+        drop(OpeningServiceStream::<AbortConnection>::new(a,false));
+        assert_eq!(RESET_COUNT.with(Cell::get),0);
+        let (a,_b)=tokio::io::duplex(4096);
+        drop(OpeningServiceStream::<AbortConnection>::new(a,true).finish());
+        assert_eq!(RESET_COUNT.with(Cell::get),0);
+        let (a,_b)=tokio::io::duplex(4096);
+        drop(OpeningServiceStream::<AbortConnection>::new(a,true));
+        assert_eq!(RESET_COUNT.with(Cell::get),1);
+    }
+
+    #[tokio::test]
     async fn workspace_http_cancel_preempts_backpressured_response() {
         let node=Node::new(TestTransport::default(),TestSystem(Rc::default()),"home").unwrap();
         let (stream,mut producer)=tokio::io::duplex(64*1024);
-        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into()},None);
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"home".into(),name:"web".into(),hedged:true},None);
         let aborted=Cell::new(false);
         let pump=node.pump_workspace_http(stream,server,|_|aborted.set(true));
         let writer=tokio::spawn(async move { producer.write_all(&vec![0u8;4*1024*1024]).await });
@@ -6396,8 +6690,11 @@ mod tests {
         roster.devices.push(Device {node_id:NodeId([2;32]),name:"peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
         roster.version+=1;
         node.trust.borrow_mut().roster=Some(roster.sign(&root));
-        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"peer".into(),name:"web".into()},None);
-        node.connect("peer","web",None,None,server,true).await;
+        // Serial typed connect does not require stream reset support; it still
+        // validates HTTP on the publisher when the actual typed RPC is sent.
+        node.workspace_http_validate("peer","web",None,false).await.unwrap();
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::WorkspaceHttpConnect {node:"peer".into(),name:"web".into(),hedged:true},None);
+        node.connect("peer","web",None,None,server,true,true).await;
         assert!(matches!(client.rx.recv().await,Some(CtlResponse::Error(e)) if e.code==ErrorCode::UnsupportedVersion));
         // TestTransport connect/open is unreachable without a configured network.
         // Receiving this error proves the typed path did not try a generic fallback.

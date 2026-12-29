@@ -15,6 +15,15 @@ pub mod doctor;
 pub mod drive;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod source_authority;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+pub mod task_intent_store;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+pub mod task_owner_context;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod task_profile_activation;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use task_profile_activation::{AndroidOwnerActivation,begin_android_owner_runtime,retire_android_owner_runtime,AndroidForegroundTasks,AndroidPendingTask,AndroidForegroundPreview,AndroidConfirmedTask};
 #[doc(hidden)]
 pub mod android_delivery_path;
 pub mod enrollment;
@@ -380,9 +389,6 @@ pub enum Cmd {
         /// 在本机这个地址上监听，每个连接各自接到服务
         #[arg(long, value_name = "地址:端口")]
         listen: Option<String>,
-        /// 内部 Workspace HTTP 专用的一次性转发；普通 TCP 半关闭不能用。
-        #[arg(long, hide = true, requires = "listen", conflicts_with_all = ["share", "port"])]
-        workspace_http_cancel: bool,
         /// 临时分享链接（https://…/#share=… 或 nexus://share#share=…）：以访客身份连到被分享的服务
         #[arg(long, value_name = "分享链接")]
         share: Option<String>,
@@ -2230,23 +2236,12 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
             (CtlRequest::Publish { name: name.clone(), addr, proto, env: pairs }, *json)
         }
         Cmd::Unpublish { name, json } => (CtlRequest::Unpublish { name: name.clone() }, *json),
-        Cmd::Connect { share: Some(link), listen, workspace_http_cancel, .. } => {
-            if *workspace_http_cancel {
-                return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel is not a share");
-            }
-            return Box::pin(share_guest::run(link, listen.as_deref(), sink)).await;
-        }
-        Cmd::Connect { target, listen, port, workspace_http_cancel, .. } => {
+        Cmd::Connect { share: Some(link), listen, .. } => return Box::pin(share_guest::run(link, listen.as_deref(), sink)).await,
+        Cmd::Connect { target, listen, port, .. } => {
             let target = target.as_deref().unwrap_or_default();
             let Some((node, name)) = target.split_once('/').filter(|(n, s)| !n.is_empty() && !s.is_empty()) else {
                 return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("服务的路径应为 <设备>/<服务>：{target}"));
             };
-            if *workspace_http_cancel {
-                if port.is_some() || listen.is_none() {
-                    return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel requires a dedicated loopback service listener");
-                }
-                return workspace_http_listen(ctl, node, name, listen.as_deref().unwrap_or_default(), sink).await;
-            }
             return match listen {
                 None => connect_stdio(ctl, node, name, *port, stdin, sink).await,
                 Some(addr) => connect_listen(ctl, node, name, *port, addr, sink).await,
@@ -2815,6 +2810,8 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         | CtlResponse::JobListPage(_)
         | CtlResponse::TaskAuthorityOwner(_)
         | CtlResponse::TaskAuthorityTarget(_)
+        | CtlResponse::TaskAuthorityOwnerV2 { .. }
+        | CtlResponse::TaskAuthorityOwnerContext { .. }
         | CtlResponse::Drive(_) => {
             return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解")
         }
@@ -5451,8 +5448,8 @@ async fn pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(session: &mut CtlClie
 
 /// Only the internal Workspace HTTP forwarding path uses this typed request.
 /// An old local daemon cannot decode it; do not silently fall back to Connect.
-async fn open_workspace_http<C: Ctl>(ctl: &C, node: &str, name: &str) -> Result<CtlClient, (i32, &'static str, String)> {
-    let mut session = ctl.open(CtlRequest::WorkspaceHttpConnect { node: node.to_string(), name: name.to_string() }).await
+async fn open_workspace_http<C: Ctl>(ctl: &C, node: &str, name: &str, hedged: bool) -> Result<CtlClient, (i32, &'static str, String)> {
+    let mut session = ctl.open(CtlRequest::WorkspaceHttpConnect { node: node.to_string(), name: name.to_string(), hedged }).await
         .map_err(|_| (EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", "Workspace HTTP cancel support requires a matching local daemon".to_string()))?;
     match session.rx.recv().await {
         Some(CtlResponse::Ok) => Ok(session),
@@ -5502,57 +5499,6 @@ async fn workspace_http_pipe<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(sessio
     if cancelled {
         // Even losing the local channel is abortive for this typed session.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), tx.send(Input::Cancel)).await;
-    }
-}
-
-async fn workspace_http_listen<C: Ctl, K: Sink>(ctl: &C, node: &str, name: &str, listen: &str, sink: &mut K) -> i32 {
-    let addr: std::net::SocketAddr = match listen.parse::<std::net::SocketAddr>() {
-        Ok(a) if a.ip().is_loopback() => a,
-        _ => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", "Workspace HTTP tunnel requires a loopback address"),
-    };
-    // Local capability check only. Actual remote protocol support and HTTP
-    // registration are established by the first typed connection; no probe.
-    match call(ctl, CtlRequest::WorkspaceHttpCapability { node: node.to_string(), name: name.to_string() }).await {
-        Ok(CtlResponse::Ok) => {}
-        Ok(CtlResponse::Error(e)) => {
-            let (code,kind)=exit_for(e.code);
-            return fail(sink,code,kind,&e.message);
-        }
-        _ => return fail(sink,EXIT_INTERNAL,"internal","Workspace HTTP capability unavailable; update local daemon"),
-    }
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => return fail(sink, EXIT_INVALID_INPUT, "invalid_input", &format!("Workspace HTTP tunnel: {e}")),
-    };
-    let local = listener.local_addr().unwrap_or(addr);
-    sink.out(format!("{node}/{name} → {local}（按 Ctrl-C 停止）\n").as_bytes());
-    let conns = futures_util::stream::FuturesUnordered::new();
-    tokio::pin!(conns);
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((socket, _)) = accepted else { continue };
-                conns.push(async move {
-                    let started=std::time::Instant::now();
-                    let opened=open_workspace_http(ctl, node, name).await;
-                    if std::env::var_os("NEXUS_DIAG_HTTP_FORWARD_OPEN").as_deref()==Some(std::ffi::OsStr::new("1")) {
-                        eprintln!("NX_HTTP_FORWARD_OPEN {} {}",started.elapsed().as_micros(),u8::from(opened.is_ok()));
-                    }
-                    let mut session = opened.map_err(|(code,kind,_)| (code,kind))?;
-                    let (mut rd, mut wr) = socket.into_split();
-                    workspace_http_pipe(&mut session, &mut rd, &mut wr).await;
-                    Ok::<(), (i32, &'static str)>(())
-                });
-            }
-            Some(result) = futures_util::StreamExt::next(&mut conns), if !conns.is_empty() => {
-                if let Err((code, kind)) = result {
-                    // No raw URLs or peer messages; explicit version failure
-                    // ends this opt-in listener, never silently opens generic.
-                    sink.err(format!("Workspace HTTP connection failed: {kind}\n").as_bytes());
-                    if code == EXIT_VERSION { return code; }
-                }
-            }
-        }
     }
 }
 
@@ -5682,12 +5628,7 @@ async fn forward_forever<C: Ctl>(ctl: &C, listener: &tokio::net::TcpListener, no
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { continue };
                 conns.push(async move {
-                    let started=std::time::Instant::now();
-                    let opened=open_connect(ctl, node, name, port).await;
-                    if std::env::var_os("NEXUS_DIAG_HTTP_FORWARD_OPEN").as_deref()==Some(std::ffi::OsStr::new("1")) {
-                        eprintln!("NX_HTTP_FORWARD_OPEN {} {}",started.elapsed().as_micros(),u8::from(opened.is_ok()));
-                    }
-                    let Ok(mut session) = opened else { return };
+                    let Ok(mut session) = open_connect(ctl, node, name, port).await else { return };
                     let (mut rd, mut wr) = socket.into_split();
                     pipe(&mut session, &mut rd, &mut wr).await;
                 });
@@ -7330,105 +7271,6 @@ pub fn install_ssh_config_at(
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn workspace_http_old_local_daemon_does_not_fallback() {
-        use super::{Ctl, open_workspace_http};
-        use nexus_runtime::{CtlClient, ctl_session};
-        use nexus_wire::CtlRequest;
-        struct Old(std::cell::Cell<u32>);
-        impl Ctl for Old {
-            async fn open(&self, req: CtlRequest) -> std::io::Result<CtlClient> {
-                self.0.set(self.0.get()+1);
-                assert!(matches!(req, CtlRequest::WorkspaceHttpConnect { .. } | CtlRequest::WorkspaceHttpCapability { .. }));
-                let (call, client)=ctl_session(req,None);
-                drop(call); // old decoder closes the unknown local request
-                Ok(client)
-            }
-        }
-        let old=Old(std::cell::Cell::new(0));
-        assert!(open_workspace_http(&old,"home","web").await.is_err());
-        assert_eq!(old.0.get(),1);
-        let mut sink=super::Captured::default();
-        assert_ne!(super::workspace_http_listen(&old,"home","web","127.0.0.1:0",&mut sink).await,0);
-        assert_eq!(old.0.get(),2); // capability only, never an upstream connect probe
-    }
-
-    #[tokio::test]
-    async fn workspace_http_old_remote_version_ends_listener_without_generic_fallback() {
-        use super::{Ctl,Sink};
-        use nexus_runtime::{CtlClient,ctl_session};
-        use nexus_wire::{CtlRequest,CtlResponse,ErrorCode,WireError};
-        use std::cell::{Cell,RefCell};
-        use std::rc::Rc;
-        use tokio::io::AsyncReadExt;
-        struct OldRemote { capabilities:Cell<u32>, typed:Cell<u32> }
-        impl Ctl for OldRemote {
-            async fn open(&self, req:CtlRequest)->std::io::Result<CtlClient> {
-                let response=match &req {
-                    CtlRequest::WorkspaceHttpCapability { .. } => {
-                        self.capabilities.set(self.capabilities.get()+1);CtlResponse::Ok
-                    }
-                    CtlRequest::WorkspaceHttpConnect { .. } => {
-                        self.typed.set(self.typed.get()+1);
-                        CtlResponse::Error(WireError::new(ErrorCode::UnsupportedVersion,"old remote"))
-                    }
-                    _ => panic!("unexpected generic fallback"),
-                };
-                let ((_,_,server),client)=ctl_session(req,None);
-                server.tx.try_send(response).unwrap();
-                Ok(client)
-            }
-        }
-        struct Capture { address:Rc<RefCell<Option<std::net::SocketAddr>>>, ready:Rc<tokio::sync::Notify>, errors:Vec<u8> }
-        impl Sink for Capture {
-            fn out(&mut self, bytes:&[u8]) {
-                let text=std::str::from_utf8(bytes).unwrap();
-                let addr=text.split(" → ").nth(1).unwrap().split('（').next().unwrap().parse().unwrap();
-                *self.address.borrow_mut()=Some(addr);
-                self.ready.notify_one();
-            }
-            fn err(&mut self, bytes:&[u8]) {self.errors.extend_from_slice(bytes);}
-        }
-        let old=OldRemote { capabilities:Cell::new(0),typed:Cell::new(0) };
-        let address=Rc::new(RefCell::new(None));
-        let ready=Rc::new(tokio::sync::Notify::new());
-        let mut sink=Capture {address:address.clone(),ready:ready.clone(),errors:vec![]};
-        let listen=super::workspace_http_listen(&old,"home","web","127.0.0.1:0",&mut sink);
-        let call=async {
-            ready.notified().await;
-            let addr=(*address.borrow()).unwrap();
-            let mut tcp=tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut data=Vec::new();
-            let _=tcp.read_to_end(&mut data).await;
-            assert!(data.is_empty(),"unsupported remote returned service data");
-        };
-        let (code,())=tokio::time::timeout(std::time::Duration::from_secs(3),async {tokio::join!(listen,call)}).await.unwrap();
-        assert_eq!(code,super::EXIT_VERSION);
-        assert_eq!(old.capabilities.get(),1);
-        assert_eq!(old.typed.get(),1);
-        assert!(std::str::from_utf8(&sink.errors).unwrap().contains("version"));
-        let addr=(*address.borrow()).unwrap();
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err(),"unsupported remote left listener active");
-    }
-
-    #[tokio::test]
-    async fn workspace_http_client_eof_emits_explicit_cancel() {
-        use tokio::io::AsyncWriteExt;
-        use nexus_runtime::ctl_session;
-        use nexus_wire::{CtlRequest, Input};
-        let ((_,_,mut server),mut session)=ctl_session(CtlRequest::WorkspaceHttpConnect { node:"home".into(), name:"web".into() },None);
-        let (mut caller,mut input)=tokio::io::duplex(128);
-        let mut output=tokio::io::sink();
-        let transfer=super::workspace_http_pipe(&mut session,&mut input,&mut output);
-        let trigger=async {
-            caller.write_all(b"GET").await.unwrap();
-            assert_eq!(server.rx.recv().await,Some(Input::Stdin(b"GET".to_vec())));
-            caller.shutdown().await.unwrap();
-            assert_eq!(server.rx.recv().await,Some(Input::Cancel));
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async { tokio::join!(transfer,trigger); }).await.unwrap();
-    }
-
     // covers: R263
     #[test]
     fn ssh_config_block_contains_expected_entries() {

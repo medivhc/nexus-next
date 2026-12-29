@@ -286,6 +286,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
         Request::JobListPage { capability: None, limit: 2, cursor: None },
         Request::TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerRequest::Status { id: "0102".into() }),
         Request::TaskAuthorityTarget { root: nexus_core_proto::PublicKey([1;32]), authority: NodeId([2;32]), request: nexus_core_proto::task_authority::TargetRequest::ClaimNext { capability: "echo".into(), worker: "w".into(), lease_ms: 1000 } },
+        Request::TaskAuthorityOwnerV2 { root: nexus_core_proto::PublicKey([1;32]), authority: NodeId([2;32]), request: nexus_core_proto::task_authority::OwnerRequest::Status { id: "0102".into() } },
     ];
     all.into_iter()
         .map(|r| {
@@ -371,6 +372,7 @@ fn request_samples() -> Vec<(&'static str, Request)> {
                 Request::JobListPage { .. } => "request.job_list_page",
                 Request::TaskAuthorityOwner(_) => "request.task_authority_owner",
                 Request::TaskAuthorityTarget { .. } => "request.task_authority_target",
+                Request::TaskAuthorityOwnerV2 { .. } => "request.task_authority_owner_v2",
             };
             (name, r)
         })
@@ -573,6 +575,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
         Response::JobListPage(nexus_wire::JobPage { jobs: vec![], next_cursor: None }),
         Response::TaskAuthorityOwner(nexus_core_proto::task_authority::OwnerReply::Canceled),
         Response::TaskAuthorityTarget(nexus_core_proto::task_authority::TargetReply::Accepted),
+        Response::TaskAuthorityOwnerV2 { root: nexus_core_proto::PublicKey([1;32]), authority: NodeId([2;32]), reply: nexus_core_proto::task_authority::OwnerReply::Canceled },
     ];
     all.into_iter()
         .map(|r| {
@@ -623,6 +626,7 @@ fn response_samples() -> Vec<(&'static str, Response)> {
                 Response::JobListPage(_) => "response.job_list_page",
                 Response::TaskAuthorityOwner(_) => "response.task_authority_owner",
                 Response::TaskAuthorityTarget(_) => "response.task_authority_target",
+                Response::TaskAuthorityOwnerV2 { .. } => "response.task_authority_owner_v2",
             };
             (name, r)
         })

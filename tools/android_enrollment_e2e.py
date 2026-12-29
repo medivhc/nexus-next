@@ -98,19 +98,19 @@ class Device:
     def shell(self, *args, check=True, timeout=60):
         return self.adb("shell", shlex.join(map(str, args)), check=check, timeout=timeout)
 
-    def nexus_raw(self, *args, timeout=45, data_dir=DATA):
+    def nexus_raw(self, *args, timeout=45, data_dir=DATA, json_flag=True):
         return subprocess.run(
             [
                 self.adb_bin, "-s", self.serial, "shell",
-                shlex.join(["env", f"NEXUS_DATA_DIR={data_dir}", f"{self.remote}/nexus", *args, "--json"]),
+                shlex.join(["env", f"NEXUS_DATA_DIR={data_dir}", f"{self.remote}/nexus", *args, *(["--json"] if json_flag else [])]),
             ],
             capture_output=True,
             text=True,
             timeout=timeout,
         )
 
-    def nexus(self, *args, check=True, timeout=45, data_dir=DATA):
-        p = self.nexus_raw(*args, timeout=timeout, data_dir=data_dir)
+    def nexus(self, *args, check=True, timeout=45, data_dir=DATA, json_flag=True):
+        p = self.nexus_raw(*args, timeout=timeout, data_dir=data_dir, json_flag=json_flag)
         if check and p.returncode != 0:
             raise RuntimeError(
                 f"Android nexus {' '.join(args)} 失败（{p.returncode}）\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}"
@@ -389,9 +389,25 @@ def host_fixture(stack, args, work, proof):
             raise RuntimeError(f"admin {' '.join(cmd)} 失败（{p.returncode}）：{p.stdout}{p.stderr}")
         return json.loads(p.stdout)
 
-    admin("init", "--skip-recovery-check", "--name", "admin")
+    initialized = admin("init", "--skip-recovery-check", "--name", "admin")
     admin("publish", "web", "--port", str(http.server_port), "--proto", "http")
     admin("service", "health-check", "web", "--http-path", "/health")
+    def enable_authority(owner, target):
+        # Test-only local disposable host. Never expose a production grant.
+        assert os.environ.get("NEXUS_OWNER_TASK_SCREEN_FIXTURE") == "1"
+        config = {"mode":"initialize", "policy":{
+            "root":list(bytes.fromhex(initialized["root"])),
+            "authority":list(bytes.fromhex(initialized["node_id"])),
+            "revision":1, "grants":[{"submitter":list(bytes.fromhex(owner)),
+                 "target":list(bytes.fromhex(target)), "capability":"echo"}]}}
+        (data_dir/"task-authority.json").write_text(json.dumps(config),encoding="utf-8")
+        stop_process(admin_proc)
+        with (work/"authority-restart.log").open("w") as log:
+            proc = subprocess.Popen([*base,"daemon","--name","admin","--relay",r_url,
+                "--no-discovery","--rendezvous","disabled"],env=env,stdout=log,stderr=log)
+        stack.callback(stop_process, proc)
+        wait_for("real authority restart", lambda: (data_dir/"ctl.sock").is_socket() and proc.poll() is None, timeout=45)
+    admin.enable_authority=enable_authority
     return r_url, disc_url, admin, records
 
 
@@ -681,8 +697,119 @@ def check_profile_enrollment(stack, args, work, device, old_admin, original_rela
                             device.nexus("status", "admin", data_dir=staged_dir, check=False)), timeout=55)
     signed_admin = next(row for row in admin("ls")["devices"] if row["self"])
     assert received["node_id"] == signed_admin["node_id"], "must connect to the new network, not the old admin"
+    if os.environ.get("NEXUS_OWNER_LIFECYCLE_FIXTURE") == "1":
+        def owner_marker(mark):
+            return device.shell("cat", f"{staged_dir}/daemon.log", check=False).splitlines().count(mark)
+        wait_for("new profile owner context ready", lambda: owner_marker("TASK_OWNER_LIFECYCLE_READY") == 1, timeout=30)
+        identity = device.shell("sha256sum", f"{staged_dir}/task-authority-profile-id-v1").split()[0]
+        assert len(identity) == 64
+        before_retire = owner_marker("TASK_OWNER_LIFECYCLE_RETIRED")
+        if os.environ.get("NEXUS_OWNER_TASK_SCREEN_FIXTURE") == "1":
+            owner = device.nexus("status", data_dir=staged_dir)["node_id"]
+            target = signed_admin["node_id"]
+            admin.enable_authority(owner,target)
+            wait_for("authority reconnected",lambda: device.nexus("status","admin",data_dir=staged_dir,check=False).get("online"),timeout=70)
+            def open_task_screen():
+                device.shell("am","start","-W","-n",f"{APP}/.MainActivity")
+                device.wait_tap_scrolling("native task entry",lambda v:v=="task_authority_open",timeout=40)
+            def upward():
+                size=device.shell("wm","size")
+                w,h=map(int,re.findall(r"(\d+)x(\d+)",size)[-1])
+                for _ in range(4):device.shell("input","swipe",w//2,h//3,w//2,4*h//5,300)
+            def preview_values():
+                for value in device.ui_values():
+                    if value.startswith("{") and '"intent_id"' in value:
+                        try:return json.loads(value)
+                        except json.JSONDecodeError:continue
+                return None
+            def read_preview():
+                upward()
+                # Preview below fields, potentially below fold at default density.
+                def scan():
+                    result=preview_values()
+                    if result:return result
+                    size=device.shell("wm","size")
+                    w,h=map(int,re.findall(r"(\d+)x(\d+)",size)[-1])
+                    device.shell("input","swipe",w//2,4*h//5,w//2,h//3,400)
+                    return None
+                return wait_for("exact native preview",scan,timeout=30)
+            def screen_tap(label):
+                device.wait_tap_scrolling(label,lambda v:v==label,timeout=40)
+            open_task_screen()
+            for label,value in [("task_authority_id",target),("task_authority_target",target),("task_authority_input","native-screen-echo")]:
+                screen_tap(label)
+                device.shell("input","text",value)
+                device.shell("input","keyevent","KEYCODE_BACK")
+            screen_tap("task_authority_draft")
+            shown=read_preview()
+            assert shown["authority_hex"]==target and shown["target_hex"]==target and shown["owner_hex"]==owner
+            assert shown["input_hex"]==b"native-screen-echo".hex() and shown["state"]=="local_draft"
+            intent_id=shown["intent_id"]
+            draft_path=f"{staged_dir}/task-authority-intents-v1/{intent_id}.json"
+            before=device.shell("sha256sum",draft_path)
+            screen_tap("task_authority_dismiss")
+            assert device.shell("sha256sum",draft_path)==before
+            # Retire the whole native screen, then reopen the persisted record.
+            device.shell("input","keyevent","KEYCODE_BACK")
+            open_task_screen()
+            screen_tap("task_authority_record_"+intent_id)
+            assert read_preview()==shown
+            screen_tap("task_authority_confirm")
+            # The native receipt is durably stored asynchronously; compare to the
+            # independent owner CLI status, not merely a UI success message.
+            wait_for("durable native submit changed draft",lambda: device.shell("sha256sum",draft_path)!=before,timeout=30)
+            def receipt_view():
+                upward(); screen_tap("task_authority_refresh"); screen_tap("task_authority_record_"+intent_id)
+                value=read_preview()
+                return value if value["state"]=="authority_confirmed_not_executed" else None
+            receipt=wait_for("authority receipt in Android record",receipt_view,timeout=70)
+            job=receipt["authority_receipt_job_id"]
+            # Authority status always emits JSON; it does not accept --json.
+            remote=device.nexus("job","authority","status","--authority",target,
+                "--reason","verify disposable Android task receipt",job,data_dir=staged_dir,json_flag=False)
+            assert remote["schema"]=="nexus.task-authority.receipt.v1"
+            assert bytes(remote["authority"]).hex()==target and bytes(remote["target"]).hex()==target
+            authority_job=remote["job"]
+            assert authority_job["id"]==job and authority_job["status"]=="queued" and authority_job["owner"]==owner
+            assert authority_job["capability"]=="echo" and authority_job["input_bytes"]==len(b"native-screen-echo")
+            assert receipt["input_hex"]==b"native-screen-echo".hex()
+            # Status deliberately redacts the input bytes. Independently check the
+            # exact queued Job prefix in the isolated authority's persisted postcard
+            # snapshot, without logging or decoding any claim token. This prefix is
+            # pinned to core Job field order and Queued enum index 0; all fixture
+            # strings are short ASCII, so their postcard length is one byte.
+            def short_field(value):
+                assert isinstance(value, bytes) and len(value)<128
+                return bytes([len(value)])+value
+            prefix=(short_field(job.encode("ascii"))+short_field(b"echo")+
+                    short_field(owner.encode("ascii"))+b"\x00"+
+                    short_field(b"native-screen-echo"))
+            snapshot=(directory/"admin"/"authority-jobs-v1.bin").read_bytes()
+            assert snapshot.count(prefix)==1, "authority must durably persist the exact queued input for this job"
+            device.shell("input","keyevent","KEYCODE_BACK")
+            print("TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_RECEIPT_PASS")
     device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
     wait_for("断开第二个网络", lambda: not device.shell("sh", "-c", f"test -S {staged_dir}/ctl.sock && echo running", check=False), timeout=35)
+    if os.environ.get("NEXUS_OWNER_LIFECYCLE_FIXTURE") == "1":
+        assert owner_marker("TASK_OWNER_LIFECYCLE_RETIRED") > before_retire
+        device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation",
+                     "--es", "name", "second-phone", "--es", "relay", relay,
+                     "--ez", "discovery", "false", "--es", "rendezvous", "disabled")
+        wait_for("same profile owner context re-ready", lambda: owner_marker("TASK_OWNER_LIFECYCLE_READY") == 2, timeout=60)
+        assert device.shell("sha256sum", f"{staged_dir}/task-authority-profile-id-v1").split()[0] == identity
+        if os.environ.get("NEXUS_OWNER_TASK_SCREEN_FIXTURE") == "1":
+            open_task_screen()
+            screen_tap("task_authority_record_"+intent_id)
+            reopened=read_preview()
+            assert reopened==receipt, "reopening after owner restart must preserve exact authority receipt"
+            device.shell("input","keyevent","KEYCODE_BACK")
+            print("TASK_OWNER_ACTUAL_ANDROID_FOREGROUND_REOPEN_PASS")
+        before_retire = owner_marker("TASK_OWNER_LIFECYCLE_RETIRED")
+        device.shell("am", "start", "-W", "-f", "0x10008000", "-n", f"{APP}/.Automation", "--es", "action", "stop")
+        wait_for("same profile VPN stopped", lambda: not device.shell("sh", "-c", f"test -S {staged_dir}/ctl.sock && echo running", check=False), timeout=35)
+        assert owner_marker("TASK_OWNER_LIFECYCLE_RETIRED") > before_retire
+        assert owner_marker("TASK_OWNER_LIFECYCLE_READY") == 2
+        print("TASK_OWNER_ACTUAL_ANDROID_RESTART_PASS")
     tap("switch_network")
     tap("已有网络")
     tap("选择")

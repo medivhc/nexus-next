@@ -1,4 +1,4 @@
-name: Workspace exact atomic one-RPC HTTP cancellation native artifact
+name: Workspace exact explicit Nexus HTTP product path native artifact
 on:
   push:
     branches: [test/workspace-renamed-baseline-actual]
@@ -11,9 +11,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
-      SOURCE_SHA: f4d40377ac75f09fc0d61a848558c6b433ca73cb
-      EXPECTED_PARENT: 27b2cdc382261a8d122f71abebfe7e1f5dfd5a2f
-      LEGACY_SOURCE: cf39de895f48fef1999086b982695cfd0e3222ab
+      SOURCE_SHA: 5e7c388f1d3f0a9166c316bfb8c25e78512c60ae
+      EXPECTED_PARENT: 4baa5a6f9e7e06f740223b7f56f0569cb2ccba2f
+      LEGACY_SOURCE: e1d3bfcf7e0157f0f03a381f974f28164335d7ac
       TOOLCHAIN: 1.101.0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_DEV_STRIP: symbols
@@ -82,9 +82,9 @@ jobs:
               let (local,_producer)=tokio::io::duplex(4096);
               state.tcp_targets.borrow_mut().insert(addr,local);''')
           rep('let header = RequestHeader::new(0, Principal::Device, &Request::NodeInfo);',
-              'let mut header = RequestHeader::new(0, Principal::Device, &Request::NodeInfo); header.minor=37;')
+              'let mut header = RequestHeader::new(0, Principal::Device, &Request::NodeInfo); header.minor=38;')
           rep('let last = bytes.len() - 1;\n        bytes[last] = 120;',
-              "assert_eq!(&bytes[bytes.len()-2..],&[1,0]);\n        bytes.truncate(bytes.len()-2);\n        bytes.extend_from_slice(&[5,79,3,b'w',b'e',b'b']);")
+              "assert_eq!(&bytes[bytes.len()-2..],&[1,0]);\n        bytes.truncate(bytes.len()-2);\n        bytes.extend_from_slice(&[5,80,3,b'w',b'e',b'b']);")
           rep('read_response(&mut client).await.unwrap()','let answer=read_response(&mut client).await.unwrap();client.shutdown().await.unwrap();answer')
           rep('match answer {','assert!(state.tcp_targets.borrow().contains_key(&addr),"old remote dialed producer");\n        match answer {')
           p.write_text(s[:start]+t+s[end:])
@@ -117,6 +117,8 @@ jobs:
             "source_budget_scales_but_is_bounded","private_job_lock_is_exclusive_and_released",
             "private_wire_retry_classification_is_fail_closed","private_retries_transport_but_not_integrity_and_respects_budget",
             "checked_attempt_classifies_timeout_transport_and_integrity",
+            "nexus_http_typed_locator_rejects_ambiguous_destinations","nexus_http_typed_serial_and_hedged_only_cancel_loser",
+            "nexus_http_typed_unsupported_never_retries_generic","nexus_http_typed_unknown_local_daemon_never_retries_generic",
           }
           prefix="drive::delivery::tests::"
           suites=[
@@ -124,9 +126,9 @@ jobs:
               ("wirecompat","nexus-wire",["--test","compat"],"",{"existing_messages_keep_their_encoding","unknown_messages_are_reported_not_fatal"},set()),
               ("runtime","nexus-runtime",["--lib"],"tests::workspace_http_",{"tests::workspace_http_local_cancel_and_generic_half_close_are_distinct",
                  "tests::workspace_http_capability_rejects_non_http_without_open","tests::workspace_http_cancel_preempts_backpressured_response",
-                 "tests::workspace_http_remote_unsupported_transport_fails_before_open","tests::workspace_http_remote_rpc_valid_and_registration_change","tests::workspace_http_remote_non_device_and_unknown_peer_denied"},set()),
-              ("cli","nexus-cli",["--lib"],"tests::workspace_http_",{"tests::workspace_http_old_local_daemon_does_not_fallback",
-                 "tests::workspace_http_client_eof_emits_explicit_cancel","tests::workspace_http_old_remote_version_ends_listener_without_generic_fallback"},set()),
+                 "tests::workspace_http_remote_unsupported_transport_fails_before_open","tests::workspace_http_remote_rpc_valid_and_registration_change","tests::workspace_http_remote_non_device_and_unknown_peer_denied",
+                 "tests::workspace_http_pre_ack_cancel_never_dials_already_abandoned_service","tests::workspace_http_pre_ack_cancel_drops_in_flight_open",
+                 "tests::workspace_http_opening_stream_reset_only_when_scoped_and_unfinished"},set()),
               ("relay","nexus-fabric-iroh",["--test","relay"],"workspace_http_abort_closes_gated_tcp_producer_but_fin_keeps_reply",
                  {"workspace_http_abort_closes_gated_tcp_producer_but_fin_keeps_reply"},set()),
               ("delivery","nexus-cli",["--lib"],prefix,{prefix+n for n in delivery_names},
@@ -152,8 +154,8 @@ jobs:
               assert re.search(r"^test result: ok\. "+str(ok)+r" passed; 0 failed; "+str(len(ignored))+r" ignored;",log,re.M)
               all_ok+=ok;all_ignored+=len(ignored)
               print("WORKSPACE_HTTP_SUITE_INVENTORY_PASS",label,ok,len(ignored),flush=True)
-          assert (all_ok,all_ignored)==(25,2)
-          print("WORKSPACE_HTTP_CANCEL_TARGETED_25_PASS_2_IGNORED")
+          assert (all_ok,all_ignored)==(29,2)
+          print("WORKSPACE_HTTP_CANCEL_TARGETED_29_PASS_2_IGNORED")
           PY
           echo WORKSPACE_HTTP_CANCEL_TARGETED_TESTS_PASS
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -181,7 +183,7 @@ jobs:
               return {"name":p.name,"size":p.stat().st_size,"sha256":h}
           parts=[describe(p) for p in sorted(folder.glob("nexus.gz.part-*"))]
           assert 1<=len(parts)<=8 and all(0<p["size"]<=12*1024*1024 for p in parts)
-          manifest={"schema":1,"diagnostic_only":True,"hedge_telemetry":True,"workspace_http_cancellation":True,"workspace_http_atomic_rpc":True,"http_forward_open_telemetry":True,"legacy_typed_rejection_verified":True,"source_sha":os.environ["SOURCE_SHA"],
+          manifest={"schema":1,"diagnostic_only":True,"hedge_telemetry":True,"workspace_http_product":True,"legacy_typed_rejection_verified":True,"source_sha":os.environ["SOURCE_SHA"],
             "source_tree":(temp/"source-tree").read_text().strip(),
             "candidate_sha":os.environ["GITHUB_SHA"],"candidate_tree":(temp/"candidate-tree").read_text().strip(),
             "first_parent":os.environ["EXPECTED_PARENT"],"run_id":os.environ["GITHUB_RUN_ID"],
