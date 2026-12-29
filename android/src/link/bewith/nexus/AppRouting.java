@@ -77,6 +77,25 @@ final class AppRouting {
         return route;
     }
 
+    /**
+     * Legacy route attestation for a UID in the current profile. A nonempty
+     * package route is trusted only if that exact UID was validated when the
+     * VPN capture was built and every package agrees. Null means fail closed;
+     * empty string means no configured legacy route, not a direct override.
+     */
+    static String agreedLegacyRoute(boolean sameProfile, String[] packages, Map<String, String> routes,
+                                    String configured) {
+        if (!sameProfile || packages == null || packages.length == 0 || packages[0] == null ||
+                packages[0].isEmpty()) return null;
+        String route = routes.getOrDefault(packages[0], "");
+        if (route == null) return null;
+        for (String pkg : packages) {
+            if (pkg == null || pkg.isEmpty() || !route.equals(routes.getOrDefault(pkg, ""))) return null;
+        }
+        if (configured == null ? !route.isEmpty() : !configured.equals(route)) return null;
+        return route;
+    }
+
     /** 选一种走法，同时清掉另一边的设置。 */
     static void apply(String pkg, String mode, Set<String> bypass, Map<String, String> routes) {
         bypass.remove(pkg);

@@ -1233,7 +1233,8 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 四层判定（R150，见 `nexus_net_core::app_route`）：
     /// 1. `.internal` 与全局拒绝/出口策略；2. 应用交叉规则；3. 整应用动作（受管 `app_routes`，没有时是本机按应用出口 R112）；
-    /// 4. 其余全局规则与默认出站。接管了但认不出归属的连接，只要配置了按应用的规则就拒绝（fail-closed）。
+    /// 4. 其余全局规则与默认出站。归属不明且有应用规则时 fail-closed；只有平台已验证的 legacy 出口
+    /// 且不存在可能匹配目标的交叉规则、没有受管整应用配置时，才能保留该出口。
     pub(crate) fn managed_route_layer(&self, target: &Target, routing: &TunRouting) -> app_route::Layered {
         let decision = self.decide_route(target);
         if app_route::global_is_hard(&decision) {
@@ -1252,11 +1253,12 @@ impl<T: Transport, S: System> Node<T, S> {
             }
         };
         let Some(app) = app_id else {
-            // #407：平台给出 legacy 出口，说明它已确认这条流属于已配置应用
-            // （Android 共享 UID 时要求该 UID 下全部包的 route 一致），只是无法
-            // 唯一命名应用。丢掉已配置出口改拒绝会把整应用规则打成黑洞。
-            // 受管整应用分配生效时不放行：那时认不出应用必须拒绝（R125）。
-            if config.app_routes.is_none() {
+            // #407：平台验证的 legacy 出口只证明共享 UID 的整应用动作一致，
+            // 不证明应用 × 域名／地址段规则一致。没有唯一应用身份时，任何
+            // 可能匹配此目标的交叉规则都必须保持 fail-closed（R150/R125），
+            // 防止把本应拒绝或指定出口的流量改成 legacy 直连或其他出口。
+            let may_match_app_domain = config.app_domain_routes.iter().any(|rule| rule.matcher.matches(target));
+            if config.app_routes.is_none() && !may_match_app_domain {
                 if let Some(outbound) = legacy {
                     return fixed(Layer::AppDefault, outbound.clone());
                 }

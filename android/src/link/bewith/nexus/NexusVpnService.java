@@ -1002,23 +1002,19 @@ public class NexusVpnService extends VpnService {
                 }
                 uid = connectivity.getConnectionOwnerUid(protocol, local, remote);
             }
-            String[] packages = uid < 0 ? null : getPackageManager().getPackagesForUid(uid);
-            if (packages == null || packages.length == 0) {
-                return null;
-            }
-            Map<String, String> routes = appRoutes;
-            String route = routes.getOrDefault(packages[0], "");
-            for (String name : packages) {
-                if (!route.equals(routes.getOrDefault(name, ""))) {
-                    return null;
-                }
-            }
-            String configured = configuredUids.get(uid);
-            if (configured != null && !configured.equals(route)) {
+            boolean sameProfile = uid >= 0 &&
+                android.os.Process.myUserHandle().equals(UserHandle.getUserHandleForUid(uid));
+            String[] packages = sameProfile ? getPackageManager().getPackagesForUid(uid) : null;
+            String route = AppRouting.agreedLegacyRoute(sameProfile, packages, appRoutes, configuredUids.get(uid));
+            if (route == null) {
                 return null;
             }
             String packageName = packages.length == 1 ? attributedPackage(uid, packages[0]) : null;
-            // Shared UIDs and matches from another profile do not identify a unique local app.
+            // A single package that cannot be verified is not a shared UID.
+            if (packages.length == 1 && packageName == null) {
+                return null;
+            }
+            // Shared UIDs carry only the verified whole-app route, no unique app identity.
             return new String[] {route, packageName};
         } catch (RuntimeException | UnknownHostException e) {
             return null;

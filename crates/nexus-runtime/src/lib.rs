@@ -487,6 +487,8 @@ const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 出口/直连拨号的总上限（#407）：TUN 侧连接已被接受，拨号无限等待会让
 /// 应用表现为发送一直转圈（黑洞 IP、无 IPv6 出口时的 v6 字面量）。
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Recycle an occupied dial slot only while untried alternatives remain.
+const DIAL_SLOT_LIMIT: Duration = Duration::from_secs(2);
 /// HTTP 代理请求头的长度上限。
 const PROXY_MAX_HEAD: usize = 64 * 1024;
 
@@ -3931,14 +3933,38 @@ impl<T: Transport, S: System> Node<T, S> {
         &self,
         addrs: Vec<std::net::SocketAddr>,
     ) -> Result<(S::Tcp, std::net::SocketAddr), String> {
-        // 错峰竞速（Happy Eyeballs）：首个立即拨，其余每 250ms 补一个，
-        // 任一失败立即补下一个；避免解析出大量地址时无界全并发。
+        self.dial_first_with_budget(addrs, DIAL_TIMEOUT, DIAL_SLOT_LIMIT).await
+    }
+
+    async fn dial_first_with_budget(
+        &self,
+        addrs: Vec<std::net::SocketAddr>,
+        budget: Duration,
+        slot_limit: Duration,
+    ) -> Result<(S::Tcp, std::net::SocketAddr), String> {
+        // 错峰竞速：首个立即拨，其余每 250ms 补一个，任一失败立即补下一个。
+        // 同时最多四个；只有还有未尝试地址且四个槽都占满时，才轮换最老槽，
+        // 避免前四个黑洞使后面的可用地址一直没有拨号机会。
         let mut seen = std::collections::BTreeSet::new();
-        let mut queue = addrs.into_iter().filter(move |addr| seen.insert(*addr));
+        let mut queue: std::collections::VecDeque<_> = addrs.into_iter().filter(|addr| seen.insert(*addr)).collect();
         let mut pending: FuturesUnordered<futures_util::future::LocalBoxFuture<'_, _>> =
             FuturesUnordered::new();
-        if let Some(addr) = queue.next() {
-            pending.push(Box::pin(async move { (addr, self.system.tcp_connect(addr).await) }));
+        let mut active = std::collections::BTreeMap::new();
+        let mut next_id = 0usize;
+        macro_rules! launch {
+            ($addr:expr) => {{
+                let addr = $addr;
+                let id = next_id;
+                next_id += 1;
+                let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+                let _ = active.insert(id, (tokio::time::Instant::now(), abort));
+                pending.push(Box::pin(async move {
+                    (id, addr, futures_util::future::Abortable::new(self.system.tcp_connect(addr), registration).await)
+                }));
+            }};
+        }
+        if let Some(addr) = queue.pop_front() {
+            launch!(addr);
         }
         let mut last = "没有地址".to_string();
         let dial = async {
@@ -3946,29 +3972,47 @@ impl<T: Transport, S: System> Node<T, S> {
                 if pending.is_empty() {
                     return Err(last);
                 }
-                let stagger = tokio::time::sleep(Duration::from_millis(250));
+                let has_untried = !queue.is_empty();
+                let can_launch = pending.len() < 4;
+                let delay = if can_launch {
+                    Duration::from_millis(250)
+                } else {
+                    active.first_key_value().map(|(_, (started, _))| {
+                        (*started + slot_limit).saturating_duration_since(tokio::time::Instant::now())
+                    }).unwrap_or_default()
+                };
+                let stagger = tokio::time::sleep(delay);
                 tokio::pin!(stagger);
                 tokio::select! {
-                    Some((addr, result)) = pending.next() => match result {
-                        Ok(conn) => return Ok((conn, addr)),
-                        Err(e) => {
-                            last = format!("连不上 {addr}：{e}");
-                            if let Some(next) = queue.next() {
-                                pending.push(Box::pin(async move { (next, self.system.tcp_connect(next).await) }));
-                            }
+                    biased;
+                    Some((id, addr, result)) = pending.next() => {
+                        let _ = active.remove(&id);
+                        match result {
+                            Ok(Ok(conn)) => return Ok((conn, addr)),
+                            Ok(Err(e)) => last = e.to_string(),
+                            Err(_) => last = "拨号候选轮换".to_string(),
+                        }
+                        if let Some(next) = queue.pop_front() {
+                            launch!(next);
                         }
                     },
-                    _ = &mut stagger, if pending.len() < 4 => {
-                        if let Some(next) = queue.next() {
-                            pending.push(Box::pin(async move { (next, self.system.tcp_connect(next).await) }));
+                    _ = &mut stagger, if has_untried => {
+                        if can_launch {
+                            if let Some(next) = queue.pop_front() {
+                                launch!(next);
+                            }
+                        } else if let Some((_, (_, abort))) = active.first_key_value() {
+                            // The aborted future stays in pending until polled,
+                            // so the next candidate cannot exceed four active dials.
+                            abort.abort();
                         }
                     }
                 }
             }
         };
-        match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
+        match tokio::time::timeout(budget, dial).await {
             Ok(result) => result,
-            Err(_) => Err(format!("拨号超时（{} 秒）", DIAL_TIMEOUT.as_secs())),
+            Err(_) => Err(format!("拨号超时（{} 秒）", budget.as_secs())),
         }
     }
 
@@ -5963,6 +6007,8 @@ mod tests {
         dns_hang: RefCell<std::collections::BTreeSet<String>>,
         /// 拨号一直不回应的地址（黑洞 IP / 无 IPv6 出口时的 v6 字面量，#407）。
         tcp_hang: RefCell<std::collections::BTreeSet<std::net::SocketAddr>>,
+        tcp_inflight: Cell<usize>,
+        tcp_peak: Cell<usize>,
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         logs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
@@ -6032,6 +6078,14 @@ mod tests {
         type Pty = TestPty;
         type Tcp = DuplexStream;
         async fn tcp_connect(&self, addr: std::net::SocketAddr) -> io::Result<DuplexStream> {
+            struct InFlight<'a>(&'a Cell<usize>);
+            impl Drop for InFlight<'_> {
+                fn drop(&mut self) { self.0.set(self.0.get() - 1); }
+            }
+            let n = self.0.tcp_inflight.get() + 1;
+            self.0.tcp_inflight.set(n);
+            self.0.tcp_peak.set(self.0.tcp_peak.get().max(n));
+            let _guard = InFlight(&self.0.tcp_inflight);
             if self.0.tcp_hang.borrow().contains(&addr) {
                 std::future::pending::<()>().await;
             }

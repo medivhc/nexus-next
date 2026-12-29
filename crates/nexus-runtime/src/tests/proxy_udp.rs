@@ -581,3 +581,34 @@ async fn exit_dial_does_not_hang_on_blackhole_address() {
     .await
     .expect("出口拨号不能被黑洞地址无限挂住");
 }
+
+#[tokio::test]
+async fn dial_all_hang_times_out_and_cancels_pending() {
+    // covers: R112
+    let exit = Node::new(TestTransport::default(), TestSystem(Rc::default()), "exit").unwrap();
+    let addr = SocketAddr::new("192.0.2.11".parse().unwrap(), 443);
+    exit.system.0.tcp_hang.borrow_mut().insert(addr);
+    let result = exit.dial_first_with_budget(vec![addr], Duration::from_millis(100), Duration::from_millis(50)).await;
+    assert!(matches!(result, Err(e) if e.contains("拨号超时")));
+    assert_eq!(exit.system.0.tcp_peak.get(), 1);
+    assert_eq!(exit.system.0.tcp_inflight.get(), 0, "timed-out dial must be cancelled");
+}
+
+#[tokio::test]
+async fn dial_recycles_full_slots_without_starving_later_address() {
+    // covers: R112
+    let exit = Node::new(TestTransport::default(), TestSystem(Rc::default()), "exit").unwrap();
+    let mut addrs = (1..=5).map(|n| SocketAddr::new(IpAddr::from([192, 0, 2, n]), 443)).collect::<Vec<_>>();
+    for addr in &addrs[..4] {
+        exit.system.0.tcp_hang.borrow_mut().insert(*addr);
+    }
+    let good = addrs[4];
+    let (_public, peer) = tokio::io::duplex(1024);
+    exit.system.0.tcp_targets.borrow_mut().insert(good, peer);
+    // Duplicate candidates must not consume additional slots.
+    addrs.insert(1, addrs[0]);
+    let (_, winner) = exit.dial_first_with_budget(addrs, Duration::from_secs(3), Duration::from_millis(100)).await.unwrap();
+    assert_eq!(winner, good);
+    assert_eq!(exit.system.0.tcp_peak.get(), 4, "at most four active dials");
+    assert_eq!(exit.system.0.tcp_inflight.get(), 0, "winner cancels all losing dial futures");
+}
