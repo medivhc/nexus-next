@@ -1,0 +1,211 @@
+name: PR408 AOSP APK-only route diagnostic V2
+on:
+  push:
+    branches: [test/pr408-aosp-apk-route-20261229-v2]
+    paths: ['.github/workflows/pr408-aosp-apk-route-diagnostic.yml', 'tools/pr408_aosp_apk_route_diagnostic.py']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr408-aosp-apk-route-20261229
+  cancel-in-progress: false
+jobs:
+  direct-route:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/test/pr408-aosp-apk-route-20261229-v2' && github.actor == 'medivhc' && github.triggering_actor == 'medivhc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify independent diagnostic control
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 92f513b305a062071f1a71e1692c877402da026f
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | sort | paste -sd , -)" = '.github/workflows/pr408-aosp-apk-route-diagnostic.yml,tools/pr408_aosp_apk_route_diagnostic.py'
+          echo '0fe93362f29405bc40dbfb758134bd3c6cd96f8166c7fe6eee2cf8a9747d1241  tools/pr408_aosp_apk_route_diagnostic.py' | sha256sum -c -
+          git worktree add --detach "$RUNNER_TEMP/pr408-trusted-control" 92f513b305a062071f1a71e1692c877402da026f
+          test "$(git -C "$RUNNER_TEMP/pr408-trusted-control" rev-parse HEAD)" = 92f513b305a062071f1a71e1692c877402da026f
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/pr408-apk-private" "$RUNNER_TEMP/pr408-safe-receipt"
+      - name: Retrieve exact already-built debug APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/pr408-apk-private"
+          gh api /repos/medivhc/nexus-next/actions/runs/52454619211 > "$d/run.json"
+          gh api /repos/medivhc/nexus-next/actions/runs/52454619211/artifacts > "$d/artifacts.json"
+          gh api /repos/medivhc/nexus-next/actions/artifacts/18117512459/zip > "$d/candidate.zip"
+          python3 - "$d" <<'PY'
+          import hashlib, json, pathlib, sys, zipfile, io
+          d=pathlib.Path(sys.argv[1])
+          run=json.loads((d/'run.json').read_text())
+          assert run['id']==52454619211 and run['head_sha']=='37958abe4e30fba1ba5b7bf112c8870c2805a8f1' and run['conclusion']=='success'
+          rows=[v for v in json.loads((d/'artifacts.json').read_text())['artifacts'] if v['id']==18117512459]
+          assert len(rows)==1
+          a=rows[0]
+          assert a['name']=='fast-android-evidence' and not a['expired'] and a['size_in_bytes']==15987248 and a['digest']=='sha256:0e1b946332d38e64d34ba19d0b894bd89079a1e716f129ce61c59bf771254658'
+          assert a['workflow_run']['id']==52454619211 and a['workflow_run']['head_sha']==run['head_sha']
+          z=d/'candidate.zip'; assert z.stat().st_size==15987248
+          assert hashlib.sha256(z.read_bytes()).hexdigest()==a['digest'].removeprefix('sha256:')
+          with zipfile.ZipFile(z) as f:
+              entries=f.infolist(); assert len(entries)==4 and len({x.filename for x in entries})==4
+              assert sum(x.file_size for x in entries)<64*1024*1024 and f.testzip() is None
+              p=f.getinfo('android/nexus-debug.apk');assert p.file_size==16008459
+              raw=f.read(p)
+          assert hashlib.sha256(raw).hexdigest()=='d04f7e6f1508a0ed88ee6c66717ae1627b31ac677e5176c68bb24113fd8ea46e'
+          with zipfile.ZipFile(io.BytesIO(raw)) as f:
+              entries=f.infolist(); assert len(entries)==17 and len({x.filename for x in entries})==17
+              assert sum(x.file_size for x in entries)<128*1024*1024 and f.testzip() is None
+              assert {x.filename.split('/')[1] for x in entries if x.filename.startswith('lib/') and not x.is_dir()}=={'x86_64'}
+          with (d/'nexus-debug.apk').open('xb') as f:f.write(raw)
+          print('VERIFIED_PREBUILT_APK',run['head_sha'],hashlib.sha256(raw).hexdigest())
+          PY
+      - name: Prepare disposable Android 14 SDK
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          sdk_manager=
+          if test -d "$sdk_root/cmdline-tools"; then
+            sdk_manager=$(find -L "$sdk_root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          fi
+          if test -z "$sdk_manager"; then
+            sdk_root="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$sdk_root/cmdline-tools"
+            curl --fail --silent --show-error --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              --output "$RUNNER_TEMP/android-commandline-tools.zip"
+            unzip -q "$RUNNER_TEMP/android-commandline-tools.zip" -d "$RUNNER_TEMP/android-commandline-tools"
+            mv "$RUNNER_TEMP/android-commandline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+            sdk_manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$sdk_manager" --sdk_root="$sdk_root" --licenses > /dev/null)
+          "$sdk_manager" --sdk_root="$sdk_root" 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/pr408-route-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root" "${sdk_manager%/*}/avdmanager" create avd -n Nexus_API34Route -p "$ANDROID_AVD_HOME/Nexus_API34Route.avd" -k 'system-images;android-34;google_apis;x86_64' <<< no
+          "$sdk_root/emulator/emulator" -list-avds | grep -Fx Nexus_API34Route
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' "$sdk_root" "$sdk_root" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+      - name: One fresh AVD direct route test before during and after VPN
+        run: |
+          set -euo pipefail
+          umask 077
+          private="$RUNNER_TEMP/pr408-apk-private"
+          safe="$RUNNER_TEMP/pr408-safe-receipt"
+          # The token was scoped to retrieval step only; no external service credentials here.
+          unset GH_TOKEN GITHUB_TOKEN || true
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
+          if ! "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+          adb start-server
+          boot_started=$SECONDS
+          printf '%s\n' '{"diagnostic_phase":"avd_boot","event":"begin"}' > "$private/boot-phases.jsonl"
+          "$ANDROID_HOME/emulator/emulator" -avd Nexus_API34Route -port 5554 -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader -memory 2048 -cores 2 "${accel[@]}" > "$private/emulator.log" 2>&1 &
+          emulator_pid=$!
+          stop_owned() { kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; }
+          trap stop_owned EXIT
+          boot_deadline=$((SECONDS + 900))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              printf '{"diagnostic_phase":"avd_boot","event":"end","completed":false,"elapsed_ms":%d,"error_class":"avd_boot_failed","errno":null}\n' "$(( (SECONDS-boot_started)*1000 ))" >> "$private/boot-phases.jsonl"
+              stop_owned
+              trap - EXIT
+              terminated=true
+              if kill -0 "$emulator_pid" 2>/dev/null; then terminated=false; fi
+              cp "$private/boot-phases.jsonl" "$safe/receipt.jsonl"
+              printf '%s\n' '{"diagnostic_failure":"avd_boot","formal_gate_credit":false}' >> "$safe/receipt.jsonl"
+              printf '{"original_diagnostic_exit":1,"emulator_terminated":%s,"formal_gate_credit":false}\n' "$terminated" >> "$safe/receipt.jsonl"
+              exit 1
+            fi
+            if boot=$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null) && test "${boot//$'\r'/}" = 1; then break; fi
+            sleep 3
+          done
+          printf '{"diagnostic_phase":"avd_boot","event":"end","completed":true,"elapsed_ms":%d}\n' "$(( (SECONDS-boot_started)*1000 ))" >> "$private/boot-phases.jsonl"
+          settings_started=$SECONDS
+          printf '%s\n' '{"diagnostic_phase":"avd_settings","event":"begin"}' >> "$private/boot-phases.jsonl"
+          rc=0
+          { adb -s emulator-5554 shell settings put global captive_portal_mode 0 &&
+            adb -s emulator-5554 shell settings put global mobile_data_always_on 1 &&
+            adb -s emulator-5554 shell svc data enable; } > "$private/settings.log" 2>&1 || rc=$?
+          if (( rc )); then
+            printf '{"diagnostic_phase":"avd_settings","event":"end","completed":false,"elapsed_ms":%d,"error_class":"avd_settings_failed","errno":null}\n' "$(( (SECONDS-settings_started)*1000 ))" >> "$private/boot-phases.jsonl"
+            : > "$private/probe.log"
+          else
+            printf '{"diagnostic_phase":"avd_settings","event":"end","completed":true,"elapsed_ms":%d}\n' "$(( (SECONDS-settings_started)*1000 ))" >> "$private/boot-phases.jsonl"
+            relay_host=$(ip -4 route get 192.0.2.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+            if test -z "$relay_host"; then
+              rc=1
+              printf '%s\n' '{"diagnostic_failure":"fixture_host","formal_gate_credit":false}' > "$private/probe.log"
+            else
+              export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+              python3 -B tools/pr408_aosp_apk_route_diagnostic.py --trusted-repo "$RUNNER_TEMP/pr408-trusted-control" --sdk "$ANDROID_HOME" --apk "$private/nexus-debug.apk" --serial emulator-5554 --relay-host "$relay_host" --wifi VirtWifi --disposable-avd-confirmed > "$private/probe.log" 2>&1 || rc=$?
+            fi
+          fi
+          cat "$private/boot-phases.jsonl" "$private/probe.log" > "$private/combined.log"
+          stop_owned
+          trap - EXIT
+          cleanup=0
+          if kill -0 "$emulator_pid" 2>/dev/null; then cleanup=1; fi
+          projection_rc=0
+          python3 - "$private/combined.log" "$safe/receipt.jsonl" "$rc" "$cleanup" <<'PY' || projection_rc=$?
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); assert p.stat().st_size<=65536
+          rows=[]
+          for line in p.read_text(errors='replace').splitlines():
+              if not line.startswith('{'): continue
+              x=json.loads(line)
+              assert isinstance(x,dict)
+              if 'diagnostic_phase' in x:
+                  phases={'avd_boot','avd_settings','control_fixture','apk_verify','host_route','adb_root','api34','fresh_state','probe_build','probe_install','wifi_ready','listener_runner_src','listener_alias','direct_absent','candidate_install','vpn_prepare','vpn_start','direct_partial','vpn_stop','direct_stopped','cleanup'}
+                  errors={'guard_rejected','subprocess_timeout','subprocess_rc','os_error','other_exception','helper_runtime_error','root_not_userdebug','root_not_granted','adb_root_command','adb_wait_command','adb_root_helper','wifi_association_timeout','wifi_default_timeout','wifi_shell_command','wifi_helper_error','probe_javac','probe_d8','probe_keytool','probe_aapt2','probe_zipalign','probe_apksigner','probe_build_helper','adb_install_helper','invalid_value','install_failed_already_exists','install_failed_invalid_apk','install_failed_insufficient_storage','install_failed_update_incompatible','install_failed_no_matching_abis','install_failed_test_only','install_failed_version_downgrade','install_failed_internal_error','install_parse_failed_no_certificates','avd_boot_failed','avd_settings_failed'}
+                  assert x['diagnostic_phase'] in phases and x['event'] in {'begin','end'}
+                  if x['event']=='begin': assert set(x)=={'diagnostic_phase','event'}
+                  else:
+                      assert type(x['completed']) is bool and type(x['elapsed_ms']) is int and 0<=x['elapsed_ms']<=1800000
+                      fields={'diagnostic_phase','event','completed','elapsed_ms'}
+                      if x['completed']: assert set(x)==fields
+                      else:
+                          assert set(x)==fields|{'error_class','errno'} and x['error_class'] in errors
+                          assert x['errno'] is None or (type(x['errno']) is int and x['errno'] in {1,2,5,13,98,99,101,110,111,113})
+              elif 'stage' in x:
+                  assert x['stage'] in {'vpn_absent','vpn_partial','vpn_stopped'}
+                  if 'role' in x:
+                      assert x['role'] in {'runner_src','emulator_alias'}
+                  else: assert x.get('protected_enrollment')=='not_run'
+              elif 'diagnostic_failure' in x:
+                  assert len(x['diagnostic_failure'])<=50 and x['diagnostic_failure'].replace('_','').isascii() and x['diagnostic_failure'].replace('_','').isalnum()
+              else:
+                  assert x.get('diagnostic_only') is True and x.get('formal_gate_credit') is False and x.get('protected_enrollment')=='not_run'
+              rows.append(x)
+          rc=int(sys.argv[3]); terminated=int(sys.argv[4])==0
+          rows.append({'original_diagnostic_exit':rc,'emulator_terminated':terminated,'formal_gate_credit':False})
+          out=pathlib.Path(sys.argv[2])
+          with out.open('x') as f:
+              for row in rows:f.write(json.dumps(row,sort_keys=True)+'\n')
+          print('SAFE_RECEIPTS',len(rows),'ORIGINAL_RC',rc,'EMULATOR_TERMINATED',terminated)
+          if rc==0: assert any(x.get('all_direct_probes_pass') is True and x.get('cleanup_verified') is True for x in rows)
+          PY
+          if (( projection_rc )); then
+            terminated=true
+            if (( cleanup )); then terminated=false; fi
+            printf '{"receipt_projection_failed":true,"original_diagnostic_exit":%d,"emulator_terminated":%s,"formal_gate_credit":false}\n' "$rc" "$terminated" > "$safe/receipt.jsonl"
+            if (( rc )); then exit "$rc"; fi
+            exit 1
+          fi
+          if (( cleanup )); then exit 1; fi
+          exit "$rc"
+      - name: Upload safe diagnostic receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr408-apk-route-receipt
+          path: ${{ runner.temp }}/pr408-safe-receipt/receipt.jsonl
+          if-no-files-found: warn
+          retention-days: 5
