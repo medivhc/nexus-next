@@ -1,0 +1,73 @@
+name: CI Cargo runtime schema diagnostic
+on:
+  push:
+    branches: [test/ci-cargo-runtime-schema-20261229]
+    paths: ['.github/workflows/ci-cargo-runtime-schema-diagnostic.yml', 'tools/ci-runtime-schema/**']
+permissions:
+  contents: read
+concurrency:
+  group: ci-cargo-runtime-schema-20261229
+  cancel-in-progress: false
+jobs:
+  runtime-schema:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'push' && github.ref == 'refs/heads/test/ci-cargo-runtime-schema-20261229' && github.actor == 'medivhc' && github.triggering_actor == 'medivhc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact independent control
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 3e26a820c2f61ae989ec61304727bb7905217236
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | sort | paste -sd , -)" = '.github/workflows/ci-cargo-runtime-schema-diagnostic.yml,tools/ci-runtime-schema/cargo_timings_owned_dir.py,tools/ci-runtime-schema/cargo_timings_parser_v2.py,tools/ci-runtime-schema/runtime_schema_diagnostic.py'
+          sha256sum -c <<'PINS'
+          d5f065220cfe3e3461a699e59067cab0906a5d5b945f3fecccbd0b258cdb97cf  tools/ci-runtime-schema/runtime_schema_diagnostic.py
+          4c8f2afc915659f22e642ff56bf0a89c53904b89deced48d74ce6850a8f46f26  tools/ci-runtime-schema/cargo_timings_parser_v2.py
+          a91ca0d393610f5970ad76e59cc1627070d058ef744714fa188098be07830ba6  tools/ci-runtime-schema/cargo_timings_owned_dir.py
+          PINS
+          git worktree add --detach "$RUNNER_TEMP/runtime-schema-trusted" 3e26a820c2f61ae989ec61304727bb7905217236
+          test "$(git -C "$RUNNER_TEMP/runtime-schema-trusted" rev-parse HEAD)" = 3e26a820c2f61ae989ec61304727bb7905217236
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/runtime-schema-receipt"
+      - name: Install only exact official Rust toolchain
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN || true
+          rustup toolchain install 1.101.0-x86_64-unknown-linux-gnu --profile minimal --no-self-update
+      - name: One tiny offline cold and warm runtime schema probe
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_TOKEN GH_TOKEN || true
+          rustup_bin="$(readlink -f "$(command -v rustup)")"
+          toolchains="$(readlink -f "${RUSTUP_HOME:-$HOME/.rustup}/toolchains")"
+          test -x "$rustup_bin"; test -d "$toolchains"
+          safe="$RUNNER_TEMP/runtime-schema-receipt"
+          rc=0
+          python3 -B tools/ci-runtime-schema/runtime_schema_diagnostic.py \
+            --trusted-checkout "$RUNNER_TEMP/runtime-schema-trusted" \
+            --expected-checkout 3e26a820c2f61ae989ec61304727bb7905217236 \
+            --rustup "$rustup_bin" --toolchains "$toolchains" --owner-dispatch-confirmed \
+            > "$safe/runtime-schema.json" 2> "$RUNNER_TEMP/runtime-schema-private-stderr.log" || rc=$?
+          python3 - "$safe/runtime-schema.json" "$rc" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          assert 0<p.stat().st_size<65536
+          x=json.loads(p.read_text())
+          assert x['diagnostic_only'] and x['gate_credit'] is False and x['reuse_authorized'] is False and x['target_cache_allowed'] is False
+          rc=int(sys.argv[2])
+          if rc==0: assert x['complete'] and x['cold']['runtime_raw_schema_observed'] and x['warm']['runtime_raw_schema_observed']
+          print('RUNTIME_SCHEMA_COMPLETE',x.get('complete'),'DIAGNOSTIC_RC',rc)
+          PY
+          exit "$rc"
+      - name: Upload safe schema receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-runtime-schema-receipt
+          path: ${{ runner.temp }}/runtime-schema-receipt/runtime-schema.json
+          if-no-files-found: warn
+          retention-days: 5
