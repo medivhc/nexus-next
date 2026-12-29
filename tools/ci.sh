@@ -114,6 +114,8 @@ step "实测第三批：端口组、分享 TCP 服务与恢复分片" cargo test
 # 第四批收尾：此前没有任何 CI 步骤运行的测试文件（sim 与 real 两种都跑；只在真实后端的部分由各自的 pending 说明）。
 step "补齐：此前未进 CI 的场景" cargo test --locked --quiet -p nexus-cli --test app_domain_rules --test app_join --test approval_reason --test autostart --test default_outbound --test desktop --test doctor --test managed_node_enhancements --test node_host_labels --test recovery_readiness --test relay_mesh --test web_live
 step "补齐：连通诊断（iroh 后端）" cargo test --locked --quiet -p nexus-fabric-iroh --test connectivity
+step "Drive 增删复制副本、本机转发与测速验收" cargo test --locked --quiet -p nexus-cli --test drive_delete --test drive_file_ops --test drive_replicas --test local_forward --test speedtest --test status_revisions
+step "iroh 真实拨号与代理出口验收" cargo test --locked --quiet -p nexus-fabric-iroh --test egress_dial --test egress_proxy -- --test-threads=1
 # R158：发布包附带 nexus ui 的页面。这里用本地二进制 + 最小页面拼包，检查查找顺序与服务；真实页面在 release.yml 打包后检查。
 if [ "$CI_GROUP" = "l3-core-b" ]; then
   step "L3 core 发布包二进制校验" cargo build --locked --quiet -p nexus-cli --bin nexus
@@ -127,6 +129,7 @@ step "硬件签名审批与 Vault 签名释放（R137、R138）" cargo test --lo
 step "手机传感器（R141）" cargo test --locked --quiet -p nexus-cli --test phone_sensors
 step "审批与询问的推送唤醒（R136）" cargo test --locked --quiet -p nexus-cli --test push_wake
 step "分享 SSH 服务：浏览器内终端（R164）" cargo test --locked --quiet -p nexus-web-ssh -p nexus-cli --test client --test share_ssh
+step "网页节点收件箱、推送、签名与上传验收" cargo test --locked --quiet -p nexus-cli --test web_inbox --test web_push --test web_signed_approval --test web_upload
 L3_REAL_A=(--test scenarios --test agent --test web --test services --test exit --test drive --test drive_mount --test join_short --test root_rotate --test versions --test upgrade --test web_drive --test share --test web_hardware --test n3_dns_diag --test approval --test web_desktop --test adaptive_path)
 L3_REAL_B=(--test terminal --test ssh --test anchor --test proxy)
 if [ -n "$FULLNODE" ]; then
