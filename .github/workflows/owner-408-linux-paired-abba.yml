@@ -1,0 +1,59 @@
+name: "Owner #408 paired Linux diagnostic (no gate credit)"
+
+on:
+  push:
+    branches: [test/408-linux-paired-abba-20261229]
+    paths:
+      - '.github/workflows/owner-408-linux-paired-abba.yml'
+      - 'tools/owner_408_linux_paired_abba.py'
+
+permissions:
+  contents: read
+concurrency:
+  group: owner-408-linux-paired-abba-20261229
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    name: Owner-only ABBA diagnostic (never required)
+    if: >-
+      github.repository == 'medivhc/nexus-next' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/test/408-linux-paired-abba-20261229' &&
+      github.actor == 'medivhc' &&
+      github.triggering_actor == 'medivhc' &&
+      !github.event.forced && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: diag
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '3ee42ae0062b4022a68a370281e80ae10a2cc73a'
+          path: source-a
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '115ade4f4bacc65465d785d001faaa6ffd52daa7'
+          path: source-b
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Confirm hosted runner and install exact previously measured toolchain
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+      - name: Run owner-only fixed ABBA diagnostic and retain all observed outcomes
+        run: python3 -B diag/tools/owner_408_linux_paired_abba.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: owner-408-abba-diagnostic-receipt
+          path: ${{ runner.temp }}/owner-408-abba-receipt.json
+          if-no-files-found: warn
+          retention-days: 3
