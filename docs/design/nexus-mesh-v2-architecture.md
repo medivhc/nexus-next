@@ -236,25 +236,31 @@ Packet / Stream In
 
 ## 5. KPI 量化验收门禁（机器可判定）
 
-所有阈值版本化存放在 [docs/measurements/mesh-v2-gates.json](../measurements/mesh-v2-gates.json)，由 [`tools/bench_vs_easytier_mihomo.py`](../../tools/bench_vs_easytier_mihomo.py) 统一评测与落盘：
+所有阈值版本化存放在 [docs/measurements/mesh-v2-gates.json](../measurements/mesh-v2-gates.json)，由 [`tools/bench_vs_easytier_mihomo.py`](../../tools/bench_vs_easytier_mihomo.py) 统一评测与落盘。
 
-| 支柱 | 门禁 ID | 硬红线 | 最低证据环境 |
-| --- | --- | --- | --- |
-| **组网 vs EasyTier** | `mesh_loss_throughput_ratio` | 5%–15% 丢包吞吐 **≥ 1.2×** EasyTier | `netns` + `real-vps` |
-| **组网 vs EasyTier** | `mesh_loss_p99_ratio` | 5%–15% 丢包 echo p99 **≤ 0.8×** EasyTier | `netns` + `real-vps` |
-| **组网 vs EasyTier** | `mesh_nat_punch_rate_delta` | 复杂 NAT（含对称 NAT）打洞率 **≥** EasyTier（差值 `≥ 0`） | `netns` + `real-vps` |
-| **组网 vs EasyTier** | `mesh_migration_recovery_ms` | 切网/单跳故障迁移 **≤ 300 ms** 且活跃 TCP 断流数 `= 0` | `netns` + `real-device` |
-| **组网 vs EasyTier** | `mesh_ospf_convergence_ms` | 多跳 OSPF 拓扑变更收敛 **≤ 1000 ms** | `sim` + `netns` |
-| **代理 vs Clash** | `proxy_rule_match_us` | 规则引擎匹配 p99 **≤ 20 µs/req** | `sim` / host bench |
-| **代理 vs Clash** | `proxy_rss_ratio_vs_combined` | 单进程 RSS **≤ 0.60×** (`Mihomo + EasyTier` RSS 之和) | Linux / Android |
-| **手机端省电** | `mobile_rss_mib` | 移动端常驻 RSS **≤ 25 MiB**（满足 iOS 50 MiB 上限） | Android `real-device` / AOSP |
-| **手机端省电** | `mobile_idle_wakeups_per_min` | `UltraSave/Leaf` 后台唤醒 **≤ 1.0 次/分钟** | AOSP + `real-device` |
-| **手机端省电** | `mobile_idle_tls_handshakes_per_hour` | `UltraSave/Leaf` 空闲新建 TLS 握手 **= 0 次/小时** | `netns` + `real-device` |
-| **手机端省电** | `mobile_idle_drain_pct_per_hour` | `UltraSave/Leaf` 8h 静置掉电 **≤ 0.5%/h** | **`real-device` 必须** |
-| **手机端省电** | `mobile_active_drain_ratio` | 日常混合浏览耗电 **≤ 0.70×** (`Clash + EasyTier` 同时运行) | **`real-device` 必须** |
-| **服务端性能** | `server_4core_gbps` | 4 核 Linux 加密 UDP/L3 转发 **≥ 5.0 Gbps** | Linux 多核 `real-vps`/baremetal |
-| **服务端性能** | `server_4core_scaling_ratio` | 4 核吞吐 **≥ 3.5×** 单核吞吐 | Linux 多核 |
-| **服务端性能** | `server_hotpath_heap_allocs_per_pkt` | 数据面热路径每包堆分配 **= 0** | host bench (alloc counter) |
+门禁按实际可用硬件拆分为两层：
+- **`required`（13 项，发布必过，`--require-required`）**：适配 **2 vCPU（AMD EPYC 7K83）/ 1.9 GiB 内存 / 50 GiB 盘**公网 VPS + Linux `netns` + CI `AOSP` 模拟器，不依赖 4 核 VPS 或物理 Android 真机。
+- **`optional`（4 项，扩展/硬件参考，不阻塞发布）**：4 核 VPS 扩展项与实体 Android 真机物理电池耗电；无对应硬件时允许为 `NOT_RUN`，但严禁使用 `sim`/`netns` 冒充 `PASS(real-device)` 或 `PASS(real-vps)`。
+
+| 层级 | 支柱 | 门禁 ID | 硬红线 | 最低证据环境 |
+| --- | --- | --- | --- | --- |
+| `required` | **组网 vs EasyTier** | `mesh_loss_throughput_ratio` | 5%–15% 丢包吞吐 **≥ 1.2×** EasyTier | `netns` + `real-vps` |
+| `required` | **组网 vs EasyTier** | `mesh_loss_p99_ratio` | 5%–15% 丢包 echo p99 **≤ 0.8×** EasyTier | `netns` + `real-vps` |
+| `required` | **组网 vs EasyTier** | `mesh_nat_punch_rate_delta` | 复杂 NAT（含对称 NAT）打洞率 **≥** EasyTier（差值 `≥ 0`） | `netns` + `real-vps` |
+| `required` | **组网 vs EasyTier** | `mesh_migration_recovery_ms` | 切网/单跳故障迁移 **≤ 300 ms** 且活跃 TCP 断流数 `= 0` | `netns` + `real-vps` |
+| `required` | **组网 vs EasyTier** | `mesh_ospf_convergence_ms` | 多跳 OSPF 拓扑变更收敛 **≤ 1000 ms** | `sim` + `netns` |
+| `required` | **代理 vs Clash** | `proxy_rule_match_us` | 规则引擎匹配 p99 **≤ 20 µs/req** | `host` bench |
+| `required` | **代理 vs Clash** | `proxy_rss_ratio_vs_combined` | 单进程 RSS **≤ 0.60×** (`Mihomo + EasyTier` RSS 之和) | `host` / `aosp` |
+| `required` | **移动端轻量化** | `mobile_rss_mib` | 移动端常驻 RSS **≤ 25 MiB**（满足 iOS 50 MiB 上限） | `aosp`（或 `real-device`） |
+| `required` | **移动端省电** | `mobile_idle_wakeups_per_min` | `UltraSave/Leaf` 后台唤醒 **≤ 1.0 次/分钟** | `aosp`（或 `real-device`） |
+| `required` | **移动端省电** | `mobile_idle_tls_handshakes_per_hour` | `UltraSave/Leaf` 空闲新建 TLS 握手 **= 0 次/小时** | `netns` / `aosp` |
+| `required` | **服务端性能（2 vCPU）** | `server_2core_gbps` | 2 vCPU Linux VPS（EPYC 7K83 / 1.9 GiB）加密 UDP/L3 转发 **≥ 2.5 Gbps** | `real-vps` / `baremetal` |
+| `required` | **服务端性能（2 vCPU）** | `server_2core_scaling_ratio` | 2 核吞吐 **≥ 1.75×** 单核吞吐（87.5% 并行效率） | `host` / `real-vps` |
+| `required` | **服务端性能** | `server_hotpath_heap_allocs_per_pkt` | 数据面热路径每包堆分配 **= 0** | `host` bench (alloc counter) |
+| `optional` | **移动端省电（真机参考）** | `mobile_idle_drain_pct_per_hour` | `UltraSave/Leaf` 8h 真机静置掉电 **≤ 0.5%/h**（非阻塞） | `real-device` |
+| `optional` | **移动端省电（真机参考）** | `mobile_active_drain_ratio` | 真机日常混合浏览耗电 **≤ 0.70×** (`Clash + EasyTier`)（非阻塞） | `real-device` |
+| `optional` | **服务端性能（4 核扩展）** | `server_4core_gbps` | 4 核 Linux 加密 UDP/L3 转发 **≥ 5.0 Gbps**（非阻塞） | `real-vps` / `baremetal` |
+| `optional` | **服务端性能（4 核扩展）** | `server_4core_scaling_ratio` | 4 核吞吐 **≥ 3.5×** 单核吞吐（非阻塞） | `host` / `real-vps` |
 
 ---
 
@@ -262,11 +268,11 @@ Packet / Stream In
 
 | 阶段 | 涵盖需求 | 核心交付物 | 退出条件（Exit Criteria） |
 | --- | --- | --- | --- |
-| **Phase 0（当前）** | `R400` | 本 RFC、`FEATURES.md` & `docs/feature-points/nexus-mesh-v2.md`、`mesh-v2-gates.json`、`tools/bench_vs_easytier_mihomo.py` + 单测 | `tools/check.py` + `--self-test` + `bench` 自检与单测全绿 |
-| **Phase 1：组网底座** | `R401`–`R405` | `nexus-mesh-core`、`nexus-mesh`、`nexus-relay`（443 复用）、L3 虚拟网段 + OSPF 多跳 + CIDR 子网 + 全套 NAT 打洞 + RS-FEC | `sim` + `netns` + 真实 VPS 实测全部满足组网 KPI 红线（全面超越 EasyTier） |
-| **Phase 2：原生代理 + 手机省电** | `R406`–`R410` | `nexus-proxy-core`、`nexus-proxy`（淘汰 `clash-rs`）、`nexus-mobile-core`（4 档电源 + 零轮询 Push + `<25 MiB`）、Android `v2` 单 VPN 接线 | 代理全协议/规则/Sniffing/DoH 通过；AOSP 与真机达成省电与 `<25 MiB` 红线 |
-| **Phase 3：服务端数据面** | `R411`–`R412` | `nexus-dataplane`（控制/数据分离、`SO_REUSEPORT` per-core、Slab、ArcSwap、GSO/GRO、`IFF_VNET_HDR`、可选 `io_uring`） | 4 核 Linux 压测达成 ≥5 Gbps、≥3.5× 扩展、热路径 0 堆分配 |
-| **Phase 4：切换默认与退役** | `R413` | SSH/Drive/Vault/Approval 切入 `v2` 流复用、精简 WebNode 边缘桥接、`v2` 翻转为默认并移除 `clash-rs` 与旧热路径 | 全量 Required CI + 真实跨网 + 真机验收全绿 |
+| **Phase 0（已完成）** | `R400` | 本 RFC、`FEATURES.md` & `docs/feature-points/nexus-mesh-v2.md`、`mesh-v2-gates.json`、`tools/bench_vs_easytier_mihomo.py` + 单测 | `tools/check.py` + `--self-test` + `bench` 自检与单测全绿 |
+| **Phase 1：组网底座** | `R401`–`R405` | `nexus-mesh-core`、`nexus-mesh`、`nexus-relay`（443 复用）、L3 虚拟网段 + OSPF 多跳 + CIDR 子网 + 全套 NAT 打洞 + RS-FEC | `sim` + `netns` + 2 vCPU 公网 VPS 实测满足全部组网 `required` KPI |
+| **Phase 2：原生代理 + 移动端内核** | `R406`–`R410` | `nexus-proxy-core`、`nexus-proxy`（淘汰 `clash-rs`）、`nexus-mobile-core`（4 档电源 + 零轮询 Push + `<25 MiB`）、Android `v2` 单 VPN 接线 | 代理全协议/规则/Sniffing/DoH 通过；CI `AOSP` + `netns` 达成 RSS/唤醒/零空闲握手 `required` 红线（真机物理掉电为 `optional`） |
+| **Phase 3：服务端数据面** | `R411`–`R412` | `nexus-dataplane`（控制/数据分离、`SO_REUSEPORT` per-core、Slab、ArcSwap、GSO/GRO、`IFF_VNET_HDR`、可选 `io_uring`） | 2 vCPU VPS（EPYC 7K83 / 1.9 GiB）达成 `≥ 2.5 Gbps`、`≥ 1.75×` 2 核扩展、热路径 0 堆分配（4 核 `≥ 5.0 Gbps` / `≥ 3.5×` 为 `optional`） |
+| **Phase 4：切换默认与退役** | `R413` | SSH/Drive/Vault/Approval 切入 `v2` 流复用、精简 WebNode 边缘桥接、`v2` 翻转为默认并移除 `clash-rs` 与旧热路径 | 全量 13 项 `required` KPI（`--require-required`）+ Required CI + 2 vCPU 公网跨网 + 独立安全审查全绿 |
 
 ---
 
