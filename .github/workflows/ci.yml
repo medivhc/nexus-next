@@ -79,6 +79,7 @@ jobs:
           python3 tools/ci_shards.py verify-coverage
           python3 -m unittest discover -s tools -p 'test_ci_plan.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_shards.py' -q
+          python3 -m unittest discover -s tools -p 'test_ci_test_inventory.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_l2_a_grouped_gate.py' -q
           python3 -m unittest discover -s tools -p 'test_ci_impact.py' -q
           python3 -m unittest discover -s tools -p 'test_android_proxy_navigation.py' -q
@@ -95,6 +96,10 @@ jobs:
           python3 tools/budget_check.py --self-test
           python3 tools/budget_check.py --config-only
           tools/formal_check.sh --static-only
+      - name: Install Rust toolchain for Cargo metadata (no compilation)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Verify declared integration target inventory (no compilation)
+        run: python3 tools/ci_test_inventory.py
 
   smoke:
     # Smaller Rust signal, parallel to Full CI; this is not a substitute for L0–L3.

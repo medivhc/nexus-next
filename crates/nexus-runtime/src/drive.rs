@@ -1056,20 +1056,23 @@ impl<T: Transport, S: System> Node<T, S> {
     /// 几个副本的头不一样时，用有本机没有的提交的那个（其余的同步后补齐，R230）。
     async fn remote_head(&self, ws: &str, replicas: &[String]) -> Result<RemoteHead, WireError> {
         let mine = self.ws(ws).ok().and_then(|w| w.head);
-        let mut reachable = false;
+        let mut missing = false;
         let mut found: Option<Option<Hash>> = None;
         for r in replicas {
-            if let replicas::Seen::Head(h) = self.seen_on(r, ws).await {
-                reachable = true;
-                if h.is_some() && h != mine && !matches!(self.compare(mine, h), "behind" | "same" | "empty") {
-                    return Ok(RemoteHead::Head(h));
+            match self.seen_on(r, ws).await {
+                replicas::Seen::Head(h) => {
+                    if h.is_some() && h != mine && !matches!(self.compare(mine, h), "behind" | "same" | "empty") {
+                        return Ok(RemoteHead::Head(h));
+                    }
+                    found.get_or_insert(h);
                 }
-                found.get_or_insert(h);
+                replicas::Seen::Missing => missing = true,
+                replicas::Seen::Offline | replicas::Seen::NotServing => {}
             }
         }
         Ok(match found {
             Some(h) => RemoteHead::Head(h),
-            None if reachable => RemoteHead::Missing,
+            None if missing => RemoteHead::Missing,
             None => RemoteHead::Unreachable,
         })
     }

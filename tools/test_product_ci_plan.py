@@ -22,6 +22,30 @@ class ProductPlanTests(unittest.TestCase):
     def test_shared_core_impact_conservatively_selects_all(self):
         self.assertEqual(selection(["crates/nexus-runtime/src/lib.rs"], "pull_request"), (True, list(ALL_CASES)))
 
+    def test_android_native_crate_exercises_all_actual_journeys(self):
+        # Existing target-only JNI modules, shared lib, manifest and unknown
+        # future modules must not produce a green skip of Required Product.
+        for path in ("crates/nexus-android/src/task_authority_screen.rs",
+                     "crates/nexus-android/src/registered_source.rs",
+                     "crates/nexus-android/src/lib.rs",
+                     "crates/nexus-android/Cargo.toml",
+                     "crates/nexus-android/src/future_jni_module.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(selection([path], "pull_request"), (True, list(ALL_CASES)))
+
+    def test_android_native_gate_rejects_forged_skip_or_partial_selection(self):
+        sha = "b"*40
+        for path in ("crates/nexus-android/src/task_authority_screen.rs",
+                     "crates/nexus-android/src/lib.rs"):
+            with self.subTest(path=path), \
+                 patch("product_ci_plan.subprocess.run", return_value=subprocess.CompletedProcess([],0,sha+"\n","")), \
+                 patch("product_ci_plan.changed_files", return_value=[path]):
+                for run, cases in (("false", []), ("true", ["workspace_download"])):
+                    needs = {"plan": {"outputs": {"run": run, "cases": json.dumps(cases)}}}
+                    self.assertTrue(verify_selection(needs, "pull_request", sha))
+                needs = {"plan": {"outputs": {"run": "true", "cases": json.dumps(list(ALL_CASES))}}}
+                self.assertEqual(verify_selection(needs, "pull_request", sha), [])
+
     def test_policy_change_exercises_all(self):
         self.assertEqual(selection([".github/workflows/product-v1.yml"], "pull_request"), (True, list(ALL_CASES)))
     def test_workflow_selects_every_declared_case_once(self):

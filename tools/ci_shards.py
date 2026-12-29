@@ -55,6 +55,8 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
     "l3-core-b": (
         "补齐：此前未进 CI 的场景",
         "补齐：连通诊断（iroh 后端）",
+        "Drive 增删复制副本、本机转发与测速验收",
+        "iroh 真实拨号与代理出口验收",
         "L3 core 发布包二进制校验",
         "nexus ui 发布包布局",
         "agent 结构化询问 ask_human（R139）",
@@ -66,6 +68,7 @@ SHARD_STEPS: dict[str, tuple[str, ...]] = {
         "手机传感器（R141）",
         "审批与询问的推送唤醒（R136）",
         "分享 SSH 服务：浏览器内终端（R164）",
+        "网页节点收件箱、推送、签名与上传验收",
     ),
     "l3-real-a": (
         "准备 l3-real-a 完整节点二进制",
