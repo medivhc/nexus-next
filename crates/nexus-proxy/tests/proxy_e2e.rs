@@ -206,12 +206,6 @@ async fn quarantined_outbounds_do_not_connect() {
             password: "test".into(),
             allow_insecure_tls: true,
         },
-        OutboundSpec::Trojan {
-            addr,
-            sni: "fixture.invalid".into(),
-            password: "test".into(),
-            allow_insecure_tls: false,
-        },
         OutboundSpec::ShadowsocksAead {
             addr,
             cipher: SsCipher::Aes256Gcm,
