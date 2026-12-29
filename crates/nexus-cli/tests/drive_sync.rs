@@ -311,6 +311,43 @@ scenario! {
     },
 }
 
+scenario! {
+    name: network_workspace_list_owner_partial_and_agent_local_only,
+    covers: "R414",
+    nodes: ["laptop", "anchor", "desktop"],
+    real: yes,
+    run: |w: World| async move {
+        setup(&w).await;
+        w.cli_ok("laptop", &["drive","create","remote-secret"]).await;
+        w.cli_with_stdin("laptop", &["drive","put","remote-secret:/file","--json"],b"secret").await;
+        let commit=w.cli_ok("laptop",&["drive","commit","remote-secret","-m","fixed"]).await["commit"].as_str().unwrap().to_string();
+        w.cli_ok("desktop", &["drive","create","allowed"]).await;
+        let owner=w.cli_ok("desktop",&["drive","ls"]).await;
+        assert_eq!(owner["workspaces"].as_array().unwrap().iter().map(|w|w["name"].as_str().unwrap()).collect::<Vec<_>>(),["allowed"]);
+        let remote=owner["network_workspaces"].as_array().unwrap().iter().find(|w|w["name"]=="remote-secret").unwrap();
+        let holders=remote["holders"].as_array().unwrap();
+        assert!(holders.iter().any(|h|h["device"]=="anchor"&&h["serving"]==true&&h["head"]==commit));
+        assert!(holders.iter().any(|h|h["device"]=="laptop"&&h["serving"]==false&&h["head"]==commit));
+        assert_eq!(owner["network_view"]["state"],"complete");
+        let cred=w.cli_ok("laptop",&["agent","issue","--label","reader","--ttl","4h","--grant","drive.read@*/drive/allowed"]).await["credential"].as_str().unwrap().to_string();
+        let agent=w.cli_ok("desktop",&["--agent",&cred,"drive","ls"]).await;
+        assert_eq!(agent["workspaces"].as_array().unwrap().iter().map(|w|w["name"].as_str().unwrap()).collect::<Vec<_>>(),["allowed"]);
+        assert!(agent.get("network_workspaces").is_none()&&agent.get("network_view").is_none());
+        let serialized=agent.to_string();
+        assert!(!serialized.contains("remote-secret")&&!serialized.contains(&commit)&&!serialized.contains("anchor")&&!serialized.contains("laptop"));
+        assert_eq!(w.cli("desktop",&["--agent",&cred,"drive","discover"]).await.code,105);
+        // Listing never registers or syncs the remote-only workspace.
+        assert_eq!(w.cli("desktop",&["drive","cat","remote-secret:/file"]).await.code,109);
+        w.take_offline("anchor");
+        let partial=w.cli_ok("desktop",&["drive","ls"]).await;
+        assert_eq!(partial["network_view"]["state"],"partial");
+        let peer=partial["network_view"]["peers"].as_array().unwrap().iter().find(|p|p["device"]=="anchor").unwrap();
+        assert_ne!(peer["state"],"observed");assert!(peer["serving"].is_null());
+        assert!(!partial["network_workspaces"].as_array().unwrap().iter().flat_map(|w|w["holders"].as_array().unwrap()).any(|h|h["device"]=="anchor"));
+        assert_eq!(partial["workspaces"].as_array().unwrap().iter().map(|w|w["name"].as_str().unwrap()).collect::<Vec<_>>(),["allowed"]);
+    },
+}
+
 /// 签发一个能读写工作区 work 的 agent，返回它的凭据。
 async fn drive_agent(w: &World, label: &str) -> String {
     let args = ["agent", "issue", "--label", label, "--ttl", "4h", "--grant", "drive.read@*/drive/work", "--grant", "drive.write@*/drive/work"];

@@ -2,7 +2,7 @@
 
 use crate::{doc, fail, fail_wire, Ctl, Sink, EXIT_DAEMON_UNREACHABLE, EXIT_INTERNAL, EXIT_INVALID_INPUT, JSON_SCHEMA};
 use clap::Subcommand;
-use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse, Input};
+use nexus_wire::{CtlRequest, CtlResponse, DriveRequest, DriveResponse, Input, NetWorkspaceReport, NetWorkspaceViewState, NetWorkspacePeerState, WorkspaceInfo};
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -61,7 +61,7 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 列出工作区，或者工作区里的一个目录
+    /// 本机所有者无路径时列出已知网络工作区；agent 只列获准的本机工作区。或列工作区目录。
     ///
     /// 例：nexus drive ls；nexus drive ls work:/src
     Ls {
@@ -458,7 +458,7 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
         DriveCmd::Merge { ws, json } => (ask(ctl, DriveRequest::Merge { ws: ws.clone() }).await, *json),
         DriveCmd::Where { path, json } => (ask(ctl, DriveRequest::Where { path: path.clone() }).await, *json),
         DriveCmd::Discover { json } => (ask(ctl, DriveRequest::Discover).await, *json),
-        DriveCmd::Ls { path: None, json, .. } => (ask(ctl, DriveRequest::List).await, *json),
+        DriveCmd::Ls { path: None, json, .. } => (ask(ctl, DriveRequest::ListNet).await, *json),
         DriveCmd::Ls { path: Some(path), at, json } => {
             (ask(ctl, DriveRequest::Ls { path: path.clone(), at: at.clone() }).await, *json)
         }
@@ -504,6 +504,56 @@ pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, c
     }
 }
 
+fn local_workspace_json(list:&[WorkspaceInfo])->Vec<Value> {
+    list.iter().map(|w|json!({
+        "name": w.name, "head": w.head, "changes": w.changes,
+        "agents": w.agents.iter().map(|a|json!({ "agent": a.agent, "agent_key": a.agent_key, "changes": a.changes })).collect::<Vec<_>>(),
+    })).collect()
+}
+
+fn render_net_workspaces(report:&NetWorkspaceReport)->String {
+    let status=match report.state {
+        NetWorkspaceViewState::Complete=>"本次名册内均已回应",
+        NetWorkspaceViewState::Partial=>"部分结果，未回应或超出预算的设备状态未知",
+        NetWorkspaceViewState::NotJoined=>"尚未入网，仅本机",
+        NetWorkspaceViewState::RosterChanged=>"查询时名册改变，已丢弃远端结果，请重试",
+    };
+    let mut text=format!("网络工作区（{status}；仅登记元数据，不证明完整副本）\n");
+    for w in &report.workspaces {
+        let heads=w.holders.iter().map(|h|h.head.as_deref()).collect::<std::collections::BTreeSet<_>>();
+        text.push_str(&format!("{}{}\n",w.name,if heads.len()>1 {"（各设备已知头不同；不判定最新）"} else {""}));
+        for h in &w.holders {
+            let head=h.head.as_deref().map_or("（没有提交）",|head|head.get(..12).unwrap_or(head));
+            let device=if h.local {format!("本机 ({})",h.device)} else {h.device.clone()};
+            text.push_str(&format!("  {device}{}  {head}\n",if h.serving {"（存储已开启）"}else{""}));
+        }
+        if let Some(local)=report.local.iter().find(|l|l.name==w.name) {
+            text.push_str(&format!("  本机未提交的改动 {}\n",local.changes));
+            for a in &local.agents {text.push_str(&format!("    agent {} 未提交的改动 {}\n",a.agent,a.changes));}
+        }
+    }
+    if report.workspaces.is_empty() {
+        text.push_str("本次未发现已知工作区。\n");
+    }
+    for p in &report.peers {
+        let label=match p.state {
+            NetWorkspacePeerState::Observed=>continue,
+            NetWorkspacePeerState::Unreachable=>"未能联系",
+            NetWorkspacePeerState::Error=>"查询失败或回应无效",
+            NetWorkspacePeerState::BudgetExceeded=>"查询预算耗尽",
+            NetWorkspacePeerState::InventoryLimit=>"工作区数量超出预算",
+        };
+        text.push_str(&format!("{}：{label}（状态未知）\n",p.device));
+    }
+    if report.omitted_peers>0 {text.push_str(&format!("另有 {} 台设备未列出（状态未知）\n",report.omitted_peers));}
+    if report.omitted_local>0 {
+        text.push_str("部分本机工作区未纳入网络视图；本机列表：\n");
+        // Preserve the original local text if the combined network frame was bounded.
+        text.push_str(&render(&DriveResponse::Workspaces(report.local.clone()),false));
+    }
+    text
+}
+
 fn render(r: &DriveResponse, json: bool) -> String {
     let v: Value = match r {
         DriveResponse::Created { ws } => {
@@ -529,10 +579,19 @@ fn render(r: &DriveResponse, json: bool) -> String {
                     })
                     .collect();
             }
-            json!({ "workspaces": list.iter().map(|w| json!({
-                "name": w.name, "head": w.head, "changes": w.changes,
-                "agents": w.agents.iter().map(|a| json!({ "agent": a.agent, "agent_key": a.agent_key, "changes": a.changes })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>() })
+            json!({ "workspaces": local_workspace_json(list) })
+        }
+        DriveResponse::NetWorkspaces(report) => {
+            if !json { return render_net_workspaces(report); }
+            // Legacy clients and MCP can still consume the exact local rows.
+            json!({
+                "workspaces": local_workspace_json(&report.local),
+                "network_workspaces": report.workspaces,
+                "network_view": {
+                    "state": report.state, "roster_version": report.roster_version,
+                    "peers": report.peers, "omitted_peers": report.omitted_peers, "omitted_local": report.omitted_local,
+                }
+            })
         }
         DriveResponse::Discovered(nodes) => {
             if !json {
@@ -1035,5 +1094,49 @@ mod import_tests {
         assert!(matches!(result, Ok((1, 2, 1))));
         assert!(import(&NoCtl, dir.path().to_str().unwrap(), "bad name:/", &ex, true).await.is_err());
         assert_eq!(std::fs::read(dir.path().join("target/large")).unwrap(), b"ignored");
+    }
+}
+
+#[cfg(test)]
+mod r414_tests {
+    use super::*;
+    use nexus_wire::{NetWorkspaceInfo,NetWorkspaceHolder,NetWorkspacePeer};
+
+    fn report()->NetWorkspaceReport {
+        NetWorkspaceReport {
+            local:vec![WorkspaceInfo {name:"local".into(),head:None,changes:7,agents:vec![]}],
+            workspaces:vec![NetWorkspaceInfo {name:"remote".into(),holders:vec![
+                NetWorkspaceHolder {device:"anchor".into(),local:false,serving:true,head:Some("a".repeat(64))},
+                NetWorkspaceHolder {device:"laptop".into(),local:false,serving:false,head:Some("b".repeat(64))},
+            ]}],
+            peers:vec![NetWorkspacePeer {device:"offline".into(),state:NetWorkspacePeerState::Unreachable,serving:None}],
+            roster_version:Some(8),state:NetWorkspaceViewState::Partial,omitted_peers:0,omitted_local:0,
+        }
+    }
+
+    /// covers: R414
+    #[test]
+    fn r414_owner_network_json_keeps_legacy_local_fields() {
+        let r=report();
+        let old:Value=serde_json::from_str(&render(&DriveResponse::Workspaces(r.local.clone()),true)).unwrap();
+        let new:Value=serde_json::from_str(&render(&DriveResponse::NetWorkspaces(r),true)).unwrap();
+        assert_eq!(old["workspaces"],new["workspaces"]);
+        assert_eq!(old["schema"],new["schema"]);
+        assert_eq!(new["network_workspaces"][0]["name"],"remote");
+        assert_eq!(new["network_view"]["state"],"partial");
+        assert_eq!(new["network_view"]["peers"][0]["state"],"unreachable");
+        assert!(new["network_view"]["peers"][0]["serving"].is_null());
+        assert!(old.get("network_workspaces").is_none()&&old.get("network_view").is_none());
+    }
+
+    /// covers: R414
+    #[test]
+    fn r414_text_labels_partial_and_each_head_not_latest_or_complete_replica() {
+        let r=report();let text=render_net_workspaces(&r);
+        for expected in ["部分结果","offline","状态未知","aaaaaaaaaaaa","bbbbbbbbbbbb","各设备已知头不同","不判定最新","存储已开启","不证明完整副本"] {
+            assert!(text.contains(expected),"{expected}: {text}");
+        }
+        let mut r=report();r.state=NetWorkspaceViewState::RosterChanged;r.workspaces.clear();r.peers.clear();
+        let text=render_net_workspaces(&r);assert!(text.contains("名册改变"));assert!(!text.contains("网络里还没有工作区"));
     }
 }
