@@ -1,7 +1,8 @@
 //! Nexus Mesh v2 单进程原生代理运行时（Phase 2 M2.2，R406–R408）。
 //!
 //! Experimental only; does not replace the legacy proxy. Loopback-only unauthenticated listener.
-//! Trojan and Shadowsocks are quarantined pending verified trust, interoperability and backpressure.
+//! Trojan requires strict TLS certificate verification (`allow_insecure_tls: true` fails closed).
+//! Shadowsocks remains quarantined pending verified interoperability and backpressure.
 //! Do not deploy or port-forward this runtime. Historical same-implementation loopback tests are not conformance.
 //! Prototype interfaces:
 //! - 混合入站（SOCKS5 / HTTP CONNECT）+ TLS/HTTP/QUIC SNI 嗅探；

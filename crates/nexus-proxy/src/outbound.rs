@@ -1,12 +1,14 @@
 //! 原生单进程现代代理出站协议栈（R407 / F407-1）。
 //!
-//! Experimental only. Legacy proxy remains unchanged; Trojan and Shadowsocks are quarantined.
-//! Historical prototype implementations:
+//! Experimental only. Legacy proxy remains unchanged.
+//! Trojan enforces strict TLS certificate/SNI verification (`allow_insecure_tls: true` fails closed);
+//! Shadowsocks remains quarantined pending verified interoperability and backpressure.
+//! Outbound protocols:
 //! - `Direct`：直连目标 TCP；
 //! - `Socks5`：RFC 1928 + RFC 1929 账号密码鉴权；
 //! - `HttpConnect`：HTTP/1.1 `CONNECT` 隧道；
-//! - `Trojan`：TLS 1.3 + SHA-224 hex 口令认证隧道；
-//! - `ShadowsocksAead`：SIP004/SIP007 AEAD（`aes-256-gcm` / `chacha20-poly1305`）；
+//! - `Trojan`：严格证书校验 TLS 1.2/1.3 + SHA-224 hex 口令认证隧道（支持单跳与多跳链）；
+//! - `ShadowsocksAead`：SIP004/SIP007 AEAD（隔离态，待外部互操作与安全评审）；
 //! - `Vless`：VLESS v0 无状态轻量隧道头。
 
 use std::io;
@@ -14,12 +16,12 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
 use ring::hkdf::{Prk, Salt, HKDF_SHA256};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::ClientConfig;
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -29,6 +31,9 @@ const SS_TAG_LEN: usize = 16;
 const SS_SALT_LEN: usize = 32;
 const SS_NONCE_LEN: usize = 12;
 const SS_MAX_CHUNK: usize = 0x3fff;
+
+/// Trojan TCP 连接 + TLS 握手 + 请求头写出的默认总超时上限（防止慢速/黑洞上游无限挂起）。
+pub const TROJAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 代理目标地址（域名 / IPv4 / IPv6 + 端口）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +169,14 @@ impl OutboundSpec {
     }
 
     pub fn is_quarantined(&self) -> bool {
-        matches!(self, Self::Trojan { .. } | Self::ShadowsocksAead { .. })
+        matches!(
+            self,
+            Self::ShadowsocksAead { .. }
+                | Self::Trojan {
+                    allow_insecure_tls: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -185,7 +197,116 @@ pub fn trojan_password_hex(password: &str) -> String {
     s
 }
 
-/// Experimental native outbound; unvalidated protocols fail before opening a socket.
+/// 在打开任何套接字前校验 Trojan 参数并构造原子请求头，绝不泄露明文口令或摘要。
+fn validate_trojan_request(
+    sni: &str,
+    password: &str,
+    allow_insecure_tls: bool,
+    target: &TargetAddr,
+) -> io::Result<(ServerName<'static>, Vec<u8>)> {
+    if allow_insecure_tls {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "trojan with allow_insecure_tls=true is rejected fail-closed; strict TLS verification is mandatory",
+        ));
+    }
+    if password.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "trojan password must not be empty",
+        ));
+    }
+    if sni.is_empty() || sni != sni.trim() || sni.bytes().any(|b| b.is_ascii_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid trojan sni",
+        ));
+    }
+    let server_name = ServerName::try_from(sni.to_string())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan sni"))?;
+    if target.port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid trojan target port",
+        ));
+    }
+    if target
+        .host
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid trojan target host",
+        ));
+    }
+    let encoded_target = target.encode_socks_addr()?;
+    let mut req = Vec::with_capacity(56 + 2 + 1 + encoded_target.len() + 2);
+    req.extend_from_slice(trojan_password_hex(password).as_bytes());
+    req.extend_from_slice(b"\r\n");
+    req.push(0x01); // CONNECT
+    req.extend_from_slice(&encoded_target);
+    req.extend_from_slice(b"\r\n");
+    Ok((server_name, req))
+}
+
+async fn trojan_handshake_on_stream<S>(
+    stream: S,
+    server_name: ServerName<'static>,
+    req: &[u8],
+    tls_cfg: Arc<ClientConfig>,
+    timeout: Duration,
+) -> io::Result<BoxedProxyStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::time::timeout(timeout, async move {
+        let mut tls = TlsConnector::from(tls_cfg)
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("trojan tls handshake failed: {}", e.kind()),
+                )
+            })?;
+        tls.write_all(req).await?;
+        tls.flush().await?;
+        Ok::<BoxedProxyStream, io::Error>(Box::new(tls))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "trojan handshake timed out"))?
+}
+
+/// 以严格 X.509 证书链与 SNI 校验拨号 Trojan 出站（支持附加受信任私有 CA 根证书与显式超时）。
+///
+/// 永远不会跳过证书或签名校验；参数校验失败时在打开 TCP 套接字前即 fail-closed 返回错误。
+pub async fn dial_trojan_with_roots(
+    addr: SocketAddr,
+    sni: &str,
+    password: &str,
+    target: &TargetAddr,
+    extra_roots: &[CertificateDer<'static>],
+    timeout: Duration,
+) -> io::Result<BoxedProxyStream> {
+    let (server_name, req) = validate_trojan_request(sni, password, false, target)?;
+    let tls_cfg = make_strict_tls_client_config(extra_roots)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "trojan connect timed out"))??;
+    let _ = tcp.set_nodelay(true);
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "trojan handshake timed out",
+        ));
+    }
+    trojan_handshake_on_stream(tcp, server_name, &req, tls_cfg, remaining).await
+}
+
+/// Experimental native outbound; quarantined protocols fail before opening a socket.
 pub async fn dial_outbound(
     spec: &OutboundSpec,
     target: &TargetAddr,
@@ -193,7 +314,7 @@ pub async fn dial_outbound(
     if spec.is_quarantined() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "experimental Trojan/Shadowsocks quarantined pending authentication and interoperability",
+            "quarantined outbound (Shadowsocks or insecure Trojan TLS) rejected fail-closed",
         ));
     }
     dial_outbound_unchecked(spec, target).await
@@ -201,10 +322,20 @@ pub async fn dial_outbound(
 
 /// 有序多跳代理链拨号（`hop_0 -> hop_1 -> ... -> target`）。
 ///
-/// 在打开任何套接字前预检全链合法性：拒绝空链、拒绝链内含隔离协议或 `Direct`，绝不静默缩成单跳。
+/// 在打开任何套接字前预检全链合法性：拒绝空链、拒绝链内含隔离协议或 `Direct`、
+/// 并在拨号前校验每一跳 Trojan 参数，绝不静默缩成单跳。
 pub async fn dial_outbound_chain(
     specs: &[OutboundSpec],
     target: &TargetAddr,
+) -> io::Result<BoxedProxyStream> {
+    dial_outbound_chain_with_roots(specs, target, &[], TROJAN_HANDSHAKE_TIMEOUT).await
+}
+
+async fn dial_outbound_chain_with_roots(
+    specs: &[OutboundSpec],
+    target: &TargetAddr,
+    extra_roots: &[CertificateDer<'static>],
+    trojan_timeout: Duration,
 ) -> io::Result<BoxedProxyStream> {
     if specs.is_empty() {
         return Err(io::Error::new(
@@ -213,6 +344,29 @@ pub async fn dial_outbound_chain(
         ));
     }
     if specs.len() == 1 {
+        if let OutboundSpec::Trojan {
+            addr,
+            sni,
+            password,
+            allow_insecure_tls,
+        } = &specs[0]
+        {
+            if *allow_insecure_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "quarantined outbound is not allowed in proxy chain",
+                ));
+            }
+            return dial_trojan_with_roots(
+                *addr,
+                sni,
+                password,
+                target,
+                extra_roots,
+                trojan_timeout,
+            )
+            .await;
+        }
         return dial_outbound(&specs[0], target).await;
     }
     for spec in specs {
@@ -229,11 +383,63 @@ pub async fn dial_outbound_chain(
             ));
         }
     }
+    // 在打开第 0 跳套接字前预检所有 Trojan 跳的参数与目标地址合法性。
+    let mut prevalidated_trojan: Vec<Option<(ServerName<'static>, Vec<u8>)>> =
+        Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let hop_target = if idx + 1 < specs.len() {
+            let next_addr = specs[idx + 1].server_addr().expect("validated above");
+            TargetAddr::new(next_addr.ip().to_string(), next_addr.port())
+        } else {
+            target.clone()
+        };
+        if let OutboundSpec::Trojan {
+            sni,
+            password,
+            allow_insecure_tls,
+            ..
+        } = spec
+        {
+            prevalidated_trojan.push(Some(validate_trojan_request(
+                sni,
+                password,
+                *allow_insecure_tls,
+                &hop_target,
+            )?));
+        } else {
+            prevalidated_trojan.push(None);
+        }
+    }
+
+    let has_trojan = prevalidated_trojan.iter().any(Option::is_some);
+    let shared_tls_cfg = if has_trojan {
+        Some(make_strict_tls_client_config(extra_roots)?)
+    } else {
+        None
+    };
 
     // 第 0 跳连接至第 1 跳代理地址
     let hop1_addr = specs[1].server_addr().expect("validated above");
     let first_target = TargetAddr::new(hop1_addr.ip().to_string(), hop1_addr.port());
-    let mut stream = dial_outbound(&specs[0], &first_target).await?;
+    let mut stream = if let OutboundSpec::Trojan {
+        addr,
+        sni,
+        password,
+        ..
+    } = &specs[0]
+    {
+        dial_trojan_with_roots(
+            *addr,
+            sni,
+            password,
+            &first_target,
+            extra_roots,
+            trojan_timeout,
+        )
+        .await?
+    } else {
+        dial_outbound(&specs[0], &first_target).await?
+    };
 
     // 后续每一跳在既有隧道流上执行协议握手，指向下一跳地址或最终目标
     for idx in 1..specs.len() {
@@ -261,6 +467,15 @@ pub async fn dial_outbound_chain(
             OutboundSpec::Vless { uuid, .. } => {
                 vless_handshake(&mut stream, &next_target, uuid).await?;
             }
+            OutboundSpec::Trojan { .. } => {
+                let (server_name, req) = prevalidated_trojan[idx]
+                    .take()
+                    .expect("prevalidated trojan hop");
+                let tls_cfg = Arc::clone(shared_tls_cfg.as_ref().expect("tls cfg"));
+                stream =
+                    trojan_handshake_on_stream(stream, server_name, &req, tls_cfg, trojan_timeout)
+                        .await?;
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -272,7 +487,7 @@ pub async fn dial_outbound_chain(
     Ok(stream)
 }
 
-// Internal historical prototype only. Public callers must pass the quarantine above.
+// Internal entry point. Public callers must pass the quarantine checks above.
 async fn dial_outbound_unchecked(
     spec: &OutboundSpec,
     target: &TargetAddr,
@@ -305,21 +520,14 @@ async fn dial_outbound_unchecked(
             password,
             allow_insecure_tls,
         } => {
-            let tcp = TcpStream::connect(addr).await?;
-            let _ = tcp.set_nodelay(true);
-            let cfg = make_tls_client_config(*allow_insecure_tls)?;
-            let server_name = ServerName::try_from(sni.clone())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan sni"))?;
-            let mut tls = TlsConnector::from(cfg).connect(server_name, tcp).await?;
-            let mut req = Vec::with_capacity(64 + target.host.len());
-            req.extend_from_slice(trojan_password_hex(password).as_bytes());
-            req.extend_from_slice(b"\r\n");
-            req.push(0x01); // CONNECT
-            req.extend_from_slice(&target.encode_socks_addr()?);
-            req.extend_from_slice(b"\r\n");
-            tls.write_all(&req).await?;
-            tls.flush().await?;
-            Ok(Box::new(tls))
+            if *allow_insecure_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "trojan with allow_insecure_tls=true is rejected fail-closed",
+                ));
+            }
+            dial_trojan_with_roots(*addr, sni, password, target, &[], TROJAN_HANDSHAKE_TIMEOUT)
+                .await
         }
         OutboundSpec::ShadowsocksAead {
             addr,
@@ -778,68 +986,31 @@ impl AsyncWrite for SsAeadStream {
 }
 
 // ============================================================================
-// TLS ClientConfig 构建（支持自签测试证书显式 opt-in）
+// TLS ClientConfig 构建（严格 X.509 根证书校验，禁止无校验 verifier）
 // ============================================================================
 
-#[derive(Debug)]
-struct AcceptAnyCertVerifier;
-
-impl ServerCertVerifier for AcceptAnyCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn make_tls_client_config(allow_insecure: bool) -> io::Result<Arc<ClientConfig>> {
+fn make_strict_tls_client_config(
+    extra_roots: &[CertificateDer<'static>],
+) -> io::Result<Arc<ClientConfig>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cfg = if allow_insecure {
-        ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
-            .with_no_client_auth()
-    } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    for cert in extra_roots {
+        roots.add(cert.clone()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid extra root certificate for trojan tls",
+            )
+        })?;
+    }
+    let cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
-// Historical same-implementation loopback evidence only, not protocol conformance.
+// Loopback unit tests (strict CA verification for Trojan; historical loopback for quarantined SS).
 #[cfg(test)]
 mod quarantined_protocol_tests {
     use super::*;
@@ -869,11 +1040,92 @@ mod quarantined_protocol_tests {
         addr
     }
 
+    async fn spawn_socks5_relay() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 2];
+                    if s.read_exact(&mut greet).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; greet[1] as usize];
+                    if s.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if s.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).await.is_err() || hdr[3] != 0x01 {
+                        return;
+                    }
+                    let mut ip_port = [0u8; 6];
+                    if s.read_exact(&mut ip_port).await.is_err() {
+                        return;
+                    }
+                    let dest = SocketAddr::from((
+                        [ip_port[0], ip_port[1], ip_port[2], ip_port[3]],
+                        u16::from_be_bytes([ip_port[4], ip_port[5]]),
+                    ));
+                    let Ok(mut up) = TcpStream::connect(dest).await else {
+                        return;
+                    };
+                    if s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn spawn_vless_relay(expected_uuid: [u8; 16]) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 19];
+                    if s.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    if hdr[0] != 0x00 || hdr[1..17] != expected_uuid || hdr[18] != 0x01 {
+                        return;
+                    }
+                    let mut port_atyp = [0u8; 3];
+                    if s.read_exact(&mut port_atyp).await.is_err() || port_atyp[2] != 0x01 {
+                        return;
+                    }
+                    let mut ip = [0u8; 4];
+                    if s.read_exact(&mut ip).await.is_err() {
+                        return;
+                    }
+                    let dest =
+                        SocketAddr::from((ip, u16::from_be_bytes([port_atyp[0], port_atyp[1]])));
+                    let Ok(mut up) = TcpStream::connect(dest).await else {
+                        return;
+                    };
+                    if s.write_all(&[0x00, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                });
+            }
+        });
+        addr
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn historical_same_implementation_loopback() {
         let echo_addr = spawn_echo_server().await;
         let target = TargetAddr::new(echo_addr.ip().to_string(), echo_addr.port());
-        // 2. Native Trojan TLS 1.3 loopback
+        // 2. Native Trojan TLS 1.3 loopback with strict RootCertStore verification
         {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let cert =
@@ -882,7 +1134,7 @@ mod quarantined_protocol_tests {
             let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
             let srv_cfg = ServerConfig::builder()
                 .with_no_client_auth()
-                .with_single_cert(vec![cert_der], key_der)
+                .with_single_cert(vec![cert_der.clone()], key_der)
                 .unwrap();
             let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -905,14 +1157,13 @@ mod quarantined_protocol_tests {
                 let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
             });
 
-            let mut s = dial_outbound_unchecked(
-                &OutboundSpec::Trojan {
-                    addr: trojan_addr,
-                    sni: "trojan.local".to_string(),
-                    password: "secret-pw".to_string(),
-                    allow_insecure_tls: true,
-                },
+            let mut s = dial_trojan_with_roots(
+                trojan_addr,
+                "trojan.local",
+                "secret-pw",
                 &target,
+                &[cert_der],
+                TROJAN_HANDSHAKE_TIMEOUT,
             )
             .await
             .unwrap();
@@ -922,7 +1173,7 @@ mod quarantined_protocol_tests {
             assert_eq!(&buf[..n], b"trojan-tls13-ok");
         }
 
-        // 3. Native Shadowsocks AEAD (AES-256-GCM & ChaCha20-Poly1305)
+        // 3. Native Shadowsocks AEAD (AES-256-GCM & ChaCha20-Poly1305, still quarantined)
         for cipher in [SsCipher::Aes256Gcm, SsCipher::ChaCha20Poly1305] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ss_addr = listener.local_addr().unwrap();
@@ -952,5 +1203,117 @@ mod quarantined_protocol_tests {
             let n = s.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"ss-aead-ok");
         }
+    }
+
+    // covers: R407 F407-1
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trojan_multihop_chain_socks5_to_trojan_and_trojan_to_vless() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let echo_addr = spawn_echo_server().await;
+        let socks_addr = spawn_socks5_relay().await;
+        let vless_uuid = [0x42u8; 16];
+        let vless_addr = spawn_vless_relay(vless_uuid).await;
+
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["chain.trojan.local".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let srv_cfg = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trojan_addr = listener.local_addr().unwrap();
+        let expected_hash = trojan_password_hex("chain-pw");
+
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let expected_hash = expected_hash.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut hdr = [0u8; 58];
+                    if tls.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    if &hdr[..56] != expected_hash.as_bytes() || &hdr[56..58] != b"\r\n" {
+                        return;
+                    }
+                    let mut cmd_atyp = [0u8; 2];
+                    if tls.read_exact(&mut cmd_atyp).await.is_err() || cmd_atyp != [0x01, 0x01] {
+                        return;
+                    }
+                    let mut ip_port_crlf = [0u8; 8];
+                    if tls.read_exact(&mut ip_port_crlf).await.is_err() {
+                        return;
+                    }
+                    let dest = SocketAddr::from((
+                        [
+                            ip_port_crlf[0],
+                            ip_port_crlf[1],
+                            ip_port_crlf[2],
+                            ip_port_crlf[3],
+                        ],
+                        u16::from_be_bytes([ip_port_crlf[4], ip_port_crlf[5]]),
+                    ));
+                    let Ok(mut up) = TcpStream::connect(dest).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+                });
+            }
+        });
+
+        let target = TargetAddr::new(echo_addr.ip().to_string(), echo_addr.port());
+        let trojan_spec = OutboundSpec::Trojan {
+            addr: trojan_addr,
+            sni: "chain.trojan.local".to_string(),
+            password: "chain-pw".to_string(),
+            allow_insecure_tls: false,
+        };
+
+        // 1. SOCKS5 -> Trojan -> Echo
+        let mut s1 = dial_outbound_chain_with_roots(
+            &[
+                OutboundSpec::Socks5 {
+                    addr: socks_addr,
+                    username: None,
+                    password: None,
+                },
+                trojan_spec.clone(),
+            ],
+            &target,
+            std::slice::from_ref(&cert_der),
+            TROJAN_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        s1.write_all(b"hop-socks5-trojan").await.unwrap();
+        let mut b1 = [0u8; 32];
+        let n1 = s1.read(&mut b1).await.unwrap();
+        assert_eq!(&b1[..n1], b"hop-socks5-trojan");
+
+        // 2. Trojan -> VLESS -> Echo
+        let mut s2 = dial_outbound_chain_with_roots(
+            &[
+                trojan_spec,
+                OutboundSpec::Vless {
+                    addr: vless_addr,
+                    uuid: vless_uuid,
+                },
+            ],
+            &target,
+            &[cert_der],
+            TROJAN_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        s2.write_all(b"hop-trojan-vless").await.unwrap();
+        let mut b2 = [0u8; 32];
+        let n2 = s2.read(&mut b2).await.unwrap();
+        assert_eq!(&b2[..n2], b"hop-trojan-vless");
     }
 }
