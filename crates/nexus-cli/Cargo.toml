@@ -7,11 +7,18 @@ license.workspace = true
 [features]
 # Opt-in CI aggregate. Default builds and the full gate keep existing harnesses.
 ci-l2-bundle = []
+# Explicit same-repo PR formal L2-A pilot; never part of default Cargo tests.
+ci-l2-a-formal = []
 
 [[test]]
 name = "ci_l2_sim"
 path = "ci/l2_sim.rs"
 required-features = ["ci-l2-bundle"]
+
+[[test]]
+name = "ci_grouped_l2_a"
+path = "ci/grouped_l2_a.rs"
+required-features = ["ci-l2-a-formal"]
 
 [dependencies]
 tun-rs.workspace = true

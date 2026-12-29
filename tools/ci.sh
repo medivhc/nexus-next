@@ -74,10 +74,22 @@ step "统一分流预览" cargo test --locked --quiet -p nexus-cli --test unifie
 step "L1 命令行与运行时单元"   cargo test --quiet -p nexus-cli -p nexus-runtime -p nexus-fabric-iroh --lib --bins
 L2_SIM_A=(--test scenarios --test agent --test anchor --test proxy --test fullnode --test drive_sync --test drive_prefetch --test recover --test mcp --test session_restart --test open --test vault --test web_service --test network_runtime --test n6_http_rewrite --test web_approval --test exit_policy)
 L2_SIM_B=(--test terminal --test web --test services --test exit --test drive --test drive_mount --test join_short --test root_rotate --test versions --test upgrade --test web_drive --test share --test web_hardware --test n3_dns_diag --test approval --test web_desktop --test adaptive_path)
-step "L2 仿真场景 A"           cargo test --quiet "${L2_SIM_A[@]}" -- sim
+L2_SIM_A_COMMAND=(cargo test --quiet "${L2_SIM_A[@]}" -- sim)
+L2_A_RESIDUAL_COMMAND=(cargo test --quiet -p nexus-testkit --test network_runtime --test n3_dns_runtime)
+L2_A_FORMAL=0
+if [ "${NEXUS_CI_L2_A_GROUPED:-0}" = 1 ] && [ "$CI_GROUP" = l2-sim-a ]; then
+  L2_A_FORMAL=1
+  L2_SIM_A_COMMAND=(python3 -B tools/ci_l2_a_grouped_gate.py run target/ci/l2-a-grouped-receipt.json)
+  # Exact original residual selection; only verbosity changes to record names.
+  L2_A_RESIDUAL_COMMAND=(cargo test -p nexus-testkit --test network_runtime --test n3_dns_runtime -- --format pretty)
+fi
+step "L2 仿真场景 A"           "${L2_SIM_A_COMMAND[@]}"
 step "L2 仿真场景 B"           cargo test --quiet "${L2_SIM_B[@]}" -- sim
 
-step "L2 运行时网络（出口 UDP、DNS）" cargo test --quiet -p nexus-testkit --test network_runtime --test n3_dns_runtime
+step "L2 运行时网络（出口 UDP、DNS）" "${L2_A_RESIDUAL_COMMAND[@]}"
+if [ "$L2_A_FORMAL" = 1 ]; then
+  python3 -B tools/ci_l2_a_grouped_gate.py finalize-residual target/ci/l2-a-grouped-receipt.json "$CI_LOG"
+fi
 # 完整节点的场景要建虚拟网卡（CAP_NET_ADMIN）：不是 root 但能免密 sudo 时（例如 GitHub 的 runner），
 # 给测试用的二进制加上这项能力；都不行时跳过这些场景并说明。
 FULLNODE="--test fullnode"
