@@ -126,7 +126,7 @@ impl SsCipher {
 }
 
 /// 原生单进程出站节点规格。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum OutboundSpec {
     Direct,
     Socks5 {
@@ -153,6 +153,25 @@ pub enum OutboundSpec {
         addr: SocketAddr,
         uuid: [u8; 16],
     },
+}
+
+impl std::fmt::Debug for OutboundSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Socks5 { addr, .. } => f.debug_struct("Socks5")
+                .field("addr", addr).field("credentials", &"[redacted]").finish(),
+            Self::HttpConnect { addr, .. } => f.debug_struct("HttpConnect")
+                .field("addr", addr).field("basic_auth", &"[redacted]").finish(),
+            Self::Trojan { addr, sni, allow_insecure_tls, .. } => f.debug_struct("Trojan")
+                .field("addr", addr).field("sni", sni)
+                .field("password", &"[redacted]").field("allow_insecure_tls", allow_insecure_tls).finish(),
+            Self::ShadowsocksAead { addr, cipher, .. } => f.debug_struct("ShadowsocksAead")
+                .field("addr", addr).field("cipher", cipher).field("password", &"[redacted]").finish(),
+            Self::Vless { addr, .. } => f.debug_struct("Vless")
+                .field("addr", addr).field("uuid", &"[redacted]").finish(),
+        }
+    }
 }
 
 impl OutboundSpec {
@@ -197,6 +216,61 @@ pub fn trojan_password_hex(password: &str) -> String {
     s
 }
 
+// Validate wire-safe target syntax without resolving a remote DNS name.
+// Direct/HTTP accept bracketed IPv6; binary address protocols require a bare IP.
+fn validate_target(target: &TargetAddr, bracketed_ipv6: bool) -> io::Result<()> {
+    let host = target.host.as_str();
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid outbound target");
+    if target.port == 0 || host.is_empty() || host.len() > 255
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(bad());
+    }
+    if host.contains(':') {
+        if host.parse::<Ipv6Addr>().is_ok() {
+            return Ok(());
+        }
+        if bracketed_ipv6 && host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| s.parse::<Ipv6Addr>().is_ok())
+        {
+            return Ok(());
+        }
+        return Err(bad());
+    }
+    if host.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']')) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn validate_hop(spec: &OutboundSpec, target: &TargetAddr) -> io::Result<()> {
+    if spec.server_addr().is_some_and(|addr| addr.port() == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid outbound server port"));
+    }
+    validate_target(target, matches!(spec, OutboundSpec::Direct | OutboundSpec::HttpConnect { .. }))?;
+    match spec {
+        OutboundSpec::Socks5 { username, password, .. } => {
+            if username.as_ref().is_some_and(|s| s.len() > 255)
+                || password.as_ref().is_some_and(|s| s.len() > 255)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "socks5 credential too long"));
+            }
+            target.encode_socks_addr()?;
+        }
+        OutboundSpec::HttpConnect { basic_auth, .. } => {
+            if basic_auth.as_ref().is_some_and(|s| s.is_empty() ||
+                !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')))
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP Basic authentication token"));
+            }
+        }
+        OutboundSpec::Vless { .. } => { target.encode_vless_addr()?; }
+        OutboundSpec::Trojan { .. } | OutboundSpec::ShadowsocksAead { .. } => { target.encode_socks_addr()?; }
+        OutboundSpec::Direct => {}
+    }
+    Ok(())
+}
+
 /// 在打开任何套接字前校验 Trojan 参数并构造原子请求头，绝不泄露明文口令或摘要。
 fn validate_trojan_request(
     sni: &str,
@@ -224,22 +298,7 @@ fn validate_trojan_request(
     }
     let server_name = ServerName::try_from(sni.to_string())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan sni"))?;
-    if target.port == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid trojan target port",
-        ));
-    }
-    if target
-        .host
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid trojan target host",
-        ));
-    }
+    validate_target(target, false)?;
     let encoded_target = target.encode_socks_addr()?;
     let mut req = Vec::with_capacity(56 + 2 + 1 + encoded_target.len() + 2);
     req.extend_from_slice(trojan_password_hex(password).as_bytes());
@@ -289,9 +348,13 @@ pub async fn dial_trojan_with_roots(
     extra_roots: &[CertificateDer<'static>],
     timeout: Duration,
 ) -> io::Result<BoxedProxyStream> {
+    if addr.port() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid outbound server port"));
+    }
     let (server_name, req) = validate_trojan_request(sni, password, false, target)?;
     let tls_cfg = make_strict_tls_client_config(extra_roots)?;
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now().checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan timeout"))?;
     let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "trojan connect timed out"))??;
@@ -317,13 +380,18 @@ pub async fn dial_outbound(
             "quarantined outbound (Shadowsocks or insecure Trojan TLS) rejected fail-closed",
         ));
     }
+    // Direct keeps its established address/OS resolver behavior (including
+    // scoped IPv6). The new framing preflight applies only to wire protocols.
+    if !matches!(spec, OutboundSpec::Direct) {
+        validate_hop(spec, target)?;
+    }
     dial_outbound_unchecked(spec, target).await
 }
 
 /// 有序多跳代理链拨号（`hop_0 -> hop_1 -> ... -> target`）。
 ///
 /// 在打开任何套接字前预检全链合法性：拒绝空链、拒绝链内含隔离协议或 `Direct`、
-/// 并在拨号前校验每一跳 Trojan 参数，绝不静默缩成单跳。
+/// 并在拨号前校验每一跳参数，含 Trojan 时整个链共享一个握手时间预算，绝不静默缩成单跳。
 pub async fn dial_outbound_chain(
     specs: &[OutboundSpec],
     target: &TargetAddr,
@@ -332,6 +400,23 @@ pub async fn dial_outbound_chain(
 }
 
 async fn dial_outbound_chain_with_roots(
+    specs: &[OutboundSpec],
+    target: &TargetAddr,
+    extra_roots: &[CertificateDer<'static>],
+    trojan_timeout: Duration,
+) -> io::Result<BoxedProxyStream> {
+    let dial = dial_outbound_chain_inner(specs, target, extra_roots, trojan_timeout);
+    if specs.iter().any(|spec| matches!(spec, OutboundSpec::Trojan { .. })) {
+        tokio::time::timeout(trojan_timeout, dial)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "outbound chain timed out"))?
+    } else {
+        // Preserve the existing non-Trojan chain timeout policy.
+        dial.await
+    }
+}
+
+async fn dial_outbound_chain_inner(
     specs: &[OutboundSpec],
     target: &TargetAddr,
     extra_roots: &[CertificateDer<'static>],
@@ -383,7 +468,7 @@ async fn dial_outbound_chain_with_roots(
             ));
         }
     }
-    // 在打开第 0 跳套接字前预检所有 Trojan 跳的参数与目标地址合法性。
+    // 在打开第 0 跳套接字前预检所有跳的参数与目标地址合法性。
     let mut prevalidated_trojan: Vec<Option<(ServerName<'static>, Vec<u8>)>> =
         Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
@@ -393,6 +478,7 @@ async fn dial_outbound_chain_with_roots(
         } else {
             target.clone()
         };
+        validate_hop(spec, &hop_target)?;
         if let OutboundSpec::Trojan {
             sni,
             password,
@@ -697,13 +783,26 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             break;
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    let first = text.lines().next().unwrap_or("");
-    if !first.contains(" 200") {
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!("http connect rejected: {first}"),
-        ));
+    if !buf.ends_with(b"\r\n\r\n") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP CONNECT response"));
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP CONNECT response");
+    let end = buf.windows(2).position(|part| part == b"\r\n").ok_or_else(invalid)?;
+    let line = &buf[..end];
+    // Status-line = HTTP-version SP status-code SP [reason-phrase].
+    // Do not parse an arbitrary whitespace-delimited or lossy UTF-8 string.
+    if line.len() < 13
+        || (&line[..8] != b"HTTP/1.0" && &line[..8] != b"HTTP/1.1")
+        || line[8] != b' '
+        || !line[9..12].iter().all(u8::is_ascii_digit)
+        || line[12] != b' '
+        || !line[13..].iter().all(|b| matches!(*b, b'\t' | b' '..=b'~' | 0x80..=0xff))
+    {
+        return Err(invalid());
+    }
+    if &line[9..12] != b"200" {
+        // Never echo untrusted upstream status text: it may contain credentials.
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "http connect rejected"));
     }
     Ok(())
 }
@@ -1018,6 +1117,154 @@ mod quarantined_protocol_tests {
     use rustls::ServerConfig;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn outbound_debug_redacts_all_authentication_fields() {
+        let addr = "127.0.0.1:9".parse().unwrap();
+        let specs = [
+            OutboundSpec::Socks5 { addr, username: Some("sample-user".into()), password: Some("sample-pass".into()) },
+            OutboundSpec::HttpConnect { addr, basic_auth: Some("sample-auth".into()) },
+            OutboundSpec::Trojan { addr, sni: "test.local".into(), password: "sample-trojan".into(), allow_insecure_tls: false },
+            OutboundSpec::ShadowsocksAead { addr, cipher: SsCipher::Aes256Gcm, password: "sample-ss".into() },
+            OutboundSpec::Vless { addr, uuid: [99; 16] },
+        ];
+        for spec in specs {
+            let debug = format!("{spec:?}");
+            for secret in ["sample-user", "sample-pass", "sample-auth", "sample-trojan", "sample-ss", "[99,"] {
+                assert!(!debug.contains(secret), "unexpected credential in Debug");
+            }
+            assert!(debug.contains("[redacted]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn http_connect_exact_status_and_redacted_rejection() {
+        use io::ErrorKind::{ConnectionRefused, InvalidData};
+        for (response, expected) in [
+            ("HTTP/1.0 200 OK\r\n\r\n", None),
+            ("HTTP/1.1 200 Connection established\r\n\r\n", None),
+            ("HTTP/1.1 200 \r\n\r\n", None),
+            ("HTTP/1.1 407 remote-secret 200\r\n\r\n", Some(ConnectionRefused)),
+            ("HTTP/1.1 2000 remote-secret\r\n\r\n", Some(InvalidData)),
+            ("HTTP/1.1\t200 remote-secret\r\n\r\n", Some(InvalidData)),
+            ("HTTP/1.1  200 remote-secret\r\n\r\n", Some(InvalidData)),
+            ("HTTP/1.1 200\r\n\r\n", Some(InvalidData)),
+            ("HTTP/1.1 200 bad\0reason\r\n\r\n", Some(InvalidData)),
+            ("HTTP/1.1 200 bare\nnewline\r\n\r\n", Some(InvalidData)),
+            ("NOTHTTP 200 remote-secret\r\n\r\n", Some(InvalidData)),
+        ] {
+            let (mut client, mut peer) = tokio::io::duplex(4096);
+            let server = async {
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    peer.read_exact(&mut byte).await.unwrap();
+                    req.push(byte[0]);
+                }
+                peer.write_all(response.as_bytes()).await.unwrap();
+            };
+            let target = TargetAddr::new("test.local", 443);
+            let (result, ()) = tokio::join!(http_connect_handshake(&mut client, &target, None), server);
+            assert_eq!(result.as_ref().err().map(io::Error::kind), expected);
+            if let Err(e) = result {
+                assert!(!e.to_string().contains("remote-secret"));
+                assert!(matches!(e.to_string().as_str(), "http connect rejected" | "invalid HTTP CONNECT response"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_connect_header_bound_eof_and_payload_preservation() {
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+        let prefix = b"HTTP/1.1 200 OK\r\nX-Fill: ";
+        let target = TargetAddr::new("test.local", 443);
+        let basic = "dXNlcjpwYXNz"; // synthetic Base64 of user:pass
+        let spec = OutboundSpec::HttpConnect { addr: "127.0.0.1:9".parse().unwrap(), basic_auth: Some(basic.into()) };
+        assert!(validate_hop(&spec, &target).is_ok());
+        for (size, terminated, expected) in [
+            (4096usize, true, None),
+            (4097usize, true, Some(InvalidData)),
+            (4096usize, false, Some(InvalidData)),
+            (128usize, false, Some(UnexpectedEof)),
+        ] {
+            let mut response = prefix.to_vec();
+            response.resize(size - if terminated { 4 } else { 0 }, b'A');
+            if terminated { response.extend_from_slice(b"\r\n\r\n"); }
+            assert_eq!(response.len(), size);
+            if expected.is_none() { response.extend_from_slice(b"payload"); }
+            let (mut client, mut peer) = tokio::io::duplex(8192);
+            let server = async {
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    peer.read_exact(&mut byte).await.unwrap();
+                    req.push(byte[0]);
+                }
+                assert!(req.windows(b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n".len())
+                    .any(|line| line == b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+                peer.write_all(&response).await.unwrap();
+                peer.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(http_connect_handshake(&mut client, &target, Some(basic)), server);
+            assert_eq!(result.as_ref().err().map(io::Error::kind), expected);
+            if result.is_ok() {
+                let mut payload = [0u8; 7];
+                client.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"payload");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_later_non_trojan_hop_never_connects_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first = OutboundSpec::Socks5 { addr, username: None, password: None };
+        let target = TargetAddr::new("test.local", 443);
+        let bad = [
+            OutboundSpec::HttpConnect { addr, basic_auth: Some("bad\r\nheader".into()) },
+            OutboundSpec::Socks5 { addr, username: Some("x".repeat(256)), password: None },
+            OutboundSpec::Vless { addr: SocketAddr::new(addr.ip(), 0), uuid: [0; 16] },
+        ];
+        for hop in bad {
+            let error = dial_outbound_chain(&[first.clone(), hop], &target)
+                .await.err().expect("invalid later hop must fail");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let error = dial_outbound_chain(&[first.clone(), OutboundSpec::HttpConnect { addr, basic_auth: None }],
+            &TargetAddr::new("bad\r\nhost", 443))
+            .await.err().expect("invalid final target must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn trojan_chain_shared_deadline_bounds_non_trojan_first_hop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async {
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+            let mut greet = [0u8; 3];
+            tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut greet)).await.unwrap().unwrap();
+            assert_eq!(greet, [5, 1, 0]);
+            // A SOCKS server that never sends its response must be bounded by
+            // the same chain deadline, not only the later Trojan handshake.
+            let mut buf = [0u8; 1];
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap(), 0);
+        };
+        let specs = [
+            OutboundSpec::Socks5 { addr, username: None, password: None },
+            OutboundSpec::Trojan { addr, sni: "test.local".into(), password: "sample-pass".into(), allow_insecure_tls: false },
+        ];
+        let target = TargetAddr::new("test.local", 443);
+        let (result, ()) = tokio::join!(
+            dial_outbound_chain_with_roots(&specs, &target, &[], Duration::from_millis(200)),
+            server
+        );
+        let error = result.err().expect("chain must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "outbound chain timed out");
+    }
 
     async fn spawn_echo_server() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
