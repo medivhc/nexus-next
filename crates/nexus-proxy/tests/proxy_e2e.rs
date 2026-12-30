@@ -77,35 +77,49 @@ async fn f407_1_native_protocols_vless_direct_e2e() {
         assert_eq!(&buf[..n], b"direct-ok");
     }
 
-    // 2. Native VLESS v0
+    // 2. Native VLESS-TLS v0 (strict TLS verification; plaintext VLESS is quarantined)
     {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["vless.local".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let srv_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(srv_cfg));
         let uuid = [0x11u8; 16];
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let vless_addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
             let mut hdr = [0u8; 26]; // ver(1)+uuid(16)+addon(1)+cmd(1)+port(2)+atyp(1)+ip4(4)
-            tcp.read_exact(&mut hdr).await.unwrap();
+            tls.read_exact(&mut hdr).await.unwrap();
             assert_eq!(hdr[0], 0x00);
             assert_eq!(&hdr[1..17], &uuid);
-            tcp.write_all(&[0x00, 0x00]).await.unwrap();
+            tls.write_all(&[0x00, 0x00]).await.unwrap();
             let mut up = TcpStream::connect(echo_addr).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut up).await;
+            let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
         });
 
         let mut s = dial_outbound(
-            &OutboundSpec::Vless {
+            &OutboundSpec::VlessTls {
                 addr: vless_addr,
                 uuid,
+                sni: "vless.local".to_string(),
+                allow_insecure_tls: false,
+                extra_roots: vec![cert_der],
             },
             &target,
         )
         .await
         .unwrap();
-        s.write_all(b"vless-v0-ok").await.unwrap();
+        s.write_all(b"vless-tls-ok").await.unwrap();
         let mut buf = [0u8; 32];
         let n = s.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"vless-v0-ok");
+        assert_eq!(&buf[..n], b"vless-tls-ok");
     }
 }
 
@@ -215,6 +229,35 @@ async fn quarantined_outbounds_do_not_connect() {
             addr,
             cipher: SsCipher::ChaCha20Poly1305,
             password: "test".into(),
+        },
+        OutboundSpec::Vless {
+            addr,
+            uuid: [0x11; 16],
+        },
+        OutboundSpec::VlessTls {
+            addr,
+            uuid: [0x11; 16],
+            sni: "fixture.invalid".into(),
+            allow_insecure_tls: true,
+            extra_roots: Vec::new(),
+        },
+        OutboundSpec::AnyTls {
+            addr,
+            sni: "fixture.invalid".into(),
+            password: "test".into(),
+            allow_insecure_tls: true,
+            extra_roots: Vec::new(),
+        },
+        OutboundSpec::Hysteria2 {
+            addr,
+            sni: "fixture.invalid".into(),
+            password: "test".into(),
+            obfs_salamander_password: None,
+            up_mbps: 0,
+            down_mbps: 0,
+            cert_sha256_pin: None,
+            allow_insecure_tls: true,
+            extra_roots: Vec::new(),
         },
     ] {
         match dial_outbound(&spec, &target).await {

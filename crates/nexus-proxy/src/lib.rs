@@ -12,10 +12,10 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "insecure-dns-lab")]
 pub mod dns_server;
 pub mod health;
 pub mod listener;
 pub mod mesh_bridge;
 pub mod outbound;
 pub mod policy_groups;
+pub mod quic_transport;
