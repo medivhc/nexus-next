@@ -38,6 +38,10 @@ jobs:
         run: |
           python3 -m unittest discover -s tools -p test_product_ci_plan.py
           python3 -m unittest discover -s tools -p test_android_capture_diagnostic.py
+          python3 -m unittest discover -s tools -p test_prepare_android_registered_fixture.py
+          python3 -m unittest discover -s tools -p test_android_registered_source_e2e.py
+          python3 -m unittest discover -s tools -p test_check_android_registered_product_receipt.py
+          bash -n tools/product_registered_android.sh
   netns:
     needs: plan
     if: needs.plan.outputs.run == 'true'
@@ -308,9 +312,22 @@ jobs:
             } 2>&1 | tee target/product-v1-workspace-download.log || workspace_download=$?
             record_case workspace_download "$workspace_download"
           fi
+          # Last: a separate temporary test APK uses only exact synthetic TLS trust.
+          # The original emulator must exit before the fresh validated-network boot.
+          workspace_registered_https=0
+          if selected workspace_registered_https; then
+            kill "$emulator_pid" 2>/dev/null || true
+            wait "$emulator_pid" 2>/dev/null || true
+            trap - EXIT
+            android_report=target/registered-android/report.json
+            mkdir -p "$(dirname "$android_report")"
+            printf '%s\n' '{"diagnostic_only":true,"status":"NOT_RUN","jobs":[]}' > "$android_report"
+            bash tools/product_registered_android.sh || workspace_registered_https=$?
+            record_case workspace_registered_https "$workspace_registered_https"
+          fi
           # Publish ONLY actually executed scenario statuses, even on an individual failure.
           python3 -c 'import json,os,sys; rows=[(x.split("=",1)[0],int(x.split("=",1)[1])) for x in sys.argv[1:]]; print("ANDROID_RECEIPT",json.dumps(rows)); f=open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8"); f.write("executed="+json.dumps(rows,separators=(",",":"))+"\n"); f.close()' "${case_results[@]}"
-          test "$workspace_download" -eq 0 && test "$app_routing" -eq 0 && test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0 && test "$push_wake" -eq 0
+          test "$workspace_registered_https" -eq 0 && test "$workspace_download" -eq 0 && test "$app_routing" -eq 0 && test "$share_link" -eq 0 && test "$profiles" -eq 0 && test "$network" -eq 0 && test "$enrollment" -eq 0 && test "$notice" -eq 0 && test "$notice_state" -eq 0 && test "$security_overview" -eq 0 && test "$capture" -eq 0 && test "$inbox" -eq 0 && test "$sensors" -eq 0 && test "$push_wake" -eq 0
       - name: Save Android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -321,6 +338,7 @@ jobs:
             target/product-v1-profiles.log
             target/product-v1-app-routing.log
             target/product-v1-workspace-download.log
+            target/registered-android/report.json
             target/android-m1/*.png
             target/android-m1/*.xml
             target/product-v1-profile-enrollment.log
