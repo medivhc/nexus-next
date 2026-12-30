@@ -63,6 +63,24 @@ final class ApprovalNotifier {
             poll();
         }
     };
+    private final Runnable followUp1Task = new Runnable() {
+        @Override
+        public void run() {
+            pollSensors();
+        }
+    };
+    private final Runnable followUp2Task = new Runnable() {
+        @Override
+        public void run() {
+            pollSensors();
+        }
+    };
+    private final Runnable followUp3Task = new Runnable() {
+        @Override
+        public void run() {
+            pollSensors();
+        }
+    };
 
     ApprovalNotifier(Context context, NetworkProfiles.Selection profile) {
         this.context = context.getApplicationContext();
@@ -138,6 +156,15 @@ final class ApprovalNotifier {
 
     /** R136 / R409：推送唤醒或界面动作到达时合并触发一次待办拉取。 */
     static void pollSoon() {
+        pollSoon(false);
+    }
+
+    /** R141 / R409：显式批准或传感器操作后，追加有限次（1s/3s/7s）传感器任务跟进，绝不恢复空闲轮询。 */
+    static void pollSoonWithSensorFollowup() {
+        pollSoon(true);
+    }
+
+    private static void pollSoon(boolean withSensorFollowup) {
         ApprovalNotifier active = sActive;
         if (active == null) return;
         synchronized (active) {
@@ -145,6 +172,14 @@ final class ApprovalNotifier {
             if (h == null) return;
             h.removeCallbacks(active.wakeTask);
             h.post(active.wakeTask);
+            if (withSensorFollowup) {
+                h.removeCallbacks(active.followUp1Task);
+                h.removeCallbacks(active.followUp2Task);
+                h.removeCallbacks(active.followUp3Task);
+                h.postDelayed(active.followUp1Task, 1000L);
+                h.postDelayed(active.followUp2Task, 3000L);
+                h.postDelayed(active.followUp3Task, 7000L);
+            }
         }
     }
 

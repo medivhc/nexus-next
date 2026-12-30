@@ -269,7 +269,7 @@ final class ManagementPane {
                     if ("query".equals(kind) && reply.optBoolean("ok") && NexusVpnService.isVpnRunning()) {
                         String opLower = operation.toLowerCase(Locale.ROOT);
                         if (opLower.contains("approval") || opLower.contains("sensor") || opLower.contains("question")) {
-                            ApprovalNotifier.pollSoon();
+                            ApprovalNotifier.pollSoonWithSensorFollowup();
                         }
                         if (opLower.contains("policy") || opLower.contains("confirm")) {
                             PolicyNotifier.pollSoon();
