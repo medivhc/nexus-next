@@ -1633,6 +1633,11 @@ impl DataPlaneServerHandle {
     }
 
     /// 幂等关闭：停止并回收全部数据面 worker 线程，释放端口占领。
+    ///
+    /// The handle, its FibStore, and any cloned nonce guard still own the persistent
+    /// nonce lease until their last reference is dropped. Restart with the same state
+    /// file only after dropping these owners; releasing the lease while an old guard
+    /// can still reserve counters is unsafe.
     pub fn shutdown(&mut self) {
         if let Some(srv) = self.server.take() {
             srv.shutdown();
