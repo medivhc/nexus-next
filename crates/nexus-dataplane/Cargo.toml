@@ -15,6 +15,9 @@ nexus-mesh-core.workspace = true
 ring = "0.17"
 socket2 = { version = "0.6.5", features = ["all"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["net", "socket", "uio"] }
 tun-rs.workspace = true

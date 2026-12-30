@@ -498,7 +498,6 @@ mod linux_loop {
         pool: &SlabPool,
         batch: &TxBatch<'_>,
         gso_tx_buf: &mut [u8],
-        gso_active: &mut bool,
         gso_runtime_active: &AtomicBool,
         counters: &SharedCounters,
         drop_count: &mut u64,
@@ -513,8 +512,15 @@ mod linux_loop {
         }
         let mut plain_indices = [0usize; WORKER_MAX_TX_QUEUE];
         let mut plain_count = 0usize;
+        let mut flush_plain = |indices: &[usize]| {
+            let (sent_ok, sent_drop) = send_plain(indices, pool, batch);
+            if sent_ok > 0 {
+                counters.forwarded.fetch_add(sent_ok, Ordering::Relaxed);
+            }
+            *drop_count += sent_drop;
+        };
 
-        if *gso_active && batch.count >= 2 {
+        if gso_runtime_active.load(Ordering::Acquire) && batch.count >= 2 {
             let mut consumed = [false; WORKER_MAX_TX_QUEUE];
             let mut run_indices = [0usize; WORKER_MAX_TX_QUEUE];
             while let Some((run_count, seg_len, total_bytes)) = plan_gso_run(
@@ -523,7 +529,16 @@ mod linux_loop {
                 &mut consumed[..batch.count],
                 &mut run_indices,
             ) {
-                if run_count >= 2 && *gso_active && total_bytes <= gso_tx_buf.len() {
+                if run_count >= 2
+                    && gso_runtime_active.load(Ordering::Acquire)
+                    && total_bytes <= gso_tx_buf.len()
+                {
+                    // A previous run may contain an earlier packet for this peer.
+                    // Send it before this later GSO run, including prior fallbacks.
+                    if plain_count > 0 {
+                        flush_plain(&plain_indices[..plain_count]);
+                        plain_count = 0;
+                    }
                     let mut pos = 0usize;
                     for &idx in &run_indices[..run_count] {
                         let start = batch.offsets[idx];
@@ -533,6 +548,15 @@ mod linux_loop {
                         pos += len;
                     }
                     let dst = batch.addrs[run_indices[0]].expect("tx_addr present");
+                    // Re-check after draining pending plain packets; another worker
+                    // may have disabled GSO while we were waiting for the socket.
+                    if !gso_runtime_active.load(Ordering::Acquire) {
+                        for &idx in &run_indices[..run_count] {
+                            plain_indices[plain_count] = idx;
+                            plain_count += 1;
+                        }
+                        continue;
+                    }
                     match send_gso(&gso_tx_buf[..pos], dst, seg_len as u16) {
                         Ok(sent) if sent >= 1 => {
                             counters
@@ -547,8 +571,7 @@ mod linux_loop {
                         Err(e) if is_gso_fallback_errno(e) => {
                             // 内核/网卡拒绝 UDP_SEGMENT：立即永久降级为普通 sendmmsg，
                             // 并将本批全部报文转入 plain_indices 保证零丢包！
-                            *gso_active = false;
-                            gso_runtime_active.store(false, Ordering::Relaxed);
+                            gso_runtime_active.store(false, Ordering::Release);
                             counters.gso_fallbacks.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(Errno::EINTR) => {}
@@ -568,11 +591,7 @@ mod linux_loop {
         }
 
         if plain_count > 0 {
-            let (sent_ok, sent_drop) = send_plain(&plain_indices[..plain_count], pool, batch);
-            if sent_ok > 0 {
-                counters.forwarded.fetch_add(sent_ok, Ordering::Relaxed);
-            }
-            *drop_count += sent_drop;
+            flush_plain(&plain_indices[..plain_count]);
         }
     }
 
@@ -679,8 +698,6 @@ mod linux_loop {
         let mut tx_lens = [0usize; WORKER_MAX_TX_QUEUE];
         let mut tx_addrs: [Option<SockaddrStorage>; WORKER_MAX_TX_QUEUE] =
             [None; WORKER_MAX_TX_QUEUE];
-
-        let mut gso_active = gso_runtime_active.load(Ordering::Relaxed);
 
         while !stop_flag.load(Ordering::Relaxed) {
             let mut tx_count = 0usize;
@@ -871,7 +888,6 @@ mod linux_loop {
                                 &pool,
                                 &tx_batch,
                                 &mut gso_tx_buf,
-                                &mut gso_active,
                                 &gso_runtime_active,
                                 &counters,
                                 &mut drop_count,
@@ -1035,7 +1051,6 @@ mod linux_loop {
                     &pool,
                     &tx_batch,
                     &mut gso_tx_buf,
-                    &mut gso_active,
                     &gso_runtime_active,
                     &counters,
                     &mut drop_count,
@@ -1086,7 +1101,6 @@ mod linux_loop {
                 count: 4,
             };
             let mut gso_buf = vec![0u8; 4096];
-            let mut gso_active = true;
             let gso_runtime = AtomicBool::new(true);
             let counters = SharedCounters::new();
             let mut drop_count = 0u64;
@@ -1096,7 +1110,6 @@ mod linux_loop {
                 &pool,
                 &batch,
                 &mut gso_buf,
-                &mut gso_active,
                 &gso_runtime,
                 &counters,
                 &mut drop_count,
@@ -1111,8 +1124,7 @@ mod linux_loop {
                 },
             );
 
-            assert!(!gso_active);
-            assert!(!gso_runtime.load(Ordering::Relaxed));
+            assert!(!gso_runtime.load(Ordering::Acquire));
             assert_eq!(drop_count, 0);
             assert_eq!(plain_received.len(), 4);
             assert_eq!(plain_received[0], vec![1u8; 64]);
@@ -1121,6 +1133,77 @@ mod linux_loop {
             assert_eq!(st.gso_fallbacks, 1);
             assert_eq!(st.gso_tx_batches, 0);
             assert_eq!(st.forwarded, 4);
+
+            // Model a subsequent flush in another worker: the shared disabled
+            // flag must prevent a second GSO syscall.
+            flush_tx_batch_with_sender(
+                &pool,
+                &batch,
+                &mut gso_buf,
+                &gso_runtime,
+                &counters,
+                &mut drop_count,
+                |_payload, _dst, _seg| panic!("GSO remained active after shared fallback"),
+                |indices, _p, _b| (indices.len() as u64, 0),
+            );
+            assert_eq!(counters.snapshot().forwarded, 8);
+        }
+
+        #[test]
+        fn mixed_lengths_and_transient_gso_failure_preserve_peer_send_order() {
+            for lengths in [[100, 200, 200, 300], [100, 100, 200, 200]] {
+                let mut pool = SlabPool::new(8, 512);
+                let dst = SockaddrStorage::from("127.0.0.1:41000".parse::<SocketAddr>().unwrap());
+                let mut slots = [0; WORKER_MAX_TX_QUEUE];
+                let offsets = [0; WORKER_MAX_TX_QUEUE];
+                let mut lens = [0; WORKER_MAX_TX_QUEUE];
+                let mut addrs = [None; WORKER_MAX_TX_QUEUE];
+                for (idx, len) in lengths.into_iter().enumerate() {
+                    pool.slot_mut(idx)[..len].fill((idx + 1) as u8);
+                    slots[idx] = idx;
+                    lens[idx] = len;
+                    addrs[idx] = Some(dst);
+                }
+                let batch = TxBatch {
+                    slots: &slots,
+                    offsets: &offsets,
+                    lens: &lens,
+                    addrs: &addrs,
+                    count: 4,
+                };
+                let mut gso_buf = vec![0; 4096];
+                let runtime = AtomicBool::new(true);
+                let counters = SharedCounters::new();
+                let mut dropped = 0;
+                let observed = std::cell::RefCell::new(Vec::new());
+                flush_tx_batch_with_sender(
+                    &pool,
+                    &batch,
+                    &mut gso_buf,
+                    &runtime,
+                    &counters,
+                    &mut dropped,
+                    |payload, _dst, seg| {
+                        if seg == 100 {
+                            return Err(Errno::EINTR);
+                        }
+                        observed
+                            .borrow_mut()
+                            .extend(payload.chunks(seg as usize).map(|packet| packet[0]));
+                        Ok(1)
+                    },
+                    |indices, p, b| {
+                        observed
+                            .borrow_mut()
+                            .extend(indices.iter().map(|&idx| p.slot(b.slots[idx])[0]));
+                        (indices.len() as u64, 0)
+                    },
+                );
+                assert_eq!(observed.into_inner(), vec![1, 2, 3, 4]);
+                assert_eq!(dropped, 0);
+                assert_eq!(counters.snapshot().forwarded, 4);
+                assert_eq!(counters.snapshot().gso_tx_batches, 1);
+            }
         }
     }
 }
@@ -1280,12 +1363,6 @@ impl DataPlaneUdpServer {
             ));
         }
 
-        if let Some(ref nonce_path) = config.nonce_state_file {
-            // 文件损坏或不可写时在绑定端口前即 fail-closed 拒绝启动。
-            let guard = Arc::new(RestartSafeNonceGuard::open(nonce_path)?);
-            fib_store.attach_nonce_guard(guard)?;
-        }
-
         let pre_reservation = if config.bind_addr.port() != 0 {
             Some(AddrReservation::reserve(config.bind_addr)?)
         } else {
@@ -1323,6 +1400,19 @@ impl DataPlaneUdpServer {
             Some(r) => Some(r),
             None => Some(AddrReservation::reserve(local_addr)?),
         };
+
+        // Reserve and bind first: a rejected duplicate listener must not touch
+        // an active owner's nonce state. No worker runs until the guard is attached.
+        if let Some(ref nonce_path) = config.nonce_state_file {
+            if fib_store.nonce_guard().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "FibStore already has a RestartSafeNonceGuard attached",
+                ));
+            }
+            let guard = Arc::new(RestartSafeNonceGuard::open(nonce_path)?);
+            fib_store.attach_nonce_guard(guard)?;
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let counters = SharedCounters::new();
@@ -1417,7 +1507,7 @@ impl DataPlaneUdpServer {
     /// 返回当前数据面的内核卸载能力快照（实时反映运行期 GSO 回退状态）。
     pub fn offload_caps(&self) -> UdpOffloadCaps {
         let mut caps = self.base_caps;
-        caps.udp_gso_send_enabled = self.gso_runtime_active.load(Ordering::Relaxed);
+        caps.udp_gso_send_enabled = self.gso_runtime_active.load(Ordering::Acquire);
         caps
     }
 
@@ -1804,6 +1894,29 @@ mod tests {
         for s in &socks {
             assert_eq!(s.local_addr().unwrap(), addr0);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejected_duplicate_listener_does_not_change_nonce_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.state");
+        let mut cfg = DataPlaneConfig::loopback(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeShortId([1, 2, 3]),
+        );
+        cfg.nonce_state_file = Some(path.clone());
+        let first = DataPlaneUdpServer::bind_with_config(cfg.clone(), empty_fib()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        cfg.bind_addr = first.local_addr();
+        match DataPlaneUdpServer::bind_with_config(cfg, empty_fib()) {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::AddrInUse),
+            Ok(_) => panic!("duplicate nonce-owning server unexpectedly started"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        first.shutdown();
+        let next = RestartSafeNonceGuard::open(&path).unwrap();
+        assert_eq!(next.epoch(), 2);
     }
 
     #[cfg(target_os = "linux")]

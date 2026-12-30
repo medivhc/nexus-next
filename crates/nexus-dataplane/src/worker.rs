@@ -667,7 +667,8 @@ mod shared_state_tests {
             let fib = Arc::new(FibStore::with_nonce_guard(
                 FibSnapshot::new(HashMap::from([(sid, entry)]), HashMap::new()),
                 guard,
-            ));
+            )
+            .unwrap());
             let replay = ShardedReplayState::for_store(&fib);
             let mut w = DataPlaneWorker::new(NodeShortId([1; 3]), fib, replay);
             let mut buf = [0u8; 128];

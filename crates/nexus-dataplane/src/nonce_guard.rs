@@ -19,7 +19,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ring::digest::{digest, SHA256};
@@ -30,7 +30,60 @@ const FILE_LEN: usize = 56;
 /// 默认每次持久化预留步长（1,048,576 个 Nonce 才触发一次冷路径刷盘）。
 pub const DEFAULT_NONCE_STRIDE: u64 = 1 << 20;
 
+// Lock a stable sibling inode, never the state file that is atomically renamed.
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "solaris"))))]
+type StateLock = nix::fcntl::Flock<File>;
+#[cfg(not(all(unix, not(any(target_os = "redox", target_os = "solaris")))))]
+type StateLock = File;
+
+fn acquire_state_lock(path: &Path) -> io::Result<StateLock> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing nonce state filename")
+    })?;
+    let mut name = name.to_os_string();
+    name.push(".lock");
+    let lock_path = path.with_file_name(name);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+
+    #[cfg(all(unix, not(any(target_os = "redox", target_os = "solaris"))))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        let file = opts.open(lock_path)?;
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|(_file, err)| io::Error::from_raw_os_error(err as i32))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+        opts.open(lock_path).map_err(|err| {
+            // ERROR_SHARING_VIOLATION: another live owner holds the file.
+            if err.raw_os_error() == Some(32) {
+                io::Error::new(io::ErrorKind::WouldBlock, err)
+            } else {
+                err
+            }
+        })
+    }
+    #[cfg(not(any(
+        windows,
+        all(unix, not(any(target_os = "redox", target_os = "solaris")))
+    )))]
+    {
+        let _ = (opts, lock_path);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent nonce state requires an OS file lock",
+        ))
+    }
+}
+
 /// 跨重启单调 Nonce 水位守卫。
+///
+/// Use a private, durable state directory. Never delete/replace its sibling lock
+/// file while an owner may be alive; only initialize missing state with fresh keys.
 pub struct RestartSafeNonceGuard {
     path: Option<PathBuf>,
     stride: u64,
@@ -40,6 +93,8 @@ pub struct RestartSafeNonceGuard {
     reserved_ceiling: AtomicU64,
     persist_lock: Mutex<()>,
     tmp_seq: AtomicU64,
+    _state_lock: Option<StateLock>,
+    claimed: AtomicBool,
 }
 
 impl RestartSafeNonceGuard {
@@ -61,6 +116,7 @@ impl RestartSafeNonceGuard {
             ));
         }
         let path = path.as_ref().to_path_buf();
+        let state_lock = acquire_state_lock(&path)?;
         let tmp_seq = AtomicU64::new(0);
 
         let (epoch, initial_floor, ceiling) = match fs::read(&path) {
@@ -97,6 +153,8 @@ impl RestartSafeNonceGuard {
             reserved_ceiling: AtomicU64::new(ceiling),
             persist_lock: Mutex::new(()),
             tmp_seq,
+            _state_lock: Some(state_lock),
+            claimed: AtomicBool::new(false),
         })
     }
 
@@ -110,7 +168,22 @@ impl RestartSafeNonceGuard {
             reserved_ceiling: AtomicU64::new(u64::MAX),
             persist_lock: Mutex::new(()),
             tmp_seq: AtomicU64::new(0),
+            _state_lock: None,
+            claimed: AtomicBool::new(false),
         }
+    }
+
+    /// A guard may back only one counter registry during its lifetime.
+    pub(crate) fn claim(&self) -> io::Result<()> {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "nonce guard already belongs to a FibStore",
+                )
+            })
     }
 
     #[inline]
@@ -138,7 +211,7 @@ impl RestartSafeNonceGuard {
     /// - 边界路径：持锁将持久化水位向后推进至少 `stride` 并原子落盘，失败时 fail-closed 返回 `false`。
     #[inline]
     pub fn ensure_counter_safe(&self, counter: u64) -> bool {
-        if counter == 0 || counter == u64::MAX {
+        if counter < self.initial_floor || counter == u64::MAX {
             return false;
         }
         if counter < self.reserved_ceiling.load(Ordering::Acquire) {
@@ -316,6 +389,56 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_opens_cannot_change_live_nonce_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.state");
+        let first = RestartSafeNonceGuard::open_with_stride(&path, 8).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            RestartSafeNonceGuard::open_with_stride(&path, 8)
+                .err()
+                .map(|err| err.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // A separate process must be excluded as well, not just a local mutex.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "nonce_guard::tests::lock_contender_child"])
+            .env("NEXUS_TEST_NONCE_LOCK_STATE", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child contender test did not execute"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        assert!(first.ensure_counter_safe(9));
+        let next_floor = first.reserved_ceiling();
+        drop(first);
+        let second = RestartSafeNonceGuard::open_with_stride(&path, 8).unwrap();
+        assert_eq!(second.initial_floor(), next_floor);
+        assert_eq!(second.epoch(), 2);
+        assert!(!second.ensure_counter_safe(next_floor - 1));
+        assert!(second.ensure_counter_safe(next_floor));
+    }
+
+    #[test]
+    fn lock_contender_child() {
+        let Some(path) = std::env::var_os("NEXUS_TEST_NONCE_LOCK_STATE") else {
+            return;
+        };
+        assert_eq!(
+            RestartSafeNonceGuard::open(PathBuf::from(path))
+                .err()
+                .map(|err| err.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
     fn crossing_reserved_ceiling_persists_extended_stride_before_returning_true() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nonce_stride.state");
@@ -341,8 +464,9 @@ mod tests {
     fn corrupted_or_exhausted_state_file_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corrupt.state");
-        let _g = RestartSafeNonceGuard::open_with_stride(&path, 64).unwrap();
+        let g = RestartSafeNonceGuard::open_with_stride(&path, 64).unwrap();
         let valid = fs::read(&path).unwrap();
+        drop(g);
 
         // 1. Truncated
         fs::write(&path, &valid[..20]).unwrap();
@@ -406,8 +530,9 @@ mod tests {
         assert!(!g.ensure_counter_safe(u64::MAX));
         assert!(g.ensure_counter_safe(4));
 
-        // Remove parent directory so next stride extension cannot persist
-        fs::remove_dir_all(&subdir).unwrap();
+        // Prevent the next rename without removing the live sibling lockfile.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
         assert!(!g.ensure_counter_safe(5));
         assert_eq!(g.reserved_ceiling(), 5);
     }

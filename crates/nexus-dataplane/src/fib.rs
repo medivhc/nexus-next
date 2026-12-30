@@ -3,8 +3,8 @@
 //! - 控制面低频调用 [`FibStore::publish`] 生成新的不可变 `Arc<FibSnapshot>` 并递增代际号；
 //! - 数据面 per-core worker 本地缓存 `(generation, Arc<FibSnapshot>)`，仅在代际变化时刷新，
 //!   稳态包转发热路径**零锁、零堆分配**；
-//! - 每个出站会话条目持有独立的 64B 缓存行对齐 `AtomicU64` TX 计数器（消除全局单点 CAS 争用，
-//!   并在 `FibStore::publish` 热更新期间对相同 `(SessionId, tx_key_fingerprint)` 复用同一 `Arc` 计数器，
+//! - 每个 AEAD 密钥域持有独立的 64B 缓存行对齐 `AtomicU64` TX 计数器（消除全局单点 CAS 争用，
+//!   并在 `FibStore::publish` 热更新期间对相同 `(CipherSuite, tx_key_fingerprint)` 复用同一 `Arc` 计数器，
 //!   保证跨代际、跨 worker Nonce 严格单调不复用）；
 //! - 配合 [`RestartSafeNonceGuard`] 确保跨重启与崩溃恢复时计数器水位绝不回退。
 
@@ -176,7 +176,8 @@ impl FibSnapshot {
     }
 }
 
-type CounterRegistry = HashMap<(SessionId, [u8; 32]), Arc<AlignedTxCounter>>;
+// The AEAD nonce encodes the counter only, not SessionId.
+type CounterRegistry = HashMap<(CipherSuite, [u8; 32]), Arc<AlignedTxCounter>>;
 
 /// 控制面 → 数据面原子代际发布存储。
 pub struct FibStore {
@@ -201,7 +202,11 @@ impl FibStore {
     }
 
     /// 构造绑定了持久化 [`RestartSafeNonceGuard`] 的 `FibStore`，确保所有会话计数器起始水位均 `>= guard.initial_floor()`。
-    pub fn with_nonce_guard(initial: FibSnapshot, guard: Arc<RestartSafeNonceGuard>) -> Self {
+    pub fn with_nonce_guard(
+        initial: FibSnapshot,
+        guard: Arc<RestartSafeNonceGuard>,
+    ) -> io::Result<Self> {
+        guard.claim()?;
         let nonce_guard = OnceLock::new();
         let _ = nonce_guard.set(guard);
         let store = Self {
@@ -213,33 +218,34 @@ impl FibStore {
         let mut initial = initial;
         store.reconcile_snapshot(&mut initial);
         *store.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(initial);
-        store
+        Ok(store)
     }
 
     /// 为尚未挂载水位守卫的 `FibStore` 一次性附加 [`RestartSafeNonceGuard`]，
     /// 并立即抬升全部既有会话计数器的下限至 `guard.initial_floor()`。
+    /// Attach before starting workers; this cannot retrospectively guard packets
+    /// emitted before the persistent key namespace was established.
     pub fn attach_nonce_guard(&self, guard: Arc<RestartSafeNonceGuard>) -> io::Result<()> {
         let floor = guard.initial_floor().max(1);
+        let reg = self
+            .counter_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.nonce_guard.get().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "FibStore already has a RestartSafeNonceGuard attached",
+            ));
+        }
+        guard.claim()?;
         self.nonce_guard.set(guard).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "FibStore already has a RestartSafeNonceGuard attached",
             )
         })?;
-        {
-            let reg = self
-                .counter_registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for ctr in reg.values() {
-                ctr.counter.fetch_max(floor, Ordering::AcqRel);
-            }
-        }
-        {
-            let snap = self.current.read().unwrap_or_else(|e| e.into_inner());
-            for entry in snap.sessions.values() {
-                entry.raise_tx_counter_floor(floor);
-            }
+        for ctr in reg.values() {
+            ctr.counter.fetch_max(floor, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -253,20 +259,20 @@ impl FibStore {
         self.nonce_guard.get().map(Arc::clone)
     }
 
-    /// 冷路径对齐：确保同一 `(SessionId, tx_key_fingerprint)` 在 FIB 热更新前后共享同一个
+    /// 冷路径对齐：确保同一 `(CipherSuite, tx_key_fingerprint)` 在 FIB 热更新前后共享同一个
     /// `Arc<AlignedTxCounter>`，且不低于 `nonce_guard.initial_floor()`。
     fn reconcile_snapshot(&self, snap: &mut FibSnapshot) {
+        let mut reg = self
+            .counter_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let floor = self
             .nonce_guard
             .get()
             .map_or(1, |g| g.initial_floor())
             .max(1);
-        let mut reg = self
-            .counter_registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (&sid, entry) in snap.sessions.iter_mut() {
-            let key = (sid, entry.tx_key_fingerprint);
+        for entry in snap.sessions.values_mut() {
+            let key = (entry.cipher, entry.tx_key_fingerprint);
             if let Some(existing) = reg.get(&key) {
                 entry.tx_counter = Arc::clone(existing);
                 entry.raise_tx_counter_floor(floor);
@@ -380,6 +386,77 @@ mod tests {
     }
 
     #[test]
+    fn same_cipher_and_key_share_nonce_counter_across_session_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(RestartSafeNonceGuard::open(dir.path().join("key.state")).unwrap());
+        let key = [0x55; 32];
+        let entry = |sid| {
+            SessionKeyEntry::new(
+                sid,
+                NodeShortId([1, 2, 3]),
+                CipherSuite::Aes256Gcm,
+                &key,
+                &key,
+            )
+            .unwrap()
+        };
+        let a = SessionId(10);
+        let b = SessionId(20);
+        let store = FibStore::with_nonce_guard(
+            FibSnapshot::new(
+                HashMap::from([(a, entry(a)), (b, entry(b))]),
+                HashMap::new(),
+            ),
+            Arc::clone(&guard),
+        )
+        .unwrap();
+        let (_, first) = store.load();
+        assert_eq!(
+            first
+                .get_session(&a)
+                .unwrap()
+                .next_tx_counter(store.nonce_guard()),
+            Some(1)
+        );
+        assert_eq!(
+            first
+                .get_session(&b)
+                .unwrap()
+                .next_tx_counter(store.nonce_guard()),
+            Some(2)
+        );
+        // Replacing session identity with unchanged key must not restart its nonce.
+        store.publish(FibSnapshot::new(HashMap::from([(b, entry(b))]), HashMap::new()));
+        let (_, second) = store.load();
+        assert_eq!(
+            second
+                .get_session(&b)
+                .unwrap()
+                .next_tx_counter(store.nonce_guard()),
+            Some(3)
+        );
+        assert_eq!(
+            first
+                .get_session(&a)
+                .unwrap()
+                .next_tx_counter(store.nonce_guard()),
+            Some(4)
+        );
+        // A guard cannot accidentally back independent registries in two FibStores.
+        assert_eq!(
+            FibStore::with_nonce_guard(FibSnapshot::default(), Arc::clone(&guard))
+                .err()
+                .map(|err| err.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        let other = FibStore::new(FibSnapshot::default());
+        assert_eq!(
+            other.attach_nonce_guard(guard).err().map(|err| err.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+    }
+
+    #[test]
     fn fib_store_with_restart_safe_guard_advances_floor_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib_nonce.state");
@@ -398,7 +475,8 @@ mod tests {
                 HashMap::new(),
             ),
             Arc::clone(&g1),
-        );
+        )
+        .unwrap();
         let (_, snap1) = store1.load();
         let c1 = snap1
             .get_session(&sid)
@@ -426,7 +504,8 @@ mod tests {
                 HashMap::new(),
             ),
             Arc::clone(&g2),
-        );
+        )
+        .unwrap();
         let (_, snap2) = store2.load();
         let c3 = snap2
             .get_session(&sid)
