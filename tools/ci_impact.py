@@ -36,6 +36,11 @@ FULL_IMPACT_CRATES: frozenset[str] = frozenset({
     "nexus-sys-real",
     "nexus-sys-sim",
     "nexus-testkit",
+    # R413: nexus-cli now links these four crates behind opt-in --transport-backend mesh-v2.
+    "nexus-mesh-core",
+    "nexus-mesh",
+    "nexus-proxy-core",
+    "nexus-proxy",
 })
 
 # Explicit, auditable shard coverage for the remaining workspace crates.
@@ -44,11 +49,7 @@ FULL_IMPACT_CRATES: frozenset[str] = frozenset({
 TARGETED_CRATES: dict[str, tuple[str, ...]] = {
     # Standalone library crates: their own package tests live in l1-core and
     # they are not linked into nexus-cli.
-    "nexus-proxy-core": ("l1-core",),
-    "nexus-proxy": ("l1-core",),
     "nexus-dataplane": ("l1-core",),
-    "nexus-mesh": ("l1-core",),
-    "nexus-mesh-core": ("l1-core",),
     "nexus-mobile-core": ("l1-core",),
     # Drive tests are spread across the simulation and real-drive shards.
     "nexus-drive-core": (

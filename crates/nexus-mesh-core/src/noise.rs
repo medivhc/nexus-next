@@ -81,6 +81,21 @@ impl StaticKeypair {
         }
     }
 
+    /// 按标准 RFC 7748 双有理映射由真实 Ed25519 节点种子派生静态 X25519 密钥对，
+    /// 使任意授权节点仅凭 `SignedRoster` 中的对端 Ed25519 公钥即可推导对端静态 X25519 公钥（R401 / R413）。
+    pub fn from_ed25519_seed_rfc7748(seed: [u8; 32]) -> Self {
+        let sk = SigningKey::from_bytes(&seed);
+        let node_id = NodeId(sk.verifying_key().to_bytes());
+        let x25519_secret = sk.to_scalar_bytes();
+        let x25519_public = X25519_BASEPOINT.mul_clamped(x25519_secret).to_bytes();
+        Self {
+            ed_seed: seed,
+            x25519_secret,
+            node_id,
+            x25519_public,
+        }
+    }
+
     pub fn node_id(&self) -> NodeId {
         self.node_id
     }
@@ -92,6 +107,28 @@ impl StaticKeypair {
     pub fn dh(&self, peer_x25519_pub: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
         x25519_dh(&self.x25519_secret, peer_x25519_pub)
     }
+}
+
+/// 由网络根公钥确定性派生 Mesh v2 `NetworkId`（与 `SignedRoster::root` 唯一绑定）。
+pub fn network_id_from_root_pubkey(root_pub: &[u8; 32]) -> NetworkId {
+    NetworkId(blake3::derive_key(
+        "nexus/mesh-v2/network-id-from-root",
+        root_pub,
+    ))
+}
+
+/// 将 `SignedRoster` 中的 Ed25519 节点公钥按 RFC 7748 转换为对应的静态 X25519 公钥。
+/// 拒绝非法编码点、弱（小阶）公钥以及全零 Montgomery 点（fail-closed）。
+pub fn x25519_public_from_ed25519_pubkey(ed_pub: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
+    let vk = VerifyingKey::from_bytes(ed_pub).map_err(|_| NoiseError::BadKey)?;
+    if vk.is_weak() {
+        return Err(NoiseError::BadKey);
+    }
+    let mont = vk.to_montgomery().to_bytes();
+    if mont.iter().all(|&b| b == 0) {
+        return Err(NoiseError::BadKey);
+    }
+    Ok(mont)
 }
 
 fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
@@ -185,6 +222,9 @@ impl MembershipProof {
             return Err(NoiseError::GrantRevoked);
         }
         let vk = VerifyingKey::from_bytes(root_pub).map_err(|_| NoiseError::BadKey)?;
+        if vk.is_weak() {
+            return Err(NoiseError::BadKey);
+        }
         let mut sig_bytes = [0u8; 64];
         sig_bytes[..32].copy_from_slice(&self.sig_lo);
         sig_bytes[32..].copy_from_slice(&self.sig_hi);
@@ -514,7 +554,11 @@ pub fn respond_handshake(
     };
 
     Ok((
-        MeshSession::new(keys),
+        MeshSession::with_peer_proof_meta(
+            keys,
+            init_payload.proof.epoch,
+            init_payload.proof.expires_at_ms,
+        ),
         HandshakeResp {
             ephemeral_pub: e_pub,
             encrypted_payload,
@@ -564,7 +608,11 @@ impl InitiatorState {
             remote_session: resp_payload.session_id,
             peer_node_id: resp_payload.proof.node_id,
         };
-        Ok(MeshSession::new(keys))
+        Ok(MeshSession::with_peer_proof_meta(
+            keys,
+            resp_payload.proof.epoch,
+            resp_payload.proof.expires_at_ms,
+        ))
     }
 }
 
@@ -593,15 +641,27 @@ pub struct MeshSession {
     tx_counter: u64,
     replay: ReplayWindow,
     compression_enabled: bool,
+    peer_proof_epoch: u64,
+    peer_proof_expires_at_ms: u64,
 }
 
 impl MeshSession {
     pub fn new(keys: SessionKeys) -> Self {
+        Self::with_peer_proof_meta(keys, 0, u64::MAX)
+    }
+
+    fn with_peer_proof_meta(
+        keys: SessionKeys,
+        peer_proof_epoch: u64,
+        peer_proof_expires_at_ms: u64,
+    ) -> Self {
         Self {
             keys,
             tx_counter: 0,
             replay: ReplayWindow::new(),
             compression_enabled: true,
+            peer_proof_epoch,
+            peer_proof_expires_at_ms,
         }
     }
 
@@ -623,6 +683,14 @@ impl MeshSession {
 
     pub fn peer_node_id(&self) -> NodeId {
         self.keys.peer_node_id
+    }
+
+    pub fn peer_proof_epoch(&self) -> u64 {
+        self.peer_proof_epoch
+    }
+
+    pub fn peer_proof_expires_at_ms(&self) -> u64 {
+        self.peer_proof_expires_at_ms
     }
 
     /// 封装待发报文：按需熵检测压缩 → 24B 帧头 → AEAD/MAC 加密认证。
@@ -685,5 +753,124 @@ impl MeshSession {
                 .map_err(|_| NoiseError::DecompressFailed)?;
         }
         Ok((header, payload))
+    }
+}
+
+#[cfg(test)]
+mod rfc7748_tests {
+    // covers: R401 F401-1
+    use super::*;
+
+    #[test]
+    fn rfc7748_ed25519_to_x25519_matches_public_conversion_and_handshake() {
+        let root_seed = [0x11u8; 32];
+        let root_pub = SigningKey::from_bytes(&root_seed).verifying_key().to_bytes();
+        let net_id = network_id_from_root_pubkey(&root_pub);
+
+        let seed_a = [0x22u8; 32];
+        let seed_b = [0x33u8; 32];
+        let kp_a = StaticKeypair::from_ed25519_seed_rfc7748(seed_a);
+        let kp_b = StaticKeypair::from_ed25519_seed_rfc7748(seed_b);
+
+        let derived_pub_a = x25519_public_from_ed25519_pubkey(&kp_a.node_id().0).unwrap();
+        let derived_pub_b = x25519_public_from_ed25519_pubkey(&kp_b.node_id().0).unwrap();
+        assert_eq!(kp_a.x25519_public(), derived_pub_a);
+        assert_eq!(kp_b.x25519_public(), derived_pub_b);
+
+        // 双方静态 DH 必须一致
+        assert_eq!(kp_a.dh(&derived_pub_b).unwrap(), kp_b.dh(&derived_pub_a).unwrap());
+
+        let proof_a = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            kp_a.node_id(),
+            derived_pub_a,
+            3,
+            9_000_000,
+        );
+        let proof_b = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            kp_b.node_id(),
+            derived_pub_b,
+            4,
+            9_500_000,
+        );
+        let policy = HandshakePolicy {
+            network_id: net_id,
+            root_pub,
+            min_epoch: 3,
+        };
+        let caps = HardwareCaps {
+            aes_hw: true,
+            allow_plaintext_intra_vpc: false,
+        };
+        let (init_st, init_msg) = initiate_handshake(
+            policy,
+            &kp_a,
+            proof_a,
+            caps,
+            SessionId(101),
+            derived_pub_b,
+            [0x44u8; 32],
+        )
+        .unwrap();
+        let (mut sess_b, resp_msg) = respond_handshake(
+            policy,
+            &kp_b,
+            proof_b,
+            caps,
+            SessionId(202),
+            &init_msg,
+            [0x55u8; 32],
+            1_000,
+        )
+        .unwrap();
+        let mut sess_a = init_st.finish(&resp_msg, 1_000).unwrap();
+
+        assert_eq!(sess_b.peer_proof_epoch(), 3);
+        assert_eq!(sess_b.peer_proof_expires_at_ms(), 9_000_000);
+        assert_eq!(sess_a.peer_proof_epoch(), 4);
+        assert_eq!(sess_a.peer_proof_expires_at_ms(), 9_500_000);
+
+        let sealed = sess_a
+            .seal_packet(FrameType::DataL3, 0, None, b"rfc7748-hello")
+            .unwrap();
+        let (_, plain) = sess_b.open_packet(&sealed).unwrap();
+        assert_eq!(plain, b"rfc7748-hello");
+    }
+
+    #[test]
+    fn rfc7748_rejects_weak_and_invalid_ed25519_pubkeys() {
+        // 小阶单位元（Edwards identity point: y=1, sign=0）
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert_eq!(
+            x25519_public_from_ed25519_pubkey(&identity),
+            Err(NoiseError::BadKey)
+        );
+
+        // 小阶 4 阶点（y=0）
+        assert_eq!(
+            x25519_public_from_ed25519_pubkey(&[0u8; 32]),
+            Err(NoiseError::BadKey)
+        );
+
+        // 非曲线点（y=2 在 Ed25519 上无对应 x 坐标）
+        let mut off_curve = [0u8; 32];
+        off_curve[0] = 2;
+        assert_eq!(
+            x25519_public_from_ed25519_pubkey(&off_curve),
+            Err(NoiseError::BadKey)
+        );
+    }
+
+    #[test]
+    fn network_id_from_root_pubkey_is_deterministic_and_distinct() {
+        let a = network_id_from_root_pubkey(&[0x01u8; 32]);
+        let a2 = network_id_from_root_pubkey(&[0x01u8; 32]);
+        let b = network_id_from_root_pubkey(&[0x02u8; 32]);
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
     }
 }
