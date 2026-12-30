@@ -266,6 +266,15 @@ final class ManagementPane {
                         rebuild.setAction(NexusVpnService.ACTION_REBUILD);
                         host.startService(rebuild);
                     }
+                    if ("query".equals(kind) && reply.optBoolean("ok") && NexusVpnService.isVpnRunning()) {
+                        String opLower = operation.toLowerCase(Locale.ROOT);
+                        if (opLower.contains("approval") || opLower.contains("sensor") || opLower.contains("question")) {
+                            ApprovalNotifier.pollSoon();
+                        }
+                        if (opLower.contains("policy") || opLower.contains("confirm")) {
+                            PolicyNotifier.pollSoon();
+                        }
+                    }
                     port.postMessage(new WebMessage(reply.toString()));
                 }
             });

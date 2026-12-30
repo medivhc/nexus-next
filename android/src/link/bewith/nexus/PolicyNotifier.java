@@ -27,6 +27,8 @@ final class PolicyNotifier {
     /** 最近一次的横幅：首页与应用分流页读它，不另问核心。 */
     static volatile String banner = "";
     private static volatile PendingView pendingView;
+    private static volatile PolicyNotifier sActive;
+    private final EventDrivenNotifierGate gate = new EventDrivenNotifierGate(POLL_MS, POLL_MS);
     private volatile boolean watching;
     private long vpnSession;
 
@@ -44,10 +46,16 @@ final class PolicyNotifier {
 
     static boolean pendingFor(String directory) {
         PendingView pending = pendingView;
-        return pending != null && pending.directory.equals(directory) &&
-            pending.session != 0 && pending.session == NexusVpnService.getConnectedAtMs() &&
-            NexusVpnService.getVpnState() == NexusVpnService.STATE_CONNECTED &&
-            SystemClock.elapsedRealtime() - pending.observedAt <= 2 * POLL_MS;
+        if (pending == null || !pending.directory.equals(directory)
+                || pending.session == 0 || pending.session != NexusVpnService.getConnectedAtMs()
+                || NexusVpnService.getVpnState() != NexusVpnService.STATE_CONNECTED) {
+            return false;
+        }
+        PolicyNotifier active = sActive;
+        long now = SystemClock.elapsedRealtime();
+        return active != null
+            ? active.gate.isPendingFresh(pending.observedAt, now)
+            : (now - pending.observedAt <= 2 * POLL_MS);
     }
 
     private final Context context;
@@ -56,6 +64,23 @@ final class PolicyNotifier {
     private HandlerThread thread;
     private Handler handler;
     private String memory = "";
+    private final Runnable periodicTask = new Runnable() {
+        @Override
+        public void run() {
+            poll();
+            long nextMs = gate.nextPeriodicDelayMs();
+            Handler h = handler;
+            if (nextMs > 0L && h != null) {
+                h.postDelayed(this, nextMs);
+            }
+        }
+    };
+    private final Runnable wakeTask = new Runnable() {
+        @Override
+        public void run() {
+            poll();
+        }
+    };
 
     PolicyNotifier(Context context, NetworkProfiles.Selection profile) {
         this.context = context.getApplicationContext();
@@ -76,6 +101,19 @@ final class PolicyNotifier {
         }
     }
 
+    synchronized void setIdlePollTimersEnabled(boolean enabled) {
+        gate.setIdlePollTimersEnabled(enabled);
+        Handler h = handler;
+        if (h == null) {
+            return;
+        }
+        h.removeCallbacks(periodicTask);
+        long nextMs = gate.nextPeriodicDelayMs();
+        if (nextMs > 0L) {
+            h.postDelayed(periodicTask, nextMs);
+        }
+    }
+
     synchronized void start() {
         if (thread != null) {
             return;
@@ -87,16 +125,9 @@ final class PolicyNotifier {
         thread.start();
         handler = new Handler(thread.getLooper());
         watching = true;
-        handler.post(new Runnable() {
-            @Override
-            public void run() {
-                poll();
-                Handler h = handler;
-                if (h != null) {
-                    h.postDelayed(this, POLL_MS);
-                }
-            }
-        });
+        sActive = this;
+        // 连接建立后主动检查一次；事件驱动模式下（idle_poll_timers_enabled=false）不再挂 5 秒后台轮询定时器。
+        handler.post(periodicTask);
     }
 
     synchronized void stop() {
@@ -104,6 +135,10 @@ final class PolicyNotifier {
             return;
         }
         watching = false;
+        if (sActive == this) {
+            sActive = null;
+        }
+        gate.reset();
         clearOwnPending();
         Handler h = handler;
         handler = null;
@@ -113,6 +148,32 @@ final class PolicyNotifier {
         // 待确认的通知随 VPN 一起撤掉：VPN 停了也就没法在本机执行确认。
         nm.cancel("policy-confirm", 0);
         banner = "";
+    }
+
+    static void pollSoon() {
+        pollSoon(0L);
+    }
+
+    static void pollSoon(long delayMs) {
+        PolicyNotifier active = sActive;
+        if (active == null) return;
+        synchronized (active) {
+            Handler h = active.handler;
+            if (h == null) return;
+            h.removeCallbacks(active.wakeTask);
+            if (delayMs > 0L) {
+                h.postDelayed(active.wakeTask, delayMs);
+            } else {
+                h.post(active.wakeTask);
+            }
+        }
+    }
+
+    static void onForegroundTick(long nowElapsedMs) {
+        PolicyNotifier active = sActive;
+        if (active != null && active.gate.allowForegroundWake(nowElapsedMs)) {
+            pollSoon();
+        }
     }
 
     private void clearOwnPending() {

@@ -248,4 +248,34 @@ final class NexusCore {
     /** R299：读取、解密并校验备份，按新 byte[] 返回 payload JSON；失败抛 BackupException，不返回明文。 */
     static native byte[] nativeBackupOpen(String inputPath, byte[] passwordUtf8)
         throws BackupException;
+
+    /** R409：根据设备环境与自动切档规则解析四档 MobilePowerPolicy JSON。 */
+    static native String nativeResolvePowerPolicy(String requestJson);
+
+    /** R409：向去重有界 PushHub 收件箱投递一条推送事件 JSON。 */
+    static native String nativeOnPushEvent(String eventJson);
+
+    /** R409：排空 PushHub 待消费事件 JSON。 */
+    static native String nativeDrainPushEvents();
+
+    /** R410：查询有界真 LRU UID→Package 缓存（单调毫秒时间戳）；未命中或过期返回 null。 */
+    static native String nativeUidCacheGet(int uid, long nowMs);
+
+    /** R410：写入已验证的同资料单包 UID→Package 缓存项；非法输入 fail-closed 返回 false。 */
+    static native boolean nativeUidCacheInsert(int uid, String packageName, long nowMs);
+
+    /** R410：包变更广播到达时立即失效对应 UID 缓存项。 */
+    static native void nativeUidCacheInvalidate(int uid);
+
+    /** R410：清空全部 UID→Package 缓存项。 */
+    static native void nativeUidCacheClear();
+
+    /** R410：返回 UID 缓存统计 JSON {ok, len, cap, hits, misses, estimated_bytes}。 */
+    static native String nativeUidCacheStats();
+
+    /** R410：返回 25 MiB 移动端内存预算评估 JSON（含 /proc/self/status VmRSS/RssAnon）。 */
+    static native String nativeMemoryBudgetStatus();
+
+    /** R410：响应 onTrimMemory/onLowMemory 裁剪缓存并返回最新预算 JSON。 */
+    static native String nativeOnTrimMemory(int level, long nowMs);
 }

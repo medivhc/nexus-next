@@ -21,6 +21,7 @@ mod signed_approval;
 mod sensors;
 mod push_wake;
 pub mod egress;
+pub mod mobile_power;
 pub mod policy_notice;
 pub mod quick_tile;
 pub mod vpn_state;
@@ -95,6 +96,7 @@ fn start(
     #[cfg(target_os = "android")]
     let _ = nexus_cli::retire_android_owner_runtime();
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    let _ = mobile_power::enforce_mobile_leaf_no_transit(&data_dir);
     #[cfg(target_os = "android")]
     let owner_activation = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -247,7 +249,18 @@ pub fn start_transport(
         Some(url) => vec![normalize_rendezvous_candidate(url)
             .map_err(|e| format!("碰头覆盖地址不合法：{e}"))?],
     };
-    let mut config = daemon::transport_config(false, &relays, !discovery)?;
+    let relay_public_fallback = match relay_override {
+        None => settings.relay_public_fallback,
+        Some("default") => true,
+        Some(_) => false,
+    };
+    let mut config = daemon::transport_config_with_public_fallback(
+        false,
+        &relays,
+        !discovery,
+        relay_public_fallback,
+        None,
+    )?;
     let mut extra_rendezvous = Vec::new();
     if let Some((main, extra)) = daemon::parse_rendezvous(&rendezvous)? {
         config.rendezvous = main;
@@ -317,14 +330,14 @@ pub fn screen_json(data_dir: &std::path::Path, held: &str, renew: bool, now_ms: 
         _ => None,
     };
     let ctl = nexus_cli::UnixCtl::new(data_dir, None);
-    let screen = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let screen = match mobile_power::shared_runtime() {
         Ok(rt) => rt.block_on(async {
             // 核心卡住时界面不能跟着卡住。
             tokio::time::timeout(std::time::Duration::from_secs(15), refresh(&ctl, held, renew, now_ms))
                 .await
                 .unwrap_or(Screen::Failed { message: "核心没有回应".into() })
         }),
-        Err(e) => Screen::Failed { message: e.to_string() },
+        Err(e) => Screen::Failed { message: e },
     };
     serde_json::to_string(&screen).unwrap_or_default()
 }
@@ -458,7 +471,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusVpnService_nativeStart(
     let relay_override = optional_string(&mut env, &relay_override);
     let rendezvous_override = optional_string(&mut env, &rendezvous_override);
     let connection_json = optional_string(&mut env, &connection_json);
-    let power_mode = nexus_net_core::power::PowerMode::parse(&string(&mut env, &power_mode));
+    let power_mode = mobile_power::parse_legacy_power_mode(&string(&mut env, &power_mode));
     let native_lib_dir = string(&mut env, &native_lib_dir);
     if !native_lib_dir.trim().is_empty() {
         nexus_cli::proxy_engine::set_native_lib_dir(PathBuf::from(native_lib_dir.trim()));
@@ -584,7 +597,7 @@ pub fn vpn_status_json(data_dir: &std::path::Path, facts: &str) -> String {
 
 /// 问本机代理引擎当前实际走的节点（R187），给常驻通知用。引擎没在跑或回应慢时不等，返回 `None`。
 fn proxy_current_route(data_dir: &std::path::Path) -> Option<nexus_cli::proxy_engine::CurrentRoute> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let rt = mobile_power::shared_runtime().ok()?;
     rt.block_on(nexus_cli::proxy_engine::current_route(data_dir, PROXY_ROUTE_TIMEOUT)).ok().flatten()
 }
 
@@ -842,7 +855,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeSetPowerMode(
     power_mode: JString,
 ) -> jboolean {
     let dir = string(&mut env, &data_dir);
-    let mode = string(&mut env, &power_mode);
+    let mode = mobile_power::normalize_ctl_power_mode(&string(&mut env, &power_mode));
     if dir.trim().is_empty() {
         return jboolean::from(false);
     }
@@ -862,8 +875,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeShouldKeepCellular
     power_mode: JString,
 ) -> jboolean {
     let mode_str = string(&mut env, &power_mode);
-    let mode = nexus_net_core::power::PowerMode::parse(&mode_str);
-    jboolean::from(nexus_net_core::power::PowerPolicy::for_mode(mode).keep_cellular_with_wifi)
+    jboolean::from(mobile_power::should_keep_cellular(&mode_str))
 }
 
 /// N1 应用绕过列表归一化：返回按换行分隔的最终 `disallowed_packages`（强制包含自身包名防 VPN 环路）。
@@ -908,10 +920,7 @@ fn ctl_request_timeout(
     timeout: std::time::Duration,
 ) -> Result<nexus_wire::CtlResponse, String> {
     let ctl = nexus_cli::UnixCtl::new(data_dir, None);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let rt = mobile_power::shared_runtime()?;
     rt.block_on(async {
         tokio::time::timeout(timeout, nexus_cli::call(&ctl, req))
             .await
@@ -1715,7 +1724,7 @@ fn drive_source_json(fd: i32, [action, id, path, commit, https, cert]: [String; 
     if action == "prepare" {
         if approve || !https.is_empty() || !cert.is_empty() { return denied(); }
         let Ok(identity) = nexus_cli::drive::PrivateSourceIdentity::new(&id, 1) else { return denied(); };
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return denied(); };
+        let Ok(rt) = mobile_power::shared_runtime() else { return denied(); };
         let resolved = rt.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let authority = nexus_cli::source_authority::PinnedSourceAuthority::open(std::fs::File::from(pinned)).await?;
@@ -1737,7 +1746,7 @@ fn drive_source_json(fd: i32, [action, id, path, commit, https, cert]: [String; 
         "revoke" if approve => SourceCmd::Revoke { id, revision: 1, approve },
         _ => return denied(),
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return denied(); };
+    let Ok(rt) = mobile_power::shared_runtime() else { return denied(); };
     let mut output = nexus_cli::Captured::default();
     let code = rt.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(30),
@@ -1848,7 +1857,7 @@ pub extern "system" fn Java_link_bewith_nexus_NexusCore_nativeDriveDownloadRegis
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn drive_download_json(data_dir: &std::path::Path, job: &str, path: &str, commit: &str) -> String {
     let ctl = nexus_cli::UnixCtl::new(data_dir, None);
-    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    match mobile_power::shared_runtime() {
         Ok(rt) => rt.block_on(async {
             match tokio::time::timeout(std::time::Duration::from_secs(300),
                 nexus_cli::drive::download_private(&ctl, data_dir, job, path, commit)).await {
@@ -1856,7 +1865,7 @@ fn drive_download_json(data_dir: &std::path::Path, job: &str, path: &str, commit
                 Err(_) => serde_json::json!({"ok": false, "error": "下载任务超时"}).to_string(),
             }
         }),
-        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
     }
 }
 

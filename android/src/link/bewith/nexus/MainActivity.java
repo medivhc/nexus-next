@@ -659,9 +659,7 @@ public class MainActivity extends Activity {
     }
 
     private void setPowerMode(String mode) {
-        if (!"powersave".equals(mode) && !"realtime".equals(mode)) {
-            mode = "balanced";
-        }
+        mode = MobilePowerController.normalizeRequestedMode(mode);
         powerMode = mode;
         NexusVpnService.writeSmallFile(new File(networkDataDir, NexusVpnService.POWER_MODE_FILE), powerMode);
         if (NexusVpnService.isVpnRunning()) {
@@ -1124,6 +1122,7 @@ public class MainActivity extends Activity {
         if (!NexusVpnService.isVpnRunning()) {
             return;
         }
+        NexusVpnService.onForegroundTick();
         if (busy) {
             return;
         }
@@ -1539,12 +1538,13 @@ public class MainActivity extends Activity {
     }
 
     private void updatePowerModeUi() {
-        styleSegment(btnModeBalanced, "balanced".equals(powerMode));
-        styleSegment(btnModePowerSave, "powersave".equals(powerMode));
-        styleSegment(btnModeRealtime, "realtime".equals(powerMode));
-        if ("realtime".equals(powerMode)) {
+        String seg = MobilePowerController.uiSegmentForMode(powerMode);
+        styleSegment(btnModeBalanced, "balanced".equals(seg));
+        styleSegment(btnModePowerSave, "powersave".equals(seg));
+        styleSegment(btnModeRealtime, "realtime".equals(seg));
+        if ("realtime".equals(seg)) {
             modeHint.setText("实时多路径：在 Wi-Fi 下同时保持蜂窝在线，优先低延迟与无缝切换（耗电较高）。");
-        } else if ("powersave".equals(powerMode)) {
+        } else if ("powersave".equals(seg)) {
             modeHint.setText("极致省电：不主动保持蜂窝，拉长后台探测间隔，最大化待机续航。");
         } else {
             modeHint.setText("平衡省电（默认）：有 Wi-Fi 时不主动拉起蜂窝电台，兼顾连通性与续航。");

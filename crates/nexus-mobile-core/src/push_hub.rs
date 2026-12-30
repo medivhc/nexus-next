@@ -92,6 +92,35 @@ impl MobilePushInbox {
         self.queue.len()
     }
 
+    pub fn seen_len(&self) -> usize {
+        self.seen_ids.len()
+    }
+
+    pub fn latest_policy_rev(&self) -> u64 {
+        self.latest_policy_rev
+    }
+
+    pub fn latest_route_epoch(&self) -> u64 {
+        self.latest_route_epoch
+    }
+
+    /// 内存裁剪时压缩去重历史窗口，同时保留尚未消费的 `queue`。
+    pub fn trim_history(&mut self, max_seen: usize) {
+        while self.seen_order.len() > max_seen {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_ids.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 临界内存裁剪：清空去重历史（保留最新单调版本号及未消费队列）。
+    pub fn clear_seen_history(&mut self) {
+        self.seen_ids.clear();
+        self.seen_order.clear();
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.queue.len() * 128 + self.seen_ids.len() * 32
     }

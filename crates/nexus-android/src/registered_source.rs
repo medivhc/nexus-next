@@ -221,7 +221,7 @@ pub fn run(env: &mut JNIEnv<'_>, transfer: JObject<'_>, fd: jint,
     };
     let transfer = Arc::new(Transfer { vm, java });
     let Ok(identity) = PrivateSourceIdentity::new(&id, revision) else { return failure(); };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return failure(); };
+    let Ok(rt) = crate::mobile_power::shared_runtime() else { return failure(); };
     let result = rt.block_on(async { tokio::time::timeout_at(deadline.into(), async {
         let authority = PinnedSourceAuthority::open(file).await?;
         let descriptor = authority.resolve(&identity, &path, &commit).await?;

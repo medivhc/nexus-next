@@ -41,10 +41,28 @@ final class ApprovalNotifier {
     private final NotificationManager nm;
     private HandlerThread thread;
     private Handler handler;
-    /** 正在轮询的实例：推送唤醒（R136）到达时让它马上取一次待办。 */
+    /** 正在运行的实例：推送唤醒（R136/R409）或前台刷新到达时马上取一次待办。 */
     private static volatile ApprovalNotifier sActive;
-    /** 现在通知栏里的单子（key）。只在轮询线程里读写。 */
+    private final EventDrivenNotifierGate gate = new EventDrivenNotifierGate(POLL_MS, POLL_MS);
+    /** 现在通知栏里的单子（key）。只在工作线程里读写。 */
     private final Set<String> shown = new HashSet<>();
+    private final Runnable periodicTask = new Runnable() {
+        @Override
+        public void run() {
+            poll();
+            long nextMs = gate.nextPeriodicDelayMs();
+            Handler h = handler;
+            if (nextMs > 0L && h != null) {
+                h.postDelayed(this, nextMs);
+            }
+        }
+    };
+    private final Runnable wakeTask = new Runnable() {
+        @Override
+        public void run() {
+            poll();
+        }
+    };
 
     ApprovalNotifier(Context context, NetworkProfiles.Selection profile) {
         this.context = context.getApplicationContext();
@@ -60,6 +78,19 @@ final class ApprovalNotifier {
         nm.createNotificationChannel(ch);
     }
 
+    synchronized void setIdlePollTimersEnabled(boolean enabled) {
+        gate.setIdlePollTimersEnabled(enabled);
+        Handler h = handler;
+        if (h == null) {
+            return;
+        }
+        h.removeCallbacks(periodicTask);
+        long nextMs = gate.nextPeriodicDelayMs();
+        if (nextMs > 0L) {
+            h.postDelayed(periodicTask, nextMs);
+        }
+    }
+
     synchronized void start() {
         if (thread != null) {
             return;
@@ -69,16 +100,8 @@ final class ApprovalNotifier {
         thread.start();
         handler = new Handler(thread.getLooper());
         sActive = this;
-        handler.post(new Runnable() {
-            @Override
-            public void run() {
-                poll();
-                Handler h = handler;
-                if (h != null) {
-                    h.postDelayed(this, POLL_MS);
-                }
-            }
-        });
+        // 连接建立后仅主动拉取一次；事件驱动模式下（idle_poll_timers_enabled=false）不再挂 3 秒后台定时器。
+        handler.post(periodicTask);
     }
 
     synchronized void stop() {
@@ -90,6 +113,7 @@ final class ApprovalNotifier {
         if (sActive == this) {
             sActive = null;
         }
+        gate.reset();
         h.removeCallbacksAndMessages(null);
         h.post(new Runnable() {
             @Override
@@ -104,24 +128,29 @@ final class ApprovalNotifier {
         thread = null;
     }
 
-    /** R136：推送唤醒到达，马上取一次待办（不等 3 秒的轮询）。 */
+    /** 仅当主界面处于前台可见时，按节流窗口触发一次刷新；退到后台或息屏后不触发。 */
+    static void onForegroundTick(long nowElapsedMs) {
+        ApprovalNotifier active = sActive;
+        if (active != null && active.gate.allowForegroundWake(nowElapsedMs)) {
+            pollSoon();
+        }
+    }
+
+    /** R136 / R409：推送唤醒或界面动作到达时合并触发一次待办拉取。 */
     static void pollSoon() {
         ApprovalNotifier active = sActive;
         if (active == null) return;
         synchronized (active) {
             final Handler h = active.handler;
             if (h == null) return;
-            final ApprovalNotifier self = active;
-            h.post(new Runnable() {
-                @Override
-                public void run() {
-                    self.poll();
-                }
-            });
+            h.removeCallbacks(active.wakeTask);
+            h.post(active.wakeTask);
         }
     }
 
     private void poll() {
+        // R409：先排空 PushHub 待消费事件队列。
+        NexusCore.nativeDrainPushEvents();
         // R136：推送设置有待交给核心的改动（打开、关闭、新推送地址）时补上。
         PushWake.syncNow(context);
         pollSensors();

@@ -274,14 +274,20 @@ pub fn should_alert(prev: Option<State>, next: State) -> bool {
 /// （平衡/实时 60/30 秒、省电 120 秒），不会永远每 5 秒唤醒一次。
 pub fn poll_interval_ms(state: State, power_mode: &str, busy_round: u32) -> u64 {
     let mode = power_mode.trim();
+    let busy = matches!(state, State::Connecting | State::Reconnecting);
+    if let Some(interval) = crate::mobile_power::four_tier_poll_interval_ms(mode, busy, busy_round)
+    {
+        return interval;
+    }
     let policy = nexus_net_core::power::PowerPolicy::for_mode(nexus_net_core::power::PowerMode::parse(mode));
-    match state {
-        State::Connecting | State::Reconnecting => nexus_net_core::power::busy_poll_interval_ms(
+    if busy {
+        nexus_net_core::power::busy_poll_interval_ms(
             policy.busy_poll_base_ms,
             policy.busy_poll_max_ms,
             busy_round,
-        ),
-        _ => policy.status_poll_interval_ms,
+        )
+    } else {
+        policy.status_poll_interval_ms
     }
 }
 
@@ -1005,6 +1011,17 @@ mod tests {
         assert_eq!(view(&busy, &Runtime::Running, &joined(1, 1, 1, 0)).next_poll_ms, 60_000);
         let reconnect = ShellFacts { prev_state: Some(State::Connected), busy_round: 2, ..facts() };
         assert_eq!(view(&reconnect, &exited(), &Core::Unreachable).next_poll_ms, 20_000);
+    }
+
+    // covers: R409 F409-1, F409-2
+    #[test]
+    fn four_tier_poll_interval_stays_within_idle_wakeup_budget() {
+        assert_eq!(poll_interval_ms(State::Connected, "ultra_save_leaf", 0), 180_000);
+        assert_eq!(poll_interval_ms(State::Connected, "balanced_smart", 0), 60_000);
+        assert_eq!(poll_interval_ms(State::Connected, "always_on_mesh", 0), 15_000);
+        assert_eq!(poll_interval_ms(State::Connected, "on_demand_extreme", 0), 300_000);
+        assert_eq!(poll_interval_ms(State::Reconnecting, "ultra_save_leaf", 9), 120_000);
+        assert_eq!(poll_interval_ms(State::Reconnecting, "on_demand_extreme", 9), 180_000);
     }
 
     // FP-R147-05：开机 / Always-on / 粘性重启

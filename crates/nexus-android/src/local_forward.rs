@@ -12,18 +12,10 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-/// 本机映射的转发任务跑在这一个后台线程的运行时上：JNI 调用是同步的，每次现建的运行时
-/// （如管理请求那样）一返回就会把监听任务一起丢掉。
+/// 复用进程级单一共享后台运行时（R410）：JNI 调用同步返回，后台转发监听任务持续运行，
+/// 同时避免为本机映射再单独分配一套 Tokio 运行时线程池。
 fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("nexus-local-forward")
-            .enable_all()
-            .build()
-            .expect("无法启动本机转发的运行时")
-    })
+    crate::mobile_power::shared_runtime().expect("无法启动本机转发的运行时")
 }
 
 fn forwards() -> &'static Arc<LocalForwards> {
