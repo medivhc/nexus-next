@@ -13,6 +13,7 @@ insecure-mesh-lab = []
 
 [dependencies]
 nexus-mesh-core.workspace = true
+nexus-dataplane.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 postcard.workspace = true
 serde.workspace = true

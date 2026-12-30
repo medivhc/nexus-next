@@ -5826,14 +5826,155 @@ fn script_exec_spec(
     }
 }
 
+// Diagnostic-only CLI projection. It reports monotonic elapsed micros, never payload/args.
+// Only the explicitly opted-in native JSON command uses it; wire and stderr stay unchanged.
+#[derive(Default)]
+struct ExecTimingFields {
+    ctl_open_us: Option<u64>,
+    first_stdout_us: Option<u64>,
+    last_stdout_us: Option<u64>,
+    first_stderr_us: Option<u64>,
+    exit_event_us: Option<u64>,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+}
+
+impl ExecTimingFields {
+    fn stdout(&mut self, at: u64, bytes: usize) {
+        self.first_stdout_us.get_or_insert(at);
+        self.last_stdout_us = Some(at);
+        self.stdout_bytes = self.stdout_bytes.saturating_add(bytes as u64);
+    }
+    fn stderr(&mut self, at: u64, bytes: usize) {
+        self.first_stderr_us.get_or_insert(at);
+        self.stderr_bytes = self.stderr_bytes.saturating_add(bytes as u64);
+    }
+    fn projection(&self) -> serde_json::Value {
+        json!({
+            "schema": 1,
+            "ctl_open_us": self.ctl_open_us,
+            "first_stdout_us": self.first_stdout_us,
+            "last_stdout_us": self.last_stdout_us,
+            "first_stderr_us": self.first_stderr_us,
+            "exit_event_us": self.exit_event_us,
+            "stdout_bytes": self.stdout_bytes,
+            "stderr_bytes": self.stderr_bytes,
+        })
+    }
+}
+
+struct ExecTiming {
+    start: std::time::Instant,
+    fields: ExecTimingFields,
+}
+
+impl ExecTiming {
+    fn requested(json: bool) -> Option<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if json && std::env::var_os("NEXUS_DIAG_EXEC_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            return Some(Self { start: std::time::Instant::now(), fields: ExecTimingFields::default() });
+        }
+        let _ = json;
+        None
+    }
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod exec_timing_fields_tests {
+    use super::*;
+
+    struct TimingCtl;
+
+    impl Ctl for TimingCtl {
+        async fn open(&self, _req: CtlRequest) -> io::Result<CtlClient> {
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let (out, rx) = tokio::sync::mpsc::channel(16);
+            for event in [
+                ExecEvent::Stdout(vec![255, 0]),
+                ExecEvent::Stdout(vec![7]),
+                ExecEvent::Stderr(b"err".to_vec()),
+                ExecEvent::Exit(ExecResult {
+                    exit_code: Some(0), signal: None, timed_out: false,
+                    truncated: false, duration_ms: 17,
+                }),
+            ] {
+                out.try_send(CtlResponse::Exec(event)).unwrap();
+            }
+            Ok(CtlClient { tx, rx })
+        }
+    }
+
+    #[tokio::test]
+    async fn timing_json_is_only_additive_and_payload_is_unchanged() {
+        let req = || CtlRequest::Exec { node: "fixture".into(), spec: ExecSpec {
+            program: "fixture".into(), args: vec![], cwd: None, env: vec![],
+            timeout_ms: Some(1000), max_output: 1024,
+        }};
+        let mut off = Captured::default();
+        let mut on = Captured::default();
+        assert_eq!(exec_with_timing(&TimingCtl, req(), true, &mut tokio::io::empty(), &mut off, None).await, 0);
+        let timing = ExecTiming { start: std::time::Instant::now(), fields: ExecTimingFields::default() };
+        assert_eq!(exec_with_timing(&TimingCtl, req(), true, &mut tokio::io::empty(), &mut on, Some(timing)).await, 0);
+        let baseline: serde_json::Value = serde_json::from_slice(&off.stdout).unwrap();
+        let mut candidate: serde_json::Value = serde_json::from_slice(&on.stdout).unwrap();
+        let t = candidate.as_object_mut().unwrap().remove("exec_timing_v1").unwrap();
+        assert_eq!(baseline, candidate);
+        assert_eq!(t["stdout_bytes"], 3);
+        assert_eq!(t["stderr_bytes"], 3);
+        assert!(t["first_stdout_us"].as_u64().unwrap() <= t["last_stdout_us"].as_u64().unwrap());
+        assert!(t["last_stdout_us"].as_u64().unwrap() <= t["exit_event_us"].as_u64().unwrap());
+        assert_eq!(off.stderr, on.stderr);
+    }
+
+
+    #[test]
+    fn numeric_projection_retains_first_last_and_counts() {
+        let mut t = ExecTimingFields { ctl_open_us: Some(10), ..Default::default() };
+        t.stdout(20, 4);
+        t.stdout(30, 8);
+        t.stderr(25, 2);
+        t.stderr(31, 3);
+        t.exit_event_us = Some(40);
+        let p = t.projection();
+        assert_eq!(p, serde_json::json!({
+            "schema": 1, "ctl_open_us": 10, "first_stdout_us": 20,
+            "last_stdout_us": 30, "first_stderr_us": 25, "exit_event_us": 40,
+            "stdout_bytes": 12, "stderr_bytes": 5,
+        }));
+    }
+
+    #[test]
+    fn missing_events_are_null_and_counters_saturate() {
+        let mut t = ExecTimingFields { stdout_bytes: u64::MAX, ..Default::default() };
+        let p = t.projection();
+        assert!(p["first_stdout_us"].is_null() && p["exit_event_us"].is_null());
+        t.stdout(0, 1);
+        assert_eq!(t.stdout_bytes, u64::MAX);
+        assert_eq!(t.first_stdout_us, Some(0));
+    }
+}
+
 /// `nexus exec`：把本机标准输入送过去，把输出实时写出（或在 `--json` 时最后一次性输出）。
 async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, json: bool, stdin: &mut R, sink: &mut K) -> i32 {
+    exec_with_timing(ctl, req, json, stdin, sink, ExecTiming::requested(json)).await
+}
+
+async fn exec_with_timing<C: Ctl, R: AsyncRead + Unpin, K: Sink>(
+    ctl: &C, req: CtlRequest, json: bool, stdin: &mut R, sink: &mut K,
+    mut timing: Option<ExecTiming>,
+) -> i32 {
     let mut session = match ctl.open(req).await {
         Ok(s) => s,
         Err(e) => {
             return fail(sink, EXIT_DAEMON_UNREACHABLE, "daemon_unreachable", &format!("连不上本机的常驻程序（{e}）{DAEMON_HINT}"))
         }
     };
+    if let Some(t) = &mut timing {
+        t.fields.ctl_open_us = Some(t.elapsed_us());
+    }
     let mut collected = Captured::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut stdin_open = true;
@@ -5842,9 +5983,26 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
         tokio::select! {
             biased;
             resp = session.rx.recv() => match resp {
-                Some(CtlResponse::Exec(ExecEvent::Stdout(b))) => if json { collected.out(&b) } else { sink.out(&b) },
-                Some(CtlResponse::Exec(ExecEvent::Stderr(b))) => if json { collected.err(&b) } else { sink.err(&b) },
-                Some(CtlResponse::Exec(ExecEvent::Exit(r))) => break r,
+                Some(CtlResponse::Exec(ExecEvent::Stdout(b))) => {
+                    if let Some(t) = &mut timing {
+                        let at = t.elapsed_us();
+                        t.fields.stdout(at, b.len());
+                    }
+                    if json { collected.out(&b) } else { sink.out(&b) }
+                },
+                Some(CtlResponse::Exec(ExecEvent::Stderr(b))) => {
+                    if let Some(t) = &mut timing {
+                        let at = t.elapsed_us();
+                        t.fields.stderr(at, b.len());
+                    }
+                    if json { collected.err(&b) } else { sink.err(&b) }
+                },
+                Some(CtlResponse::Exec(ExecEvent::Exit(r))) => {
+                    if let Some(t) = &mut timing {
+                        t.fields.exit_event_us = Some(t.elapsed_us());
+                    }
+                    break r
+                },
                 Some(CtlResponse::Error(e)) => return fail_wire(sink, &e),
                 Some(_) => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序的回应无法理解"),
                 None => return fail(sink, EXIT_INTERNAL, "internal", "常驻程序提前结束了会话"),
@@ -5885,6 +6043,9 @@ async fn exec<C: Ctl, R: AsyncRead + Unpin, K: Sink>(ctl: &C, req: CtlRequest, j
         });
         if result.timed_out {
             v["hint"] = json!("命令已启动但未在 --timeout 内返回：可试 nexus ssh <节点> 进入常驻会话排查（长任务建议用 sandbox_exec_async / --script）");
+        }
+        if let Some(t) = &timing {
+            v["exec_timing_v1"] = t.fields.projection();
         }
         sink.out(doc(v).as_bytes());
     }

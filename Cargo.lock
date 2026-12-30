@@ -3184,6 +3184,8 @@ dependencies = [
  "nix 0.31.3",
  "ring",
  "socket2",
+ "tempfile",
+ "tun-rs",
 ]
 
 [[package]]
@@ -3262,6 +3264,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "nexus-dataplane",
  "nexus-mesh-core",
  "noq",
  "postcard",

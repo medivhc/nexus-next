@@ -4,33 +4,38 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# Phase 3 M3.1 服务端多核零堆分配高性能数据面（R411–R412）：
+# Phase 3 M3.1 / Track A4 服务端多核零堆分配高性能数据面（R411–R412）：
 # - 控制面 / 数据面彻底分离，无锁代际快照 FIB 热更新（零热路径 Mutex 争用）；
+# - 每会话独立 AtomicU64 TX 计数器 + 崩溃/重启持久化 Nonce 水位保护（#388）；
+# - 跨 worker 强制分片防重放窗口（ShardedReplayState）；
 # - 预分配定长 Slab 包缓冲池（稳态转发热路径 0 heap allocs/pkt）；
-# - Send + Sync 多核 worker 并行原地 AEAD 解封 + 防重放 + 多跳转发。
+# - Linux 纯安全 Rust 内核卸载：recvmmsg/sendmmsg、UDP_SEGMENT (GSO)、UDP_GRO、TUN IFF_VNET_HDR（#387）。
 [dependencies]
 nexus-mesh-core.workspace = true
 ring = "0.17"
-socket2 = { version = "0.6.5", features = ["all"], optional = true }
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["net", "socket", "uio"], optional = true }
+nix = { version = "0.31.3", default-features = false, features = ["net", "socket", "uio"] }
+tun-rs.workspace = true
 
-# Lab-only: the current per-worker counters/replay state are not safe across workers or restarts.
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
-insecure-dataplane-lab = ["dep:socket2", "dep:nix"]
+# Preserved as an empty compatibility feature so existing CI scripts (`tools/ci.sh`)
+# passing `--features nexus-dataplane/insecure-dataplane-lab` keep working after
+# promoting production-safe dataplane APIs to default builds.
+insecure-dataplane-lab = []
 
 [[bin]]
 name = "dataplane_bench"
 path = "src/bin/dataplane_bench.rs"
-required-features = ["insecure-dataplane-lab"]
 
 [[test]]
 name = "dataplane_spec"
 path = "tests/dataplane_spec.rs"
-required-features = ["insecure-dataplane-lab"]
 
 [[test]]
 name = "m32_udp_e2e"
 path = "tests/m32_udp_e2e.rs"
-required-features = ["insecure-dataplane-lab"]
