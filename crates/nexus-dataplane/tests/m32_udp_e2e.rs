@@ -312,6 +312,27 @@ fn f412_1_gso_gro_reuseport_forwards_128_uniform_and_mixed_bursts_with_restart_s
     assert_eq!(seen_payloads.len(), BURST as usize);
     handle.shutdown();
 
+    // Stopping workers does not revoke the counter reservation capability from
+    // outstanding references. Reject a second owner without changing durable state.
+    let state_after_run1 = std::fs::read(&nonce_path).unwrap();
+    let guard = handle.nonce_guard().expect("persistent nonce guard");
+    assert_eq!(
+        DataPlaneServerHandle::start(cfg.clone(), build_fib())
+            .err()
+            .map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(std::fs::read(&nonce_path).unwrap(), state_after_run1);
+    drop(handle);
+    assert_eq!(
+        DataPlaneServerHandle::start(cfg.clone(), build_fib())
+            .err()
+            .map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(std::fs::read(&nonce_path).unwrap(), state_after_run1);
+    drop(guard);
+
     // Restart with the EXACT SAME static keys and nonce_state_file -> nonces MUST strictly exceed Run 1!
     let mut handle2 = DataPlaneServerHandle::start(cfg, build_fib()).unwrap();
     assert!(handle2.nonce_floor() > run1_max_nonce);

@@ -250,7 +250,7 @@ fn build_multi_session_stores(
 
     let relay_snap = FibSnapshot::new(relay_sessions, relay_routes).with_peer_addrs(relay_peers);
     let relay_store = match guard {
-        Some(g) => Arc::new(FibStore::with_nonce_guard(relay_snap, g)),
+        Some(g) => Arc::new(FibStore::with_nonce_guard(relay_snap, g).unwrap()),
         None => Arc::new(FibStore::new(relay_snap)),
     };
     let sender_store = Arc::new(FibStore::new(FibSnapshot::new(
