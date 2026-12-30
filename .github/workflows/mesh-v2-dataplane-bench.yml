@@ -12,9 +12,9 @@ on:
         required: false
         default: "3"
       also_4core:
-        description: "Also measure 4-core optional scaling when runner has >= 4 vCPUs"
+        description: "Also measure 4-core optional scaling when runner has >= 4 dedicated vCPUs"
         required: false
-        default: "true"
+        default: "false"
   pull_request:
     paths:
       - "crates/nexus-dataplane/**"
@@ -53,7 +53,7 @@ jobs:
       - name: Host scaling (1c vs 2c/4c), 0-alloc, UDP GSO/GRO & RSS (<200 MiB)
         run: |
           EXTRA_ARGS=""
-          if [ "${{ github.event.inputs.also_4core || 'true' }}" = "true" ]; then
+          if [ "${{ github.event.inputs.also_4core || 'false' }}" = "true" ]; then
             EXTRA_ARGS="--also-4core"
           fi
           python3 tools/bench_server_2core_vps.py \
