@@ -57,10 +57,21 @@ pub mod transit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod transit_udp;
 
-/// 每条路径的心跳间隔。
+/// 每条路径的心跳间隔（直连/桌面默认）。
 const PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(1);
-/// 一条路径这么久没有回应就放弃它。
+/// 一条路径这么久没有回应就放弃它（直连/桌面默认）。
 const PATH_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// `--relay-only` 高延迟中继/沙箱场景默认路径心跳与空闲超时，避免 500ms-2.5s RTT 抖动误踢可用路径。
+const RELAY_ONLY_PATH_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(3);
+const RELAY_ONLY_PATH_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn default_path_timeouts(direct: bool) -> (std::time::Duration, std::time::Duration) {
+    if direct {
+        (PATH_KEEP_ALIVE, PATH_IDLE_TIMEOUT)
+    } else {
+        (RELAY_ONLY_PATH_KEEP_ALIVE, RELAY_ONLY_PATH_IDLE_TIMEOUT)
+    }
+}
 
 /// 桌面默认与移动端电源模式（R281）的路径保活参数。
 /// 桌面默认由 `Config::keepalive = None` 保持现有 1s/5s 行为；移动端由常驻程序按
@@ -500,9 +511,11 @@ impl IrohTransport {
                 .max_idle_timeout(Some(
                     iroh::endpoint::IdleTimeout::try_from(k.connection_idle_timeout).map_err(io_err)?,
                 )),
-            None => quic
-                .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
-                .default_path_max_idle_timeout(PATH_IDLE_TIMEOUT),
+            None => {
+                let (keep_alive, idle_timeout) = default_path_timeouts(config.direct);
+                quic.default_path_keep_alive_interval(keep_alive)
+                    .default_path_max_idle_timeout(idle_timeout)
+            }
         };
         if config.scheduling {
             // 默认的拥塞控制（CUBIC）一直加大发送量直到丢包，排队就推到了瓶颈处的缓冲里：
@@ -2220,6 +2233,18 @@ fn parse_pem_certs(pem: &[u8]) -> Vec<rustls_pki_types::CertificateDer<'static>>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn relay_only_uses_relaxed_path_keepalive_defaults() {
+        assert_eq!(
+            default_path_timeouts(true),
+            (std::time::Duration::from_secs(1), std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            default_path_timeouts(false),
+            (std::time::Duration::from_secs(3), std::time::Duration::from_secs(15))
+        );
+    }
     use super::*;
 
     // 两张证书（内容不必是真的证书，PEM 解析只管 base64），中间夹着别的 PEM 块和注释。

@@ -183,6 +183,9 @@ pub(crate) struct BiasedRttPathSelector {
     severe_samples: Arc<Mutex<FxHashMap<FourTuple, (FourTuple, u32)>>>,
     /// NEXUS (R293): rolling per-peer switch timestamps for the 6/10min budget.
     switch_history: Arc<Mutex<FxHashMap<PeerKey, VecDeque<Instant>>>>,
+    /// NEXUS: asymmetric EWMA (srtt_ns, rttvar_ns) per current path to normalize
+    /// severe-degradation escape thresholds under high-jitter relay links.
+    rtt_stats: Arc<Mutex<FxHashMap<FourTuple, (i128, i128)>>>,
 }
 
 impl Default for BiasedRttPathSelector {
@@ -212,6 +215,7 @@ impl Default for BiasedRttPathSelector {
             improvement_samples: Arc::new(Mutex::new(FxHashMap::default())),
             severe_samples: Arc::new(Mutex::new(FxHashMap::default())),
             switch_history: Arc::new(Mutex::new(FxHashMap::default())),
+            rtt_stats: Arc::new(Mutex::new(FxHashMap::default())),
         }
     }
 }
@@ -238,6 +242,7 @@ impl BiasedRttPathSelector {
             improvement_samples: self.improvement_samples,
             severe_samples: self.severe_samples,
             switch_history: self.switch_history,
+            rtt_stats: self.rtt_stats,
         }
     }
 
@@ -392,11 +397,34 @@ impl PathSelector for BiasedRttPathSelector {
         };
         let current = current.expect("current_key exists only for a current path");
         let current_rtt_val = current_rtt.unwrap_or_default();
-        // Severe degradation escape: gap >= max(200ms, current/2) for two cycles.
+        // Adaptive jitter envelope (asymmetric EWMA: fast rise, slow decay).
+        // First sample seeds srtt with rttvar=0 so steady links keep exact 200ms/50% thresholds.
+        let current_rttvar = {
+            let mut stats = self.rtt_stats.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = stats.entry(current.clone()).or_insert((current_biased, 0));
+            let (srtt, rttvar) = *entry;
+            let err = (current_biased - srtt).abs();
+            // Fast rise on spikes (1/2), slow decay on recovery (1/8 or 1/4).
+            let next_srtt = if current_biased > srtt {
+                srtt + (current_biased - srtt) / 2
+            } else {
+                srtt - (srtt - current_biased) / 8
+            };
+            let next_var = if err > rttvar {
+                rttvar + (err - rttvar) / 2
+            } else {
+                rttvar - (rttvar - err) / 4
+            };
+            *entry = (next_srtt, next_var);
+            next_var
+        };
+        let severe_needed = (NEXUS_SEVERE_GAP_MIN.as_nanos() as i128)
+            .max(current_biased / 2)
+            .max(current_rttvar.saturating_mul(2));
+        // Severe degradation escape: gap >= max(200ms, current/2, 2*rttvar) for two cycles.
         let severe_candidate = best_any.as_ref().and_then(|(any_psd, any_biased)| {
             let gap = current_biased.saturating_sub(*any_biased);
-            let needed = (NEXUS_SEVERE_GAP_MIN.as_nanos() as i128).max(current_biased / 2);
-            let severe_gap = *any_biased > 0 && gap >= needed && current != any_psd.network_path();
+            let severe_gap = *any_biased > 0 && gap >= severe_needed && current != any_psd.network_path();
             if severe_gap
                 && self.sustain_severe(current, any_psd.network_path(), NEXUS_SEVERE_SUSTAIN_CYCLES)
             {
@@ -413,8 +441,7 @@ impl PathSelector for BiasedRttPathSelector {
             .as_ref()
             .is_none_or(|(_, any_biased)| {
                 let gap = current_biased.saturating_sub(*any_biased);
-                let needed = (NEXUS_SEVERE_GAP_MIN.as_nanos() as i128).max(current_biased / 2);
-                !(*any_biased > 0 && gap >= needed)
+                !(*any_biased > 0 && gap >= severe_needed)
             })
         {
             self.severe_samples.lock().unwrap_or_else(|e| e.into_inner()).remove(current);
@@ -1022,4 +1049,22 @@ mod tests {
         assert_eq!(chosen.as_ref(), Some(&public));
     }
 
+
+    #[test]
+    fn adaptive_rttvar_suppresses_high_jitter_severe_flap() {
+        let via = relay(1);
+        let alt = relay(2);
+        let selector = BiasedRttPathSelector::default();
+        // Inject high jitter on `via` (400ms <-> 1600ms) so rttvar grows quickly.
+        for rtt in [400, 1600, 400, 1600] {
+            let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, rtt), psd(&alt, 400)]);
+            let _ = selector.select(&ctx);
+        }
+        // Now a 900ms sample vs 400ms alt (gap 500ms >= 200ms and >= 450ms) would have
+        // triggered static severe_degradation, but 2*rttvar suppresses the transient flap.
+        let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, 900), psd(&alt, 400)]);
+        assert_eq!(selector.select(&ctx).selected(), None);
+        let ctx = PathSelectionContext::for_test(Some(&via), vec![psd(&via, 900), psd(&alt, 400)]);
+        assert_eq!(selector.select(&ctx).selected(), None);
+    }
 }
