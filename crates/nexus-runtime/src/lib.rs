@@ -40,6 +40,7 @@ mod enrollment;
 mod enrollment_approver;
 mod adaptive;
 mod exit_policy;
+mod exec_timing;
 mod managed_observations;
 mod management_publications;
 pub mod node_management;
@@ -1315,7 +1316,9 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     async fn serve_stream(&self, conn: &T::Conn, peer: NodeId, proto: Proto, mut stream: <T::Conn as Connection>::Stream) {
+        let timing_start = exec_timing::start_clock();
         let Ok(header) = read_msg::<_, RequestHeader>(&mut stream).await else { return };
+        let timing_header_us = timing_start.map(|t| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
         let body = if header.version != WIRE_VERSION {
             Err(err(ErrorCode::UnsupportedVersion, format!("协议版本不兼容：对方 {}，本机 {WIRE_VERSION}", header.version)))
         } else {
@@ -1340,6 +1343,14 @@ impl<T: Transport, S: System> Node<T, S> {
                 return;
             }
         };
+        let mut exec_trace = if matches!(&body, Request::Exec(_) | Request::ExecWithReason { .. }) {
+            timing_start.map(|start| {
+                let mut trace = exec_timing::Trace::new(start, 1);
+                if let Some(us) = timing_header_us { trace.mark_at("header_read", us); }
+                trace.mark("header_decoded");
+                trace
+            })
+        } else { None };
         // 回应方向的优先级由这一端定：和请求同一类。
         conn.set_priority(&mut stream, body.class().priority());
         if matches!(&body, Request::Exec(_) | Request::ExecWithReason { .. }) {
@@ -1388,6 +1399,9 @@ impl<T: Transport, S: System> Node<T, S> {
             }
             d => d,
         };
+        if !matches!(&dispatch, Dispatch::Exec(_)) {
+            if let Some(mut trace) = exec_trace.take() { trace.mark("not_dispatched"); trace.emit(); }
+        }
         let response = match dispatch {
             Dispatch::Reply(r) => r,
             Dispatch::Ask { .. } => Response::Error(internal("审批之后不会再要求审批")),
@@ -1397,7 +1411,10 @@ impl<T: Transport, S: System> Node<T, S> {
                     Err(e) => Response::Error(e),
                 }
             }
-            Dispatch::Exec(spec) => return self.serve_exec(stream, spec).await,
+            Dispatch::Exec(spec) => {
+                if let Some(trace) = &mut exec_trace { trace.mark("authorized"); }
+                return self.serve_exec(stream, spec, exec_trace).await;
+            },
             Dispatch::Session { name, create, size, binding, guard } => {
                 return self.serve_session(stream, &name, create, size, binding, guard).await
             }
@@ -3024,19 +3041,33 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 命令行请求在某个节点上执行命令：打开执行，然后在命令行和执行之间转发。
     async fn exec(&self, node: &str, spec: ExecSpec, agent: Option<AgentCredential>, server: CtlServer, reason: Option<String>) {
+        if let Some(start) = exec_timing::start_clock() {
+            return exec_timing::OUT.scope(RefCell::new(Some(exec_timing::Trace::new(start, 0))), async {
+                self.exec_inner(node, spec, agent, server, reason).await;
+                exec_timing::finish_out();
+            }).await;
+        }
+        self.exec_inner(node, spec, agent, server, reason).await;
+    }
+
+    async fn exec_inner(&self, node: &str, spec: ExecSpec, agent: Option<AgentCredential>, server: CtlServer, reason: Option<String>) {
         if reason.as_ref().is_some_and(|r| r.chars().count() > nexus_core_proto::approval::MAX_REASON_CHARS) {
+            exec_timing::with_out(|t| t.mark("invalid_reason"));
             let _ = server.tx.send(CtlResponse::Error(err(ErrorCode::InvalidInput, "理由最长 256 个字符"))).await;
             return;
         }
         let device = match self.resolve_for(node, agent.as_ref()) {
             Ok(d) => d,
             Err(e) => {
+                exec_timing::with_out(|t| t.mark("resolve_failed"));
                 let _ = server.tx.send(CtlResponse::Error(e)).await;
                 return;
             }
         };
         if device.node_id == self.me() {
+            exec_timing::with_out(|t| t.mark("local_execution"));
             if let Err(e) = self.authorize_local_wait(agent.as_ref(), &exec_body(&spec, reason.as_deref())).await {
+                exec_timing::with_out(|t| t.mark("authorize_failed"));
                 let _ = server.tx.send(CtlResponse::Error(e)).await;
                 return;
             }
@@ -3054,9 +3085,10 @@ impl<T: Transport, S: System> Node<T, S> {
                     }
                 }
             };
-            futures_util::future::join(self.serve_exec(far, spec), client).await;
+            futures_util::future::join(self.serve_exec(far, spec, None), client).await;
             return;
         }
+        exec_timing::with_out(|t| t.mark("resolved_remote"));
         let mut reason = reason;
         for attempt in 0..3 {
             let failure = match self.open_stream(&device, exec_body(&spec, reason.as_deref()), agent.as_ref()).await {
@@ -3072,6 +3104,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 }
                 Err(e) => exec_open_error(&device.name, e),
             };
+            exec_timing::with_out(|t| t.mark("open_failed"));
             let _ = server.tx.send(CtlResponse::Error(failure)).await;
             return;
         }
@@ -3129,18 +3162,24 @@ impl<T: Transport, S: System> Node<T, S> {
     ) -> Result<(Response, <T::Conn as Connection>::Stream, SelectedPath), OpenError> {
         self.verify_cached_grant_if_present().map_err(OpenError::Remote)?;
         let timed_out = || OpenError::Io(io::Error::new(io::ErrorKind::TimedOut, "超时"));
+        let trace_exec = matches!(&body, Request::Exec(_) | Request::ExecWithReason { .. });
         for retry_on_replace in [true, false] {
+            if trace_exec { exec_timing::with_out(|t| t.begin_attempt()); }
             let principal = self.principal_for(agent, to, &body).map_err(OpenError::Remote)?;
             let priority = body.class().priority();
+            if trace_exec { exec_timing::with_out(|t| t.attempt_mark("connect_begin")); }
             let conn = tokio::time::timeout(REQUEST_TIMEOUT, self.transport.connect(to.node_id, Proto::Rpc))
                 .await
                 .map_err(|_| timed_out())?
                 .map_err(OpenError::Io)?;
+            if trace_exec { exec_timing::with_out(|t| t.attempt_mark("connect_done")); }
             let open = async {
                 let mut stream = conn.open_bi().await?;
+                if trace_exec { exec_timing::with_out(|t| t.attempt_mark("stream_open")); }
                 conn.set_priority(&mut stream, priority);
                 let header = RequestHeader::new(self.roster_version(), principal, &body);
                 write_msg(&mut stream, &header).await?;
+                if trace_exec { exec_timing::with_out(|t| t.attempt_mark("header_flushed")); }
                 Ok::<_, io::Error>(stream)
             };
             let mut stream = match tokio::time::timeout(REQUEST_TIMEOUT, open).await {
@@ -3158,6 +3197,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 Err(_) if retry_on_replace && self.transport.connection_replaced(to.node_id, &conn) => continue,
                 Err(_) => return Err(timed_out()),
             };
+            if trace_exec { exec_timing::with_out(|t| t.attempt_mark("reply_read")); }
             // 长流（终端/执行/服务连接）收到回应同样证明对端活着（R193）；
             // 只记建立时刻，流持续期间不刷新。
             self.note_contact(to.node_id);
@@ -3174,6 +3214,7 @@ impl<T: Transport, S: System> Node<T, S> {
 
     /// 调用方一侧：把命令行的输入送到执行端，把执行事件送回命令行，直到命令结束。
     async fn pump_exec<St: AsyncRead + AsyncWrite + Unpin>(&self, stream: St, mut server: CtlServer) {
+        exec_timing::with_out(|t| t.mark("pump_started"));
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
         let mut input_open = true;
@@ -3184,15 +3225,30 @@ impl<T: Transport, S: System> Node<T, S> {
                 event = reader.next::<ExecEvent>() => match event {
                     Ok(Some(event)) => {
                         let done = matches!(event, ExecEvent::Exit(_));
-                        if server.tx.send(CtlResponse::Exec(event)).await.is_err() && input_open {
+                        exec_timing::with_out(|t| match &event {
+                            ExecEvent::Stdout(b) => t.output(false, b.len()),
+                            ExecEvent::Stderr(b) => t.output(true, b.len()),
+                            ExecEvent::Exit(result) => {
+                                t.mark("exit_received");
+                                if result.timed_out { t.mark("timed_out"); }
+                                if result.truncated { t.mark("truncated"); }
+                                t.mark(if result.exit_code == Some(0) && result.signal.is_none() {
+                                    "exit_success"
+                                } else { "exit_failure" });
+                            },
+                        });
+                        let forwarded = server.tx.send(CtlResponse::Exec(event)).await;
+                        if forwarded.is_err() && input_open {
                             input_open = false;
                             let _ = write_msg(&mut wr, &Input::Cancel).await;
                         }
                         if done {
+                            exec_timing::with_out(|t| t.mark(if forwarded.is_ok() { "exit_enqueued" } else { "exit_enqueue_failed" }));
                             break;
                         }
                     }
                     Ok(None) | Err(_) => {
+                        exec_timing::with_out(|t| t.mark("stream_lost"));
                         let lost = err(ErrorCode::Unreachable, "执行过程中连接中断，命令可能仍在运行或已被终止");
                         let _ = server.tx.send(CtlResponse::Error(lost)).await;
                         break;
@@ -3213,23 +3269,28 @@ impl<T: Transport, S: System> Node<T, S> {
     }
 
     /// 执行端：启动进程，转发输入和输出，执行超时与输出上限，最后报告结果。
-    async fn serve_exec<St: AsyncRead + AsyncWrite + Unpin>(&self, stream: St, spec: ExecSpec) {
+    async fn serve_exec<St: AsyncRead + AsyncWrite + Unpin>(&self, stream: St, spec: ExecSpec, mut trace: Option<exec_timing::Trace>) {
         let (rd, mut wr) = tokio::io::split(stream);
         let mut reader = FrameReader::new(rd);
         let cmd = Cmd { program: spec.program.clone(), args: spec.args.clone(), cwd: spec.cwd.clone(), env: spec.env.clone() };
+        if let Some(t) = &mut trace { t.mark("spawn_begin"); }
         let mut proc = match self.system.spawn(cmd) {
-            Ok(p) => p,
+            Ok(p) => { if let Some(t) = &mut trace { t.mark("spawn_done"); } p },
             Err(e) => {
+                if let Some(t) = &mut trace { t.mark("spawn_failed"); }
                 let failure = err(ErrorCode::SpawnFailed, format!("无法启动 {}：{e}", spec.program));
                 let _ = write_response(&mut wr, &Response::Error(failure)).await;
                 let _ = wr.shutdown().await;
                 reader.drain().await;
+                if let Some(mut t) = trace { t.mark("drained"); t.emit(); }
                 return;
             }
         };
         // 保留写入游标：select! 取消写入时，已经发出的半帧不会被重发。
         // 每次只缓存一帧，保留输出反压；计时和取消不依赖接收方继续读取。
         let mut pending = Some((nexus_wire::encode(&nexus_wire::ResponseEnvelope::new(&Response::Ok)).expect("固定回应可编码"), 0));
+        // Frame kind is diagnostic bookkeeping only; a completed write is counted once.
+        let mut frame_kind = 0u8; // 0: initial reply, 1: stdout, 2: stderr, 3: exit
         let started = self.system.now();
         let limit = spec.timeout_ms.map(Duration::from_millis);
         let deadline = tokio::time::sleep(limit.unwrap_or(Duration::from_secs(100 * 365 * 24 * 3600)));
@@ -3244,6 +3305,7 @@ impl<T: Transport, S: System> Node<T, S> {
                 biased;
                 _ = &mut deadline, if limit.is_some() && !timed_out && !exited => {
                     timed_out = true;
+                    if let Some(t) = &mut trace { t.mark("timed_out"); }
                     proc.kill();
                 }
                 input = reader.next::<Input>(), if input_open && !exited => match input {
@@ -3257,6 +3319,7 @@ impl<T: Transport, S: System> Node<T, S> {
                     Ok(Some(Input::Cancel | Input::Detach)) | Err(_) => {
                         input_open = false;
                         caller_gone = true;
+                        if let Some(t) = &mut trace { t.mark("cancelled_or_lost"); }
                         pending = None;
                         proc.kill();
                     }
@@ -3265,12 +3328,27 @@ impl<T: Transport, S: System> Node<T, S> {
                     pending = None;
                     if result.is_err() {
                         caller_gone = true;
+                        if let Some(t) = &mut trace { t.mark("write_failed"); }
                         proc.kill();
+                    } else if let Some(t) = &mut trace {
+                        match frame_kind {
+                            0 => t.mark("reply_flushed"),
+                            1 => { t.mark("first_stdout_flushed"); t.last("last_stdout_flushed"); },
+                            2 => { t.mark("first_stderr_flushed"); t.last("last_stderr_flushed"); },
+                            3 => t.mark("exit_flushed"),
+                            _ => {},
+                        }
                     }
                 }
                 event = proc.next_event(), if pending.is_none() && !exited => match event {
                     ProcEvent::Exited(status) => {
                         exited = true;
+                        if let Some(t) = &mut trace {
+                            t.mark("proc_exit");
+                            t.mark(if status.code == Some(0) && status.signal.is_none() {
+                                "exit_success"
+                            } else { "exit_failure" });
+                        }
                         let result = ExecResult {
                             exit_code: status.code,
                             signal: status.signal,
@@ -3279,6 +3357,7 @@ impl<T: Transport, S: System> Node<T, S> {
                             duration_ms: self.system.now().millis_since(started),
                         };
                         if !caller_gone {
+                            frame_kind = 3;
                             pending = Some((nexus_wire::encode(&ExecEvent::Exit(result)).expect("执行结果可编码"), 0));
                         }
                     }
@@ -3293,15 +3372,19 @@ impl<T: Transport, S: System> Node<T, S> {
                         if bytes.len() as u64 > room {
                             bytes.truncate(room as usize);
                             truncated = true;
+                            if let Some(t) = &mut trace { t.mark("truncated"); }
                             proc.kill();
                         }
                         if !bytes.is_empty() {
                             sent += bytes.len() as u64;
+                            if let Some(t) = &mut trace { t.output(is_err, bytes.len()); }
+                            frame_kind = if is_err { 2 } else { 1 };
                             let event = if is_err { ExecEvent::Stderr(bytes) } else { ExecEvent::Stdout(bytes) };
                             match nexus_wire::encode(&event) {
                                 Ok(frame) => pending = Some((frame, 0)),
                                 Err(_) => {
                                     caller_gone = true;
+                                    if let Some(t) = &mut trace { t.mark("encode_failed"); }
                                     proc.kill();
                                 }
                             }
@@ -3312,6 +3395,7 @@ impl<T: Transport, S: System> Node<T, S> {
         }
         let _ = wr.shutdown().await;
         reader.drain().await;
+        if let Some(mut t) = trace { t.mark("drained"); t.emit(); }
     }
 
     // ------------------------------------------------------------ 终端会话
@@ -7164,7 +7248,7 @@ mod tests {
         }
     }
 
-    async fn stalled_exec(cancel: bool) {
+    async fn stalled_exec(cancel: bool, timing: bool) {
         let state = Rc::new(TestState::default());
         let node = Node::new(TestTransport::default(), TestSystem(state.clone()), "test").unwrap();
         // 比输出帧小得多，强制发生部分写入和反压。
@@ -7204,7 +7288,7 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(3),
-            futures_util::future::join(node.serve_exec(server, spec), observer),
+            futures_util::future::join(node.serve_exec(server, spec, timing.then(|| exec_timing::Trace::new(std::time::Instant::now(), 1))), observer),
         )
         .await
         .unwrap();
@@ -7213,13 +7297,15 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_exec_while_output_is_blocked() {
         // covers: R10
-        stalled_exec(false).await;
+        stalled_exec(false, false).await;
+        stalled_exec(false, true).await;
     }
 
     #[tokio::test]
     async fn cancel_kills_exec_while_output_is_blocked() {
         // covers: R10
-        stalled_exec(true).await;
+        stalled_exec(true, false).await;
+        stalled_exec(true, true).await;
     }
 }
 
