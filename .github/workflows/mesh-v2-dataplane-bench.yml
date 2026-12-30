@@ -1,0 +1,116 @@
+name: Mesh v2 Server Dataplane Offload & Scaling (R411/R412)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Primary worker count (2 matches 2-vCPU EPYC 7K83 VPS target)"
+        required: false
+        default: "2"
+      duration:
+        description: "UDP forwarding duration in seconds"
+        required: false
+        default: "3"
+      also_4core:
+        description: "Also measure 4-core optional scaling when runner has >= 4 vCPUs"
+        required: false
+        default: "true"
+  pull_request:
+    paths:
+      - "crates/nexus-dataplane/**"
+      - "crates/nexus-mesh/Cargo.toml"
+      - "crates/nexus-mesh/src/relay.rs"
+      - "crates/nexus-mesh/src/bin/nexus_relay.rs"
+      - "tools/bench_server_2core_vps.py"
+      - "tools/test_bench_server_2core_vps.py"
+      - ".github/workflows/mesh-v2-dataplane-bench.yml"
+      - "docs/measurements/mesh-v2-gates.json"
+
+jobs:
+  dataplane-host-and-netns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mesh-v2-dataplane
+
+      - name: Run benchmark harness unit tests
+        run: python3 -m unittest discover -s tools -p 'test_bench_server_2core_vps.py' -v
+
+      - name: Run nexus-dataplane unit and E2E tests (default and compat features)
+        run: |
+          cargo test --locked -p nexus-dataplane
+          cargo test --locked -p nexus-dataplane --features insecure-dataplane-lab
+
+      - name: Build release dataplane_bench
+        run: cargo build --release --locked -p nexus-dataplane --bin dataplane_bench
+
+      - name: Host scaling (1c vs 2c/4c), 0-alloc, UDP GSO/GRO & RSS (<200 MiB)
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event.inputs.also_4core || 'true' }}" = "true" ]; then
+            EXTRA_ARGS="--also-4core"
+          fi
+          python3 tools/bench_server_2core_vps.py \
+            --env host \
+            --dataplane-bench-bin target/release/dataplane_bench \
+            --workers "${{ github.event.inputs.workers || '2' }}" \
+            --duration "${{ github.event.inputs.duration || '3' }}" \
+            --gso --gro --reuseport \
+            --max-rss-mib 200 \
+            $EXTRA_ARGS \
+            --output target/mesh-v2-dataplane-host-measurements.json \
+            --markdown target/mesh-v2-dataplane-host-scorecard.md \
+            --evaluate-gates
+
+      - name: Linux netns UDP GSO/GRO & TUN IFF_VNET_HDR offload verification
+        run: |
+          sudo unshare -n bash -c '
+            set -euo pipefail
+            ip link set lo up
+            python3 tools/bench_server_2core_vps.py \
+              --env netns \
+              --dataplane-bench-bin target/release/dataplane_bench \
+              --workers 2 \
+              --duration 2 \
+              --gso --gro --reuseport \
+              --check-tun-offload \
+              --require-tun-offload \
+              --max-rss-mib 200 \
+              --output target/mesh-v2-dataplane-netns-measurements.json \
+              --markdown target/mesh-v2-dataplane-netns-scorecard.md \
+              --evaluate-gates
+          '
+
+      - name: Publish honest host/netns scorecard to step summary
+        if: always()
+        run: |
+          {
+            echo "## Server Dataplane Verification Summary (Honest Environment Tags)"
+            echo "- Host scaling + 0-alloc + RSS (<200 MiB): \`PASS(host)\` (if step succeeded)"
+            echo "- Linux netns UDP GSO/GRO + TUN \`IFF_VNET_HDR\`: \`PASS(netns)\` (if step succeeded)"
+            echo "- Real 2-vCPU VPS throughput (\`server_2core_gbps >= 2.5 Gbps\`): \`NOT_RUN / BLOCKED(real-vps)\` — requires running \`tools/bench_server_2core_vps.py --env real-vps --confirm-real-vps\` directly on target 2-vCPU EPYC 7K83 VPS."
+            echo ""
+            if [ -f target/mesh-v2-dataplane-host-scorecard.md ]; then
+              cat target/mesh-v2-dataplane-host-scorecard.md
+            fi
+            if [ -f target/mesh-v2-dataplane-netns-scorecard.md ]; then
+              echo ""
+              cat target/mesh-v2-dataplane-netns-scorecard.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-v2-dataplane-scorecard
+          path: |
+            target/mesh-v2-dataplane-host-measurements.json
+            target/mesh-v2-dataplane-host-scorecard.md
+            target/mesh-v2-dataplane-netns-measurements.json
+            target/mesh-v2-dataplane-netns-scorecard.md

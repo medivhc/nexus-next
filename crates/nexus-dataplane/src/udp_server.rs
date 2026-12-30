@@ -1,16 +1,21 @@
 //! 多核零拷贝风格 UDP 转发服务（R411–R412，纯安全 Rust `#![forbid(unsafe_code)]`）。
 //!
-//! - 每个 worker 线程预分配独立 [`SlabPool`] 与 [`DataPlaneWorker`]，稳态热路径零堆分配；
+//! - 每个 worker 线程预分配独立 [`SlabPool`] 与 [`DataPlaneWorker`]，稳态热路径 0 heap allocs/pkt；
+//! - 跨 worker 强制共享 [`ShardedReplayState`]，配合每会话 `AtomicU64` TX 计数器与可选
+//!   [`RestartSafeNonceGuard`] 持久化水位守卫（#388）；
 //! - 原生不可靠 UDP Datagram 转发（`F412-2`），彻底消除可靠流队头阻塞；
-//! - Linux 稳态收发路径已实现 `recvmmsg` / `sendmmsg` 批量系统调用（[`UDP_BATCH_SIZE`]）；
-//!   `UDP_SEGMENT` (GSO) / `UDP_GRO` 目前仅做内核能力探测上报（[`UdpOffloadCaps`]），
-//!   实际 GSO 发送卸载路径尚未实现——caps 中 `*_send_enabled` 恒为 `false`，`SO_REUSEPORT` 已支持但默认关闭，`io_uring` 未启用。
-//! - 公网 `real-vps` 5 Gbps 吞吐门禁（R411-R412 验收）尚未运行（`NOT_RUN`）；
-//!   本 crate 当前仅接受 loopback 监听与 loopback 转发，属实验性数据面。
+//! - Linux 稳态收发路径已实现（#387）：
+//!   - `SO_REUSEPORT` 独立接收队列（可选，原子全组回退）；
+//!   - `recvmmsg` / `sendmmsg` 批量系统调用（[`UDP_BATCH_SIZE`]）；
+//!   - `UDP_SEGMENT` (GSO) 同目的批量聚合发送（预分配 1 槽 `MultiHeaders` 零堆分配 + 失败自动回退 `sendmmsg` 零丢包）；
+//!   - `UDP_GRO` 聚合接收拆分（预分配 `cmsg` 缓冲零堆分配 + 机会性非阻塞排空喂给 GSO 发送）；
+//! - [`UdpOffloadCaps`] 诚实区分内核探测结果（`*_supported`）与运行期实际生效状态（`*_enabled`）；
+//! - 默认仅允许回环监听与回环转发，需显式设置 `DataPlaneConfig.allow_non_loopback = true` 方可绑定非回环地址。
 
 use std::collections::HashSet;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -18,30 +23,146 @@ use std::time::Duration;
 
 use nexus_mesh_core::types::NodeShortId;
 
-use crate::fib::FibStore;
-use crate::slab::SlabPool;
+use crate::fib::{FibSnapshot, FibStore};
+use crate::nonce_guard::RestartSafeNonceGuard;
+use crate::slab::{SlabPool, DEFAULT_SLOT_BYTES};
 use crate::worker::{DataPlaneWorker, ForwardResult, ShardedReplayState};
 
 const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Linux `recvmmsg` / `sendmmsg` 单次批量系统调用最大包数（稳态零堆分配）。
 pub const UDP_BATCH_SIZE: usize = 32;
+/// Linux `UDP_SEGMENT` 单次 GSO 超级报文最大分段数（内核 `UDP_MAX_SEGMENTS`）。
+pub const UDP_GSO_MAX_SEGMENTS: usize = 64;
+/// Linux `UDP_SEGMENT` 单次 GSO 超级报文安全总载荷上限（严格低于 IPv4 65,507B / IPv6 65,527B 上限）。
+pub const UDP_GSO_MAX_PAYLOAD_BYTES: usize = 65_400;
+/// 外部零分配数据报处理器可内联回复的最大字节数（例如 `nexus-relay` 3 字节 `OP_REGISTERED_ACK`）。
+pub const EXTERNAL_INLINE_REPLY_MAX: usize = 64;
+
+#[cfg(target_os = "linux")]
+const WORKER_MAX_TX_QUEUE: usize = 64;
+#[cfg(target_os = "linux")]
+const GRO_RX_BUF_BYTES: usize = 65_536;
+
+/// 生产级数据面配置（默认安全回环，显式开启 `SO_REUSEPORT` / GSO / GRO / 非回环）。
+#[derive(Debug, Clone)]
+pub struct DataPlaneConfig {
+    pub bind_addr: SocketAddr,
+    pub local_short: NodeShortId,
+    /// 独立 OS 数据面 worker 线程数（>= 1）。
+    pub workers: usize,
+    /// 每 worker 预分配 Slab 槽位数。
+    pub slab_slots: usize,
+    /// 单 Slab 槽位字节容量（默认 [`DEFAULT_SLOT_BYTES`] = 2048；`nexus-relay` 可设为 65536）。
+    pub slot_bytes: usize,
+    /// 是否启用 `SO_REUSEPORT` 独立每 worker 内核队列（失败时整组原子回退）。
+    pub reuseport: bool,
+    /// 是否启用 Linux `UDP_SEGMENT` (GSO) 发送聚合卸载（异常时自动回退 `sendmmsg` 且不丢包）。
+    pub enable_gso: bool,
+    /// 是否启用 Linux `UDP_GRO` 接收聚合拆分卸载。
+    pub enable_gro: bool,
+    /// 默认 `false`（仅允许回环监听与转发）；置为 `true` 需调用方承担上层鉴权与限流责任。
+    pub allow_non_loopback: bool,
+    /// 可选崩溃/重启安全的持久化 Nonce 水位文件路径（文件损坏时 fail-closed 拒绝启动）。
+    pub nonce_state_file: Option<PathBuf>,
+}
+
+impl DataPlaneConfig {
+    /// 构造默认安全的回环配置（1 worker、独占端口、GSO/GRO 默认关闭、禁止非回环）。
+    pub fn loopback(bind_addr: SocketAddr, local_short: NodeShortId) -> Self {
+        Self {
+            bind_addr,
+            local_short,
+            workers: 1,
+            slab_slots: 64,
+            slot_bytes: DEFAULT_SLOT_BYTES,
+            reuseport: false,
+            enable_gso: false,
+            enable_gro: false,
+            allow_non_loopback: false,
+            nonce_state_file: None,
+        }
+    }
+}
+
+/// 外部数据报处理器返回动作（零堆分配，供 `nexus-relay` 在单端口上与加密会话无缝复用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalDatagramAction {
+    /// 非外部协议帧，交给加密会话 [`DataPlaneWorker::process_in_place`] 处理。
+    PassToSessionWorker,
+    /// 将当前收包缓冲切片 `frame[offset..offset + len]` 转发给 `dst`（直入批发送/GSO 路径，零堆分配）。
+    ForwardSlice {
+        dst: SocketAddr,
+        offset: usize,
+        len: usize,
+    },
+    /// 向 `dst` 发送小尺寸内联回复（如 3 字节 `OP_REGISTERED_ACK`，零堆分配）。
+    ReplyInline {
+        dst: SocketAddr,
+        buf: [u8; EXTERNAL_INLINE_REPLY_MAX],
+        len: usize,
+    },
+    /// 外部已处理完毕（例如 UDP -> TCP/TLS/WSS 跨协议桥接），无需 UDP 回发。
+    Consumed,
+    /// 丢弃报文（未认证 / 限速 / 非法报文）。
+    Drop,
+}
+
+/// 同步零分配数据报扩展钩子（在数据面 OS worker 线程上执行，禁止阻塞异步运行时）。
+pub trait ExternalDatagramHandler: Send + Sync + 'static {
+    fn handle_datagram(&self, src: SocketAddr, frame: &[u8]) -> ExternalDatagramAction;
+}
+
+/// 绑定在服务端精确 `local_addr` 上的轻量线程安全 UDP 发送句柄（供 `nexus-relay` 跨协议 Stream -> UDP 回写）。
+#[derive(Clone)]
+pub struct DataPlaneEgress {
+    socket: Arc<UdpSocket>,
+    allow_non_loopback: bool,
+    forwarded: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl DataPlaneEgress {
+    pub fn send_to(&self, payload: &[u8], dst: SocketAddr) -> io::Result<usize> {
+        if !self.allow_non_loopback && !dst.ip().is_loopback() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dataplane egress restricted to loopback",
+            ));
+        }
+        match self.socket.send_to(payload, dst) {
+            Ok(n) => {
+                self.forwarded.fetch_add(1, Ordering::Relaxed);
+                Ok(n)
+            }
+            Err(e) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}
 
 /// 数据面内核卸载能力快照（纯安全 Rust 探测，非 Linux 平台自动降级为 `false`）。
 ///
-/// 语义拆分（R411-R412 诚实化）：`*_supported` 是 `getsockopt` 探测到的内核能力，
-/// 仅代表内核开关存在；`*_enabled` 表示发送路径实际启用的卸载。GSO 批量发送
-/// （`UDP_SEGMENT`）尚未实现，故 `udp_gso_send_enabled` 恒为 `false`，
-/// 上层不得据 `udp_gso_supported` 假设发送已卸载。
+/// 语义区分：`*_supported` 为 `getsockopt` 探测到的内核能力；
+/// `*_enabled` 仅在配置开启、内核支持、套接字设置成功且运行期未触发回退时为 `true`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UdpOffloadCaps {
     /// 是否启用了 Linux `recvmmsg` / `sendmmsg` 批量收发路径。
     pub batch_mmsg: bool,
-    /// 内核套接字是否支持 `UDP_SEGMENT` (GSO)（仅探测结果，不代表发送路径已启用）。
+    /// 内核套接字是否支持 `UDP_SEGMENT` (GSO)（探测结果）。
     pub udp_gso_supported: bool,
-    /// 内核套接字是否支持 `UDP_GRO`（仅探测结果）。
+    /// 内核套接字是否支持 `UDP_GRO`（探测结果）。
     pub udp_gro_supported: bool,
-    /// GSO（`UDP_SEGMENT`）批量发送路径是否实际启用；当前未实现，恒为 `false`。
+    /// GSO（`UDP_SEGMENT`）批量发送路径当前是否实际生效（运行期回退后实时变为 `false`）。
     pub udp_gso_send_enabled: bool,
+    /// GRO（`UDP_GRO`）聚合接收路径当前是否已在全部 worker 套接字实际生效。
+    pub udp_gro_recv_enabled: bool,
     /// 是否为每个 worker 启用了 `SO_REUSEPORT` 独立接收队列。
     pub reuseport_enabled: bool,
 }
@@ -57,6 +178,105 @@ fn probe_kernel_gso_gro(sock: &UdpSocket) -> (bool, bool) {
 #[cfg(not(target_os = "linux"))]
 fn probe_kernel_gso_gro(_sock: &UdpSocket) -> (bool, bool) {
     (false, false)
+}
+
+#[cfg(target_os = "linux")]
+fn configure_udp_gro_sockets(sockets: &[UdpSocket], enable: bool) -> bool {
+    use nix::sys::socket::{setsockopt, sockopt};
+    if !enable {
+        return false;
+    }
+    let mut enabled_count = 0usize;
+    for sock in sockets {
+        if setsockopt(sock, sockopt::UdpGroSegment, &true).is_ok() {
+            enabled_count += 1;
+        } else {
+            for s in &sockets[..enabled_count] {
+                let _ = setsockopt(s, sockopt::UdpGroSegment, &false);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_udp_gro_sockets(_sockets: &[UdpSocket], _enable: bool) -> bool {
+    false
+}
+
+/// 跨平台纯函数：规划单个 `UDP_SEGMENT` GSO 发送批次，严格维持每目的 peer FIFO 顺序。
+///
+/// 返回 `Some((run_count, seg_len, total_bytes))`，并将本批次下标写入 `out_indices[..run_count]`。
+pub(crate) fn plan_gso_run<P: PartialEq>(
+    peers: &[P],
+    lens: &[usize],
+    consumed: &mut [bool],
+    out_indices: &mut [usize],
+) -> Option<(usize, usize, usize)> {
+    let n = peers.len().min(lens.len()).min(consumed.len());
+    let start = (0..n).find(|&i| !consumed[i])?;
+    let peer = &peers[start];
+    let seg_len = lens[start];
+    consumed[start] = true;
+    out_indices[0] = start;
+    let mut run_count = 1usize;
+    let mut total_bytes = seg_len;
+
+    if seg_len == 0 || seg_len > u16::MAX as usize || seg_len > UDP_GSO_MAX_PAYLOAD_BYTES {
+        return Some((run_count, seg_len, total_bytes));
+    }
+
+    let max_segs = UDP_GSO_MAX_SEGMENTS.min(out_indices.len());
+    for j in (start + 1)..n {
+        if consumed[j] || peers[j] != *peer {
+            continue;
+        }
+        let next_len = lens[j];
+        if next_len == 0
+            || run_count >= max_segs
+            || total_bytes.saturating_add(next_len) > UDP_GSO_MAX_PAYLOAD_BYTES
+        {
+            break;
+        }
+        if next_len == seg_len {
+            consumed[j] = true;
+            out_indices[run_count] = j;
+            run_count += 1;
+            total_bytes += next_len;
+        } else if next_len < seg_len {
+            // Linux UDP_SEGMENT 允许最后一帧作为更短的 tail 分段，但之后必须终止本批次。
+            consumed[j] = true;
+            out_indices[run_count] = j;
+            run_count += 1;
+            total_bytes += next_len;
+            break;
+        } else {
+            // 后续帧大于首帧：为严格保持该 peer 的 FIFO 顺序，立即终止本批次。
+            break;
+        }
+    }
+
+    Some((run_count, seg_len, total_bytes))
+}
+
+/// 跨平台纯函数：按 `UDP_GRO` 分段尺寸切分接收缓冲区间（无 GRO 或分段不合法时整体返回 1 段）。
+#[inline]
+pub(crate) fn next_gro_segment(
+    total_bytes: usize,
+    gro_seg_size: Option<usize>,
+    cursor: &mut usize,
+) -> Option<(usize, usize)> {
+    if *cursor >= total_bytes {
+        return None;
+    }
+    let start = *cursor;
+    let end = match gro_seg_size {
+        Some(seg) if seg > 0 && seg < total_bytes => start.saturating_add(seg).min(total_bytes),
+        _ => total_bytes,
+    };
+    *cursor = end;
+    Some((start, end))
 }
 
 fn active_bound_addrs() -> &'static Mutex<HashSet<SocketAddr>> {
@@ -91,22 +311,71 @@ impl Drop for AddrReservation {
 }
 
 /// 单个 UDP 数据面统计快照。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UdpServerStats {
     pub forwarded: u64,
     pub local_delivered: u64,
     pub dropped: u64,
+    pub gso_tx_batches: u64,
+    pub gso_tx_packets: u64,
+    pub gso_fallbacks: u64,
+    pub gro_rx_batches: u64,
+    pub gro_rx_packets: u64,
+}
+
+#[derive(Default)]
+struct SharedCounters {
+    forwarded: Arc<AtomicU64>,
+    local_delivered: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    gso_tx_batches: Arc<AtomicU64>,
+    gso_tx_packets: Arc<AtomicU64>,
+    gso_fallbacks: Arc<AtomicU64>,
+    gro_rx_batches: Arc<AtomicU64>,
+    gro_rx_packets: Arc<AtomicU64>,
+}
+
+impl SharedCounters {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn clone_arcs(&self) -> Self {
+        Self {
+            forwarded: Arc::clone(&self.forwarded),
+            local_delivered: Arc::clone(&self.local_delivered),
+            dropped: Arc::clone(&self.dropped),
+            gso_tx_batches: Arc::clone(&self.gso_tx_batches),
+            gso_tx_packets: Arc::clone(&self.gso_tx_packets),
+            gso_fallbacks: Arc::clone(&self.gso_fallbacks),
+            gro_rx_batches: Arc::clone(&self.gro_rx_batches),
+            gro_rx_packets: Arc::clone(&self.gro_rx_packets),
+        }
+    }
+
+    fn snapshot(&self) -> UdpServerStats {
+        UdpServerStats {
+            forwarded: self.forwarded.load(Ordering::Relaxed),
+            local_delivered: self.local_delivered.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            gso_tx_batches: self.gso_tx_batches.load(Ordering::Relaxed),
+            gso_tx_packets: self.gso_tx_packets.load(Ordering::Relaxed),
+            gso_fallbacks: self.gso_fallbacks.load(Ordering::Relaxed),
+            gro_rx_batches: self.gro_rx_batches.load(Ordering::Relaxed),
+            gro_rx_packets: self.gro_rx_packets.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// 多线程 UDP 转发服务器。
 pub struct DataPlaneUdpServer {
     local_addr: SocketAddr,
-    offload_caps: UdpOffloadCaps,
+    base_caps: UdpOffloadCaps,
+    gso_runtime_active: Arc<AtomicBool>,
     worker_count: usize,
     stop: Arc<AtomicBool>,
-    forwarded: Arc<AtomicU64>,
-    local_delivered: Arc<AtomicU64>,
-    dropped: Arc<AtomicU64>,
+    counters: SharedCounters,
+    egress: DataPlaneEgress,
     handles: Vec<JoinHandle<()>>,
     _reservation: Option<AddrReservation>,
 }
@@ -190,140 +459,668 @@ where
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn run_worker_loop(
-    sock: UdpSocket,
-    mut pool: SlabPool,
-    mut worker: DataPlaneWorker,
-    stop_flag: Arc<AtomicBool>,
-    fwd: Arc<AtomicU64>,
-    loc: Arc<AtomicU64>,
-    drp: Arc<AtomicU64>,
-) {
+mod linux_loop {
+    use super::*;
     use std::io::{IoSlice, IoSliceMut};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, RawFd};
 
     use nix::errno::Errno;
-    use nix::sys::socket::{recvmmsg, sendmmsg, MsgFlags, MultiHeaders, SockaddrStorage};
+    use nix::sys::socket::{
+        recvmmsg, recvmsg, sendmmsg, ControlMessage, ControlMessageOwned, MsgFlags, MultiHeaders,
+        SockaddrStorage,
+    };
 
-    let fd = sock.as_raw_fd();
-    let batch = UDP_BATCH_SIZE.min(pool.capacity()).max(1);
-    let mut rx_headers = MultiHeaders::<SockaddrStorage>::preallocate(batch, None);
-    let mut tx_headers = MultiHeaders::<SockaddrStorage>::preallocate(batch, None);
-    let mut rx_lens = [0usize; UDP_BATCH_SIZE];
-    let mut tx_slots = [0usize; UDP_BATCH_SIZE];
-    let mut tx_lens = [0usize; UDP_BATCH_SIZE];
-    let mut tx_addrs: [Option<SockaddrStorage>; UDP_BATCH_SIZE] = [None; UDP_BATCH_SIZE];
+    #[inline]
+    fn sockaddr_to_std(ss: &SockaddrStorage) -> Option<SocketAddr> {
+        ss.as_sockaddr_in()
+            .map(|v4| SocketAddr::from(*v4))
+            .or_else(|| ss.as_sockaddr_in6().map(|v6| SocketAddr::from(*v6)))
+    }
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        let received = {
-            let mut slot_iter = pool.chunks_mut(batch);
-            let mut iovs: [[IoSliceMut<'_>; 1]; UDP_BATCH_SIZE] =
-                std::array::from_fn(|_| [IoSliceMut::new(slot_iter.next().unwrap_or(&mut []))]);
-            match recvmmsg(
+    #[inline]
+    fn is_gso_fallback_errno(err: Errno) -> bool {
+        matches!(
+            err,
+            Errno::EIO | Errno::EINVAL | Errno::EMSGSIZE | Errno::ENOPROTOOPT | Errno::EOPNOTSUPP
+        )
+    }
+
+    struct TxBatch<'a> {
+        slots: &'a [usize; WORKER_MAX_TX_QUEUE],
+        offsets: &'a [usize; WORKER_MAX_TX_QUEUE],
+        lens: &'a [usize; WORKER_MAX_TX_QUEUE],
+        addrs: &'a [Option<SockaddrStorage>; WORKER_MAX_TX_QUEUE],
+        count: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_tx_batch_with_sender<G, P>(
+        pool: &SlabPool,
+        batch: &TxBatch<'_>,
+        gso_tx_buf: &mut [u8],
+        gso_active: &mut bool,
+        gso_runtime_active: &AtomicBool,
+        counters: &SharedCounters,
+        drop_count: &mut u64,
+        mut send_gso: G,
+        mut send_plain: P,
+    ) where
+        G: FnMut(&[u8], SockaddrStorage, u16) -> Result<usize, Errno>,
+        P: FnMut(&[usize], &SlabPool, &TxBatch<'_>) -> (u64, u64),
+    {
+        if batch.count == 0 {
+            return;
+        }
+        let mut plain_indices = [0usize; WORKER_MAX_TX_QUEUE];
+        let mut plain_count = 0usize;
+
+        if *gso_active && batch.count >= 2 {
+            let mut consumed = [false; WORKER_MAX_TX_QUEUE];
+            let mut run_indices = [0usize; WORKER_MAX_TX_QUEUE];
+            while let Some((run_count, seg_len, total_bytes)) = plan_gso_run(
+                &batch.addrs[..batch.count],
+                &batch.lens[..batch.count],
+                &mut consumed[..batch.count],
+                &mut run_indices,
+            ) {
+                if run_count >= 2 && *gso_active && total_bytes <= gso_tx_buf.len() {
+                    let mut pos = 0usize;
+                    for &idx in &run_indices[..run_count] {
+                        let start = batch.offsets[idx];
+                        let len = batch.lens[idx];
+                        let slice = &pool.slot(batch.slots[idx])[start..start + len];
+                        gso_tx_buf[pos..pos + len].copy_from_slice(slice);
+                        pos += len;
+                    }
+                    let dst = batch.addrs[run_indices[0]].expect("tx_addr present");
+                    match send_gso(&gso_tx_buf[..pos], dst, seg_len as u16) {
+                        Ok(sent) if sent >= 1 => {
+                            counters
+                                .forwarded
+                                .fetch_add(run_count as u64, Ordering::Relaxed);
+                            counters.gso_tx_batches.fetch_add(1, Ordering::Relaxed);
+                            counters
+                                .gso_tx_packets
+                                .fetch_add(run_count as u64, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(e) if is_gso_fallback_errno(e) => {
+                            // 内核/网卡拒绝 UDP_SEGMENT：立即永久降级为普通 sendmmsg，
+                            // 并将本批全部报文转入 plain_indices 保证零丢包！
+                            *gso_active = false;
+                            gso_runtime_active.store(false, Ordering::Relaxed);
+                            counters.gso_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(Errno::EINTR) => {}
+                        Err(_) | Ok(_) => {}
+                    }
+                }
+                for &idx in &run_indices[..run_count] {
+                    plain_indices[plain_count] = idx;
+                    plain_count += 1;
+                }
+            }
+        } else {
+            for (i, slot) in plain_indices.iter_mut().enumerate().take(batch.count) {
+                *slot = i;
+            }
+            plain_count = batch.count;
+        }
+
+        if plain_count > 0 {
+            let (sent_ok, sent_drop) = send_plain(&plain_indices[..plain_count], pool, batch);
+            if sent_ok > 0 {
+                counters.forwarded.fetch_add(sent_ok, Ordering::Relaxed);
+            }
+            *drop_count += sent_drop;
+        }
+    }
+
+    fn flush_plain_indices_mmsg(
+        fd: RawFd,
+        tx_headers: &mut MultiHeaders<SockaddrStorage>,
+        indices: &[usize],
+        pool: &SlabPool,
+        batch: &TxBatch<'_>,
+    ) -> (u64, u64) {
+        let mut sent_total = 0u64;
+        let mut drop_total = 0u64;
+        let mut offset = 0usize;
+        let mut chunk_addrs: [Option<SockaddrStorage>; WORKER_MAX_TX_QUEUE] =
+            [None; WORKER_MAX_TX_QUEUE];
+
+        while offset < indices.len() {
+            let rem = indices.len() - offset;
+            for i in 0..rem {
+                chunk_addrs[i] = batch.addrs[indices[offset + i]];
+            }
+            let slices: [[IoSlice<'_>; 1]; WORKER_MAX_TX_QUEUE] = std::array::from_fn(|i| {
+                if i < rem {
+                    let idx = indices[offset + i];
+                    let start = batch.offsets[idx];
+                    let len = batch.lens[idx];
+                    [IoSlice::new(
+                        &pool.slot(batch.slots[idx])[start..start + len],
+                    )]
+                } else {
+                    [IoSlice::new(&[])]
+                }
+            });
+            match sendmmsg(
                 fd,
-                &mut rx_headers,
-                &mut iovs[..batch],
-                MsgFlags::MSG_WAITFORONE,
-                None,
+                tx_headers,
+                &slices[..rem],
+                &chunk_addrs[..rem],
+                [],
+                MsgFlags::empty(),
             ) {
                 Ok(results) => {
-                    let mut n_rx = 0usize;
-                    for res in results {
-                        if n_rx < batch {
-                            rx_lens[n_rx] = res.bytes;
-                            n_rx += 1;
-                        }
+                    let sent = results.count();
+                    if sent == 0 {
+                        drop_total += rem as u64;
+                        break;
                     }
-                    n_rx
+                    sent_total += sent as u64;
+                    offset += sent;
                 }
-                Err(Errno::EAGAIN | Errno::EINTR) => continue,
+                Err(Errno::EINTR) => continue,
                 Err(_) => {
-                    drp.fetch_add(1, Ordering::Relaxed);
-                    continue;
+                    drop_total += rem as u64;
+                    break;
                 }
             }
-        };
-
-        if received == 0 {
-            continue;
         }
+        (sent_total, drop_total)
+    }
 
-        let mut tx_count = 0usize;
-        let mut local_count = 0u64;
-        let mut drop_count = 0u64;
-        for (slot_idx, &n) in rx_lens.iter().enumerate().take(received) {
-            let buf = pool.slot_mut(slot_idx);
-            match worker.process_in_place(buf, n) {
-                ForwardResult::Forwarded {
-                    next_session,
-                    frame_len,
-                } => {
-                    if let Some(dst) = worker.peer_addr(&next_session) {
-                        if dst.ip().is_loopback() {
-                            tx_slots[tx_count] = slot_idx;
-                            tx_lens[tx_count] = frame_len;
-                            tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
-                            tx_count += 1;
-                        } else {
+    /// 零堆分配 GSO 超级报文发送（通过预分配 1 槽 `MultiHeaders` 的 `sendmmsg`，规避 `nix::sendmsg` 每次分配 `cmsg_buffer`）。
+    fn send_gso_zero_alloc(
+        fd: RawFd,
+        gso_tx_headers: &mut MultiHeaders<SockaddrStorage>,
+        payload: &[u8],
+        dst: SockaddrStorage,
+        seg_size: u16,
+    ) -> Result<usize, Errno> {
+        let iovs = [[IoSlice::new(payload)]];
+        let addrs = [Some(dst)];
+        let cmsgs = [ControlMessage::UdpGsoSegments(&seg_size)];
+        sendmmsg(fd, gso_tx_headers, &iovs, addrs, cmsgs, MsgFlags::empty()).map(|res| res.count())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_worker_loop(
+        sock: UdpSocket,
+        mut pool: SlabPool,
+        mut worker: DataPlaneWorker,
+        external_handler: Option<Arc<dyn ExternalDatagramHandler>>,
+        allow_non_loopback: bool,
+        gro_enabled: bool,
+        gso_runtime_active: Arc<AtomicBool>,
+        stop_flag: Arc<AtomicBool>,
+        counters: SharedCounters,
+    ) {
+        let fd = sock.as_raw_fd();
+        let batch = UDP_BATCH_SIZE.min(pool.capacity()).max(1);
+        let mut rx_headers = MultiHeaders::<SockaddrStorage>::preallocate(batch, None);
+        let mut tx_headers =
+            MultiHeaders::<SockaddrStorage>::preallocate(WORKER_MAX_TX_QUEUE, None);
+        // 关键零堆分配不变量：gso_tx_headers 独立预分配 1 槽 + cmsg_space!(u16)，
+        // 永不与普通 tx_headers 混用。
+        let mut gso_tx_headers =
+            MultiHeaders::<SockaddrStorage>::preallocate(1, Some(nix::cmsg_space!(u16)));
+        let mut gso_tx_buf = vec![0u8; 65_536].into_boxed_slice();
+        let mut gro_rx_buf = vec![0u8; GRO_RX_BUF_BYTES].into_boxed_slice();
+        let mut gro_cmsg_buf = nix::cmsg_space!(i32);
+
+        let mut rx_lens = [0usize; UDP_BATCH_SIZE];
+        let mut rx_srcs: [Option<SocketAddr>; UDP_BATCH_SIZE] = [None; UDP_BATCH_SIZE];
+        let mut tx_slots = [0usize; WORKER_MAX_TX_QUEUE];
+        let mut tx_offsets = [0usize; WORKER_MAX_TX_QUEUE];
+        let mut tx_lens = [0usize; WORKER_MAX_TX_QUEUE];
+        let mut tx_addrs: [Option<SockaddrStorage>; WORKER_MAX_TX_QUEUE] =
+            [None; WORKER_MAX_TX_QUEUE];
+
+        let mut gso_active = gso_runtime_active.load(Ordering::Relaxed);
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            let mut tx_count = 0usize;
+            let mut local_count = 0u64;
+            let mut drop_count = 0u64;
+
+            if gro_enabled {
+                // 使用 `recvmsg`（而非 `recvmmsg`）接收 GRO 报文，避免 nix `recvmmsg` 在非 GRO 帧后
+                // 未重置 `msg_controllen` 导致后续 GRO 控制消息被截断的缺陷，同时保持 0 堆分配。
+                let mut first_was_coalesced = false;
+                let mut drained_packets = 0usize;
+
+                loop {
+                    let flags = if drained_packets == 0 {
+                        MsgFlags::empty()
+                    } else {
+                        MsgFlags::MSG_DONTWAIT
+                    };
+                    let (total_bytes, src_addr, gro_seg_size) = {
+                        let mut iov = [IoSliceMut::new(&mut gro_rx_buf[..])];
+                        match recvmsg::<SockaddrStorage>(
+                            fd,
+                            &mut iov,
+                            Some(&mut gro_cmsg_buf),
+                            flags,
+                        ) {
+                            Ok(msg) => {
+                                let src = msg.address.and_then(|a| sockaddr_to_std(&a));
+                                let mut seg_sz: Option<usize> = None;
+                                if let Ok(cmsgs) = msg.cmsgs() {
+                                    for cmsg in cmsgs {
+                                        if let ControlMessageOwned::UdpGroSegments(sz) = cmsg {
+                                            if sz > 0 {
+                                                seg_sz = Some(sz as usize);
+                                            }
+                                        }
+                                    }
+                                }
+                                (msg.bytes, src, seg_sz)
+                            }
+                            Err(Errno::EAGAIN | Errno::EINTR) => break,
+                            Err(_) => {
+                                drop_count += 1;
+                                break;
+                            }
+                        }
+                    };
+
+                    if total_bytes == 0 {
+                        break;
+                    }
+
+                    let coalesced = gro_seg_size.is_some_and(|s| s > 0 && s < total_bytes);
+                    if coalesced {
+                        counters.gro_rx_batches.fetch_add(1, Ordering::Relaxed);
+                        if drained_packets == 0 {
+                            first_was_coalesced = true;
+                        }
+                    }
+
+                    let mut cursor = 0usize;
+                    while let Some((start, end)) =
+                        next_gro_segment(total_bytes, gro_seg_size, &mut cursor)
+                    {
+                        if coalesced {
+                            counters.gro_rx_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                        drained_packets += 1;
+                        let seg_len = end - start;
+
+                        if !allow_non_loopback && src_addr.is_some_and(|a| !a.ip().is_loopback()) {
                             drop_count += 1;
+                            continue;
                         }
-                    } else {
-                        drop_count += 1;
-                    }
-                }
-                ForwardResult::LocalDeliver { .. } => {
-                    local_count += 1;
-                }
-                ForwardResult::Dropped(_) => {
-                    drop_count += 1;
-                }
-            }
-        }
 
-        if tx_count > 0 {
-            let mut offset = 0usize;
-            while offset < tx_count {
-                let rem = tx_count - offset;
-                let slices: [[IoSlice<'_>; 1]; UDP_BATCH_SIZE] = std::array::from_fn(|i| {
-                    if i < rem {
-                        let idx = offset + i;
-                        [IoSlice::new(&pool.slot(tx_slots[idx])[..tx_lens[idx]])]
-                    } else {
-                        [IoSlice::new(&[])]
-                    }
-                });
-                match sendmmsg(
-                    fd,
-                    &mut tx_headers,
-                    &slices[..rem],
-                    &tx_addrs[offset..tx_count],
-                    [],
-                    MsgFlags::empty(),
-                ) {
-                    Ok(results) => {
-                        let sent = results.count();
-                        if sent == 0 {
-                            drop_count += (tx_count - offset) as u64;
-                            break;
+                        let mut pass_to_session = true;
+                        if let (Some(handler), Some(src)) = (&external_handler, src_addr) {
+                            match handler.handle_datagram(src, &gro_rx_buf[start..end]) {
+                                ExternalDatagramAction::PassToSessionWorker => {}
+                                ExternalDatagramAction::ForwardSlice { dst, offset, len } => {
+                                    pass_to_session = false;
+                                    if (allow_non_loopback || dst.ip().is_loopback())
+                                        && offset.saturating_add(len) <= seg_len
+                                    {
+                                        if len <= pool.slot_bytes() {
+                                            let slot_idx = tx_count;
+                                            pool.slot_mut(slot_idx)[..len].copy_from_slice(
+                                                &gro_rx_buf[start + offset..start + offset + len],
+                                            );
+                                            tx_slots[tx_count] = slot_idx;
+                                            tx_offsets[tx_count] = 0;
+                                            tx_lens[tx_count] = len;
+                                            tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
+                                            tx_count += 1;
+                                        } else if sock
+                                            .send_to(
+                                                &gro_rx_buf[start + offset..start + offset + len],
+                                                dst,
+                                            )
+                                            .is_ok()
+                                        {
+                                            counters.forwarded.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            drop_count += 1;
+                                        }
+                                    } else {
+                                        drop_count += 1;
+                                    }
+                                }
+                                ExternalDatagramAction::ReplyInline { dst, buf, len } => {
+                                    pass_to_session = false;
+                                    let len = len.min(EXTERNAL_INLINE_REPLY_MAX);
+                                    if (allow_non_loopback || dst.ip().is_loopback()) && len > 0 {
+                                        let slot_idx = tx_count;
+                                        pool.slot_mut(slot_idx)[..len].copy_from_slice(&buf[..len]);
+                                        tx_slots[tx_count] = slot_idx;
+                                        tx_offsets[tx_count] = 0;
+                                        tx_lens[tx_count] = len;
+                                        tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
+                                        tx_count += 1;
+                                    } else {
+                                        drop_count += 1;
+                                    }
+                                }
+                                ExternalDatagramAction::Consumed => {
+                                    pass_to_session = false;
+                                }
+                                ExternalDatagramAction::Drop => {
+                                    pass_to_session = false;
+                                    drop_count += 1;
+                                }
+                            }
                         }
-                        fwd.fetch_add(sent as u64, Ordering::Relaxed);
-                        offset += sent;
+
+                        if pass_to_session {
+                            match worker.process_in_place(&mut gro_rx_buf[start..end], seg_len) {
+                                ForwardResult::Forwarded {
+                                    next_session,
+                                    frame_len,
+                                } => {
+                                    if let Some(dst) = worker.peer_addr(&next_session) {
+                                        if allow_non_loopback || dst.ip().is_loopback() {
+                                            if frame_len <= pool.slot_bytes() {
+                                                let slot_idx = tx_count;
+                                                pool.slot_mut(slot_idx)[..frame_len]
+                                                    .copy_from_slice(
+                                                        &gro_rx_buf[start..start + frame_len],
+                                                    );
+                                                tx_slots[tx_count] = slot_idx;
+                                                tx_offsets[tx_count] = 0;
+                                                tx_lens[tx_count] = frame_len;
+                                                tx_addrs[tx_count] =
+                                                    Some(SockaddrStorage::from(dst));
+                                                tx_count += 1;
+                                            } else if sock
+                                                .send_to(&gro_rx_buf[start..start + frame_len], dst)
+                                                .is_ok()
+                                            {
+                                                counters.forwarded.fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                                drop_count += 1;
+                                            }
+                                        } else {
+                                            drop_count += 1;
+                                        }
+                                    } else {
+                                        drop_count += 1;
+                                    }
+                                }
+                                ForwardResult::LocalDeliver { .. } => {
+                                    local_count += 1;
+                                }
+                                ForwardResult::Dropped(_) => {
+                                    drop_count += 1;
+                                }
+                            }
+                        }
+
+                        if tx_count == WORKER_MAX_TX_QUEUE {
+                            let tx_batch = TxBatch {
+                                slots: &tx_slots,
+                                offsets: &tx_offsets,
+                                lens: &tx_lens,
+                                addrs: &tx_addrs,
+                                count: tx_count,
+                            };
+                            flush_tx_batch_with_sender(
+                                &pool,
+                                &tx_batch,
+                                &mut gso_tx_buf,
+                                &mut gso_active,
+                                &gso_runtime_active,
+                                &counters,
+                                &mut drop_count,
+                                |payload, dst, seg_size| {
+                                    send_gso_zero_alloc(
+                                        fd,
+                                        &mut gso_tx_headers,
+                                        payload,
+                                        dst,
+                                        seg_size,
+                                    )
+                                },
+                                |indices, p, b| {
+                                    flush_plain_indices_mmsg(fd, &mut tx_headers, indices, p, b)
+                                },
+                            );
+                            tx_count = 0;
+                        }
                     }
-                    Err(Errno::EINTR) => continue,
-                    Err(_) => {
-                        drop_count += (tx_count - offset) as u64;
+
+                    // 已经收到 GRO 超级帧或达到单轮批处理上限时立即刷出发送队列。
+                    if first_was_coalesced || drained_packets >= UDP_BATCH_SIZE {
                         break;
                     }
                 }
+            } else {
+                let received = {
+                    let mut slot_iter = pool.chunks_mut(batch);
+                    let mut iovs: [[IoSliceMut<'_>; 1]; UDP_BATCH_SIZE] =
+                        std::array::from_fn(|_| {
+                            [IoSliceMut::new(slot_iter.next().unwrap_or(&mut []))]
+                        });
+                    match recvmmsg(
+                        fd,
+                        &mut rx_headers,
+                        &mut iovs[..batch],
+                        MsgFlags::MSG_WAITFORONE,
+                        None,
+                    ) {
+                        Ok(results) => {
+                            let mut n_rx = 0usize;
+                            for res in results {
+                                if n_rx < batch {
+                                    rx_lens[n_rx] = res.bytes;
+                                    rx_srcs[n_rx] = res.address.and_then(|a| sockaddr_to_std(&a));
+                                    n_rx += 1;
+                                }
+                            }
+                            n_rx
+                        }
+                        Err(Errno::EAGAIN | Errno::EINTR) => continue,
+                        Err(_) => {
+                            counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                };
+
+                if received == 0 {
+                    continue;
+                }
+
+                for slot_idx in 0..received {
+                    let n = rx_lens[slot_idx];
+                    let src_addr = rx_srcs[slot_idx];
+                    if !allow_non_loopback && src_addr.is_some_and(|a| !a.ip().is_loopback()) {
+                        drop_count += 1;
+                        continue;
+                    }
+
+                    let buf = pool.slot_mut(slot_idx);
+                    let mut pass_to_session = true;
+                    if let (Some(handler), Some(src)) = (&external_handler, src_addr) {
+                        match handler.handle_datagram(src, &buf[..n]) {
+                            ExternalDatagramAction::PassToSessionWorker => {}
+                            ExternalDatagramAction::ForwardSlice { dst, offset, len } => {
+                                pass_to_session = false;
+                                if (allow_non_loopback || dst.ip().is_loopback())
+                                    && offset.saturating_add(len) <= n
+                                {
+                                    tx_slots[tx_count] = slot_idx;
+                                    tx_offsets[tx_count] = offset;
+                                    tx_lens[tx_count] = len;
+                                    tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
+                                    tx_count += 1;
+                                } else {
+                                    drop_count += 1;
+                                }
+                            }
+                            ExternalDatagramAction::ReplyInline {
+                                dst,
+                                buf: reply_buf,
+                                len,
+                            } => {
+                                pass_to_session = false;
+                                let len = len.min(EXTERNAL_INLINE_REPLY_MAX);
+                                if (allow_non_loopback || dst.ip().is_loopback())
+                                    && len > 0
+                                    && len <= buf.len()
+                                {
+                                    buf[..len].copy_from_slice(&reply_buf[..len]);
+                                    tx_slots[tx_count] = slot_idx;
+                                    tx_offsets[tx_count] = 0;
+                                    tx_lens[tx_count] = len;
+                                    tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
+                                    tx_count += 1;
+                                } else {
+                                    drop_count += 1;
+                                }
+                            }
+                            ExternalDatagramAction::Consumed => {
+                                pass_to_session = false;
+                            }
+                            ExternalDatagramAction::Drop => {
+                                pass_to_session = false;
+                                drop_count += 1;
+                            }
+                        }
+                    }
+
+                    if pass_to_session {
+                        match worker.process_in_place(buf, n) {
+                            ForwardResult::Forwarded {
+                                next_session,
+                                frame_len,
+                            } => {
+                                if let Some(dst) = worker.peer_addr(&next_session) {
+                                    if allow_non_loopback || dst.ip().is_loopback() {
+                                        tx_slots[tx_count] = slot_idx;
+                                        tx_offsets[tx_count] = 0;
+                                        tx_lens[tx_count] = frame_len;
+                                        tx_addrs[tx_count] = Some(SockaddrStorage::from(dst));
+                                        tx_count += 1;
+                                    } else {
+                                        drop_count += 1;
+                                    }
+                                } else {
+                                    drop_count += 1;
+                                }
+                            }
+                            ForwardResult::LocalDeliver { .. } => {
+                                local_count += 1;
+                            }
+                            ForwardResult::Dropped(_) => {
+                                drop_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if tx_count > 0 {
+                let tx_batch = TxBatch {
+                    slots: &tx_slots,
+                    offsets: &tx_offsets,
+                    lens: &tx_lens,
+                    addrs: &tx_addrs,
+                    count: tx_count,
+                };
+                flush_tx_batch_with_sender(
+                    &pool,
+                    &tx_batch,
+                    &mut gso_tx_buf,
+                    &mut gso_active,
+                    &gso_runtime_active,
+                    &counters,
+                    &mut drop_count,
+                    |payload, dst, seg_size| {
+                        send_gso_zero_alloc(fd, &mut gso_tx_headers, payload, dst, seg_size)
+                    },
+                    |indices, p, b| flush_plain_indices_mmsg(fd, &mut tx_headers, indices, p, b),
+                );
+            }
+
+            if local_count > 0 {
+                counters
+                    .local_delivered
+                    .fetch_add(local_count, Ordering::Relaxed);
+            }
+            if drop_count > 0 {
+                counters.dropped.fetch_add(drop_count, Ordering::Relaxed);
             }
         }
+    }
 
-        if local_count > 0 {
-            loc.fetch_add(local_count, Ordering::Relaxed);
-        }
-        if drop_count > 0 {
-            drp.fetch_add(drop_count, Ordering::Relaxed);
+    #[cfg(test)]
+    mod gso_fallback_tests {
+        use super::*;
+
+        #[test]
+        fn gso_eio_fallback_disables_gso_and_delivers_all_packets_via_plain_sendmmsg() {
+            let mut pool = SlabPool::new(8, 256);
+            let dst: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+            let dst_ss = SockaddrStorage::from(dst);
+            let mut tx_slots = [0usize; WORKER_MAX_TX_QUEUE];
+            let tx_offsets = [0usize; WORKER_MAX_TX_QUEUE];
+            let mut tx_lens = [0usize; WORKER_MAX_TX_QUEUE];
+            let mut tx_addrs: [Option<SockaddrStorage>; WORKER_MAX_TX_QUEUE] =
+                [None; WORKER_MAX_TX_QUEUE];
+
+            for i in 0..4 {
+                pool.slot_mut(i)[..64].fill((i + 1) as u8);
+                tx_slots[i] = i;
+                tx_lens[i] = 64;
+                tx_addrs[i] = Some(dst_ss);
+            }
+            let batch = TxBatch {
+                slots: &tx_slots,
+                offsets: &tx_offsets,
+                lens: &tx_lens,
+                addrs: &tx_addrs,
+                count: 4,
+            };
+            let mut gso_buf = vec![0u8; 4096];
+            let mut gso_active = true;
+            let gso_runtime = AtomicBool::new(true);
+            let counters = SharedCounters::new();
+            let mut drop_count = 0u64;
+            let mut plain_received = Vec::new();
+
+            flush_tx_batch_with_sender(
+                &pool,
+                &batch,
+                &mut gso_buf,
+                &mut gso_active,
+                &gso_runtime,
+                &counters,
+                &mut drop_count,
+                |_payload, _dst, _seg| Err(Errno::EIO),
+                |indices, p, b| {
+                    for &idx in indices {
+                        let start = b.offsets[idx];
+                        let len = b.lens[idx];
+                        plain_received.push(p.slot(b.slots[idx])[start..start + len].to_vec());
+                    }
+                    (indices.len() as u64, 0)
+                },
+            );
+
+            assert!(!gso_active);
+            assert!(!gso_runtime.load(Ordering::Relaxed));
+            assert_eq!(drop_count, 0);
+            assert_eq!(plain_received.len(), 4);
+            assert_eq!(plain_received[0], vec![1u8; 64]);
+            assert_eq!(plain_received[3], vec![4u8; 64]);
+            let st = counters.snapshot();
+            assert_eq!(st.gso_fallbacks, 1);
+            assert_eq!(st.gso_tx_batches, 0);
+            assert_eq!(st.forwarded, 4);
         }
     }
 }
@@ -334,10 +1131,12 @@ fn run_worker_loop(
     sock: UdpSocket,
     mut pool: SlabPool,
     mut worker: DataPlaneWorker,
+    external_handler: Option<Arc<dyn ExternalDatagramHandler>>,
+    allow_non_loopback: bool,
+    _gro_enabled: bool,
+    _gso_runtime_active: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    fwd: Arc<AtomicU64>,
-    loc: Arc<AtomicU64>,
-    drp: Arc<AtomicU64>,
+    counters: SharedCounters,
 ) {
     let Some(slot) = pool.acquire() else {
         return;
@@ -345,28 +1144,78 @@ fn run_worker_loop(
     let buf = pool.slot_mut(slot);
     while !stop_flag.load(Ordering::Relaxed) {
         match sock.recv_from(buf) {
-            Ok((n, _peer)) => match worker.process_in_place(buf, n) {
-                ForwardResult::Forwarded {
-                    next_session,
-                    frame_len,
-                } => {
-                    if let Some(dst) = worker.peer_addr(&next_session) {
-                        if dst.ip().is_loopback() && sock.send_to(&buf[..frame_len], dst).is_ok() {
-                            fwd.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            drp.fetch_add(1, Ordering::Relaxed);
+            Ok((n, src)) => {
+                if !allow_non_loopback && !src.ip().is_loopback() {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let mut pass_to_session = true;
+                if let Some(ref handler) = external_handler {
+                    match handler.handle_datagram(src, &buf[..n]) {
+                        ExternalDatagramAction::PassToSessionWorker => {}
+                        ExternalDatagramAction::ForwardSlice { dst, offset, len } => {
+                            pass_to_session = false;
+                            if (allow_non_loopback || dst.ip().is_loopback())
+                                && offset.saturating_add(len) <= n
+                                && sock.send_to(&buf[offset..offset + len], dst).is_ok()
+                            {
+                                counters.forwarded.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
-                    } else {
-                        drp.fetch_add(1, Ordering::Relaxed);
+                        ExternalDatagramAction::ReplyInline {
+                            dst,
+                            buf: reply,
+                            len,
+                        } => {
+                            pass_to_session = false;
+                            let len = len.min(EXTERNAL_INLINE_REPLY_MAX);
+                            if (allow_non_loopback || dst.ip().is_loopback())
+                                && len > 0
+                                && sock.send_to(&reply[..len], dst).is_ok()
+                            {
+                                counters.forwarded.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        ExternalDatagramAction::Consumed => {
+                            pass_to_session = false;
+                        }
+                        ExternalDatagramAction::Drop => {
+                            pass_to_session = false;
+                            counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-                ForwardResult::LocalDeliver { .. } => {
-                    loc.fetch_add(1, Ordering::Relaxed);
+                if pass_to_session {
+                    match worker.process_in_place(buf, n) {
+                        ForwardResult::Forwarded {
+                            next_session,
+                            frame_len,
+                        } => {
+                            if let Some(dst) = worker.peer_addr(&next_session) {
+                                if (allow_non_loopback || dst.ip().is_loopback())
+                                    && sock.send_to(&buf[..frame_len], dst).is_ok()
+                                {
+                                    counters.forwarded.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        ForwardResult::LocalDeliver { .. } => {
+                            counters.local_delivered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ForwardResult::Dropped(_) => {
+                            counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
-                ForwardResult::Dropped(_) => {
-                    drp.fetch_add(1, Ordering::Relaxed);
-                }
-            },
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -376,7 +1225,7 @@ fn run_worker_loop(
                 continue;
             }
             Err(_) => {
-                drp.fetch_add(1, Ordering::Relaxed);
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -384,9 +1233,7 @@ fn run_worker_loop(
 }
 
 impl DataPlaneUdpServer {
-    /// 启动单/多 worker UDP 转发服务（默认严格独占绑定端口，放大 4 MiB 缓冲并跨 worker 克隆同一套接字，零 `unsafe`）。
-    ///
-    /// 默认不启用 `SO_REUSEPORT`，防止同主机其他独立节点误绑相同端口并窃取/丢弃本节点数据报。
+    /// 启动单/多 worker UDP 转发服务（默认安全回环、独占端口、不启用 GSO/GRO）。
     pub fn bind(
         bind_addr: SocketAddr,
         local_short: NodeShortId,
@@ -394,19 +1241,13 @@ impl DataPlaneUdpServer {
         workers: usize,
         slab_slots: usize,
     ) -> io::Result<Self> {
-        Self::bind_inner(
-            bind_addr,
-            local_short,
-            fib_store,
-            workers,
-            slab_slots,
-            false,
-        )
+        let mut cfg = DataPlaneConfig::loopback(bind_addr, local_short);
+        cfg.workers = workers.max(1);
+        cfg.slab_slots = slab_slots;
+        Self::bind_with_config(cfg, fib_store)
     }
 
-    /// 显式启用同实例多 worker `SO_REUSEPORT` 绑定（仅限已确保单主机单进程独占端口的部署场景）。
-    ///
-    /// 同进程内通过端口占领表阻止第二个实例重复绑定同一地址；若任一 worker 创建失败则整组回退到单独占套接字克隆。
+    /// 显式启用同实例多 worker `SO_REUSEPORT` 绑定（默认安全回环）。
     pub fn bind_with_reuseport(
         bind_addr: SocketAddr,
         local_short: NodeShortId,
@@ -414,99 +1255,152 @@ impl DataPlaneUdpServer {
         workers: usize,
         slab_slots: usize,
     ) -> io::Result<Self> {
-        Self::bind_inner(bind_addr, local_short, fib_store, workers, slab_slots, true)
+        let mut cfg = DataPlaneConfig::loopback(bind_addr, local_short);
+        cfg.workers = workers.max(1);
+        cfg.slab_slots = slab_slots;
+        cfg.reuseport = true;
+        Self::bind_with_config(cfg, fib_store)
     }
 
-    fn bind_inner(
-        bind_addr: SocketAddr,
-        local_short: NodeShortId,
+    /// 按完整 [`DataPlaneConfig`] 启动生产安全数据面。
+    pub fn bind_with_config(config: DataPlaneConfig, fib_store: Arc<FibStore>) -> io::Result<Self> {
+        Self::bind_with_config_and_handler(config, fib_store, None)
+    }
+
+    /// 按完整 [`DataPlaneConfig`] 启动数据面，并挂载可选零分配外部数据报处理器（如 `nexus-relay`）。
+    pub fn bind_with_config_and_handler(
+        config: DataPlaneConfig,
         fib_store: Arc<FibStore>,
-        workers: usize,
-        slab_slots: usize,
-        allow_reuseport: bool,
+        external_handler: Option<Arc<dyn ExternalDatagramHandler>>,
     ) -> io::Result<Self> {
-        // Even an explicit lab build must not expose a public listener.
-        if !bind_addr.ip().is_loopback() {
+        if !config.allow_non_loopback && !config.bind_addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "experimental dataplane listener requires loopback",
+                "dataplane listener requires loopback unless allow_non_loopback is enabled",
             ));
         }
 
-        // 若调用方指定非零端口，提前在进程内占领，防止 reuseport 下同进程双实例竞争同一地址。
-        let pre_reservation = if bind_addr.port() != 0 {
-            Some(AddrReservation::reserve(bind_addr)?)
+        if let Some(ref nonce_path) = config.nonce_state_file {
+            // 文件损坏或不可写时在绑定端口前即 fail-closed 拒绝启动。
+            let guard = Arc::new(RestartSafeNonceGuard::open(nonce_path)?);
+            fib_store.attach_nonce_guard(guard)?;
+        }
+
+        let pre_reservation = if config.bind_addr.port() != 0 {
+            Some(AddrReservation::reserve(config.bind_addr)?)
         } else {
             None
         };
 
-        let worker_count = workers.max(1);
+        let worker_count = config.workers.max(1);
         let (worker_sockets, reuseport_enabled) = open_worker_sockets_with_fallback(
-            bind_addr,
+            config.bind_addr,
             worker_count,
-            allow_reuseport,
+            config.reuseport,
             |addr, rp, _idx| bind_socket_with_buffers(addr, rp),
         )?;
 
         let local_addr = worker_sockets[0].local_addr()?;
         let (udp_gso_supported, udp_gro_supported) = probe_kernel_gso_gro(&worker_sockets[0]);
-        let offload_caps = UdpOffloadCaps {
+        let udp_gro_recv_enabled = if cfg!(target_os = "linux") && udp_gro_supported {
+            configure_udp_gro_sockets(&worker_sockets, config.enable_gro)
+        } else {
+            false
+        };
+        let udp_gso_initial = cfg!(target_os = "linux") && config.enable_gso && udp_gso_supported;
+        let gso_runtime_active = Arc::new(AtomicBool::new(udp_gso_initial));
+
+        let base_caps = UdpOffloadCaps {
             batch_mmsg: cfg!(target_os = "linux"),
             udp_gso_supported,
             udp_gro_supported,
-            // GSO 批量发送路径尚未实现：探测结果只如实上报 supported，enabled 恒 false。
-            udp_gso_send_enabled: false,
+            udp_gso_send_enabled: udp_gso_initial,
+            udp_gro_recv_enabled,
             reuseport_enabled,
         };
+
         let reservation = match pre_reservation {
             Some(r) => Some(r),
             None => Some(AddrReservation::reserve(local_addr)?),
         };
 
         let stop = Arc::new(AtomicBool::new(false));
-        let forwarded = Arc::new(AtomicU64::new(0));
-        let local_delivered = Arc::new(AtomicU64::new(0));
-        let dropped = Arc::new(AtomicU64::new(0));
+        let counters = SharedCounters::new();
+        let egress_socket = Arc::new(worker_sockets[0].try_clone()?);
+        let egress = DataPlaneEgress {
+            socket: egress_socket,
+            allow_non_loopback: config.allow_non_loopback,
+            forwarded: Arc::clone(&counters.forwarded),
+            dropped: Arc::clone(&counters.dropped),
+        };
 
-        let shared_tx_counter = Arc::new(AtomicU64::new(1));
-        let (init_gen, init_fib) = fib_store.load();
-        // 防重放状态按 session_id 分片（REPLAY_SHARD_COUNT 个分片锁）：
-        // 热路径只锁命中的单个分片；tx counter 仍为全局 AtomicU64 CAS（无锁、
-        // 跨 worker nonce 严格唯一且相邻语义不变），二者均无全局互斥串行点。
-        let shared_replay = Arc::new(ShardedReplayState::new(init_gen, &init_fib));
+        let shared_replay = ShardedReplayState::for_store(&fib_store);
+        let slot_bytes = config.slot_bytes.max(DEFAULT_SLOT_BYTES);
+        let min_slots = if cfg!(target_os = "linux") {
+            #[cfg(target_os = "linux")]
+            {
+                config.slab_slots.max(WORKER_MAX_TX_QUEUE)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                config.slab_slots.max(UDP_BATCH_SIZE)
+            }
+        } else {
+            config.slab_slots.max(4)
+        };
+
         let mut handles = Vec::with_capacity(worker_count);
         for (idx, sock) in worker_sockets.into_iter().enumerate() {
             let fib = Arc::clone(&fib_store);
-            let tx_ctr = Arc::clone(&shared_tx_counter);
             let replay_tbl = Arc::clone(&shared_replay);
+            let ext = external_handler.clone();
             let stop_flag = Arc::clone(&stop);
-            let fwd = Arc::clone(&forwarded);
-            let loc = Arc::clone(&local_delivered);
-            let drp = Arc::clone(&dropped);
-            let min_slots = if cfg!(target_os = "linux") {
-                slab_slots.max(UDP_BATCH_SIZE)
-            } else {
-                slab_slots.max(4)
-            };
+            let worker_counters = counters.clone_arcs();
+            let gso_flag = Arc::clone(&gso_runtime_active);
+            let local_short = config.local_short;
+            let allow_non_loopback = config.allow_non_loopback;
+
             let handle = thread::Builder::new()
                 .name(format!("nexus-dp-udp-{idx}"))
                 .spawn(move || {
-                    let pool = SlabPool::new(min_slots, 2048);
-                    let worker =
-                        DataPlaneWorker::with_shared_state(local_short, fib, tx_ctr, replay_tbl);
-                    run_worker_loop(sock, pool, worker, stop_flag, fwd, loc, drp);
+                    let pool = SlabPool::new(min_slots, slot_bytes);
+                    let worker = DataPlaneWorker::new(local_short, fib, replay_tbl);
+                    #[cfg(target_os = "linux")]
+                    linux_loop::run_worker_loop(
+                        sock,
+                        pool,
+                        worker,
+                        ext,
+                        allow_non_loopback,
+                        udp_gro_recv_enabled,
+                        gso_flag,
+                        stop_flag,
+                        worker_counters,
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    run_worker_loop(
+                        sock,
+                        pool,
+                        worker,
+                        ext,
+                        allow_non_loopback,
+                        udp_gro_recv_enabled,
+                        gso_flag,
+                        stop_flag,
+                        worker_counters,
+                    );
                 })?;
             handles.push(handle);
         }
 
         Ok(Self {
             local_addr,
-            offload_caps,
+            base_caps,
+            gso_runtime_active,
             worker_count,
             stop,
-            forwarded,
-            local_delivered,
-            dropped,
+            counters,
+            egress,
             handles,
             _reservation: reservation,
         })
@@ -516,17 +1410,15 @@ impl DataPlaneUdpServer {
         self.local_addr
     }
 
-    /// 返回是否已为每个 worker 成功启用 `SO_REUSEPORT` 独立内核接收队列。
     pub fn reuseport_enabled(&self) -> bool {
-        self.offload_caps.reuseport_enabled
+        self.base_caps.reuseport_enabled
     }
 
-    /// 返回当前数据面的内核卸载能力快照。
-    ///
-    /// 注意：`udp_gso_send_enabled` 恒为 `false`（发送卸载未实现），`udp_gso_supported`
-    /// 仅为内核探测结果，上层决策应以 `*_enabled` 字段为准。
+    /// 返回当前数据面的内核卸载能力快照（实时反映运行期 GSO 回退状态）。
     pub fn offload_caps(&self) -> UdpOffloadCaps {
-        self.offload_caps
+        let mut caps = self.base_caps;
+        caps.udp_gso_send_enabled = self.gso_runtime_active.load(Ordering::Relaxed);
+        caps
     }
 
     pub fn worker_count(&self) -> usize {
@@ -534,14 +1426,18 @@ impl DataPlaneUdpServer {
     }
 
     pub fn stats(&self) -> UdpServerStats {
-        UdpServerStats {
-            forwarded: self.forwarded.load(Ordering::Relaxed),
-            local_delivered: self.local_delivered.load(Ordering::Relaxed),
-            dropped: self.dropped.load(Ordering::Relaxed),
-        }
+        self.counters.snapshot()
+    }
+
+    pub fn egress(&self) -> DataPlaneEgress {
+        self.egress.clone()
     }
 
     pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for h in self.handles.drain(..) {
             let _ = h.join();
@@ -552,18 +1448,118 @@ impl DataPlaneUdpServer {
 
 impl Drop for DataPlaneUdpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for h in self.handles.drain(..) {
-            let _ = h.join();
+        self.stop_and_join();
+    }
+}
+
+/// 生产级可复用数据面服务句柄（供 `nexus-relay` 与未来 `nexus daemon` 共同消费）。
+pub struct DataPlaneServerHandle {
+    server: Option<DataPlaneUdpServer>,
+    local_addr: SocketAddr,
+    worker_count: usize,
+    fib_store: Arc<FibStore>,
+    egress: DataPlaneEgress,
+}
+
+impl DataPlaneServerHandle {
+    /// 启动纯加密会话转发数据面。
+    pub fn start(config: DataPlaneConfig, fib_store: Arc<FibStore>) -> io::Result<Self> {
+        let server = DataPlaneUdpServer::bind_with_config(config, Arc::clone(&fib_store))?;
+        let local_addr = server.local_addr();
+        let worker_count = server.worker_count();
+        let egress = server.egress();
+        Ok(Self {
+            server: Some(server),
+            local_addr,
+            worker_count,
+            fib_store,
+            egress,
+        })
+    }
+
+    /// 启动带零分配外部数据报处理器的数据面（例如 `nexus-relay` 单端口盲转复用）。
+    pub fn start_with_external_handler(
+        config: DataPlaneConfig,
+        fib_store: Arc<FibStore>,
+        handler: Arc<dyn ExternalDatagramHandler>,
+    ) -> io::Result<Self> {
+        let server = DataPlaneUdpServer::bind_with_config_and_handler(
+            config,
+            Arc::clone(&fib_store),
+            Some(handler),
+        )?;
+        let local_addr = server.local_addr();
+        let worker_count = server.worker_count();
+        let egress = server.egress();
+        Ok(Self {
+            server: Some(server),
+            local_addr,
+            worker_count,
+            fib_store,
+            egress,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    pub fn offload_caps(&self) -> UdpOffloadCaps {
+        self.server
+            .as_ref()
+            .map_or_else(UdpOffloadCaps::default, DataPlaneUdpServer::offload_caps)
+    }
+
+    pub fn stats(&self) -> UdpServerStats {
+        self.server
+            .as_ref()
+            .map_or_else(UdpServerStats::default, DataPlaneUdpServer::stats)
+    }
+
+    pub fn fib_store(&self) -> &Arc<FibStore> {
+        &self.fib_store
+    }
+
+    pub fn publish_fib(&self, snapshot: FibSnapshot) -> u64 {
+        self.fib_store.publish(snapshot)
+    }
+
+    pub fn nonce_floor(&self) -> u64 {
+        self.fib_store
+            .nonce_guard()
+            .map_or(1, RestartSafeNonceGuard::initial_floor)
+    }
+
+    pub fn nonce_guard(&self) -> Option<Arc<RestartSafeNonceGuard>> {
+        self.fib_store.nonce_guard_arc()
+    }
+
+    pub fn egress(&self) -> DataPlaneEgress {
+        self.egress.clone()
+    }
+
+    /// 幂等关闭：停止并回收全部数据面 worker 线程，释放端口占领。
+    pub fn shutdown(&mut self) {
+        if let Some(srv) = self.server.take() {
+            srv.shutdown();
         }
-        self._reservation.take();
+    }
+}
+
+impl Drop for DataPlaneServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
 #[cfg(test)]
-mod quarantine_tests {
+mod tests {
     use super::*;
-    use crate::fib::{FibSnapshot, SessionKeyEntry};
+    use crate::fib::SessionKeyEntry;
     use nexus_mesh_core::frame::{
         FrameHeader, FrameType, HopHeader, FLAG_ENCRYPTED, FLAG_HAS_HOP_HEADER, HEADER_LEN, TAG_LEN,
     };
@@ -572,24 +1568,104 @@ mod quarantine_tests {
 
     #[test]
     fn gso_caps_split_probed_vs_enabled() {
-        // Default：未探测/未启用时 enabled 必须为 false。
         let caps = UdpOffloadCaps::default();
         assert!(!caps.udp_gso_send_enabled);
+        assert!(!caps.udp_gro_recv_enabled);
         assert!(!caps.udp_gso_supported);
         assert!(!caps.udp_gro_supported);
     }
 
     #[test]
-    fn bound_server_reports_gso_probe_but_never_claims_send_enabled() {
-        // 即使内核探测到 GSO/GRO 支持（supported 可能为 true），发送路径未实现，
-        // udp_gso_send_enabled 必须恒为 false，避免上层误判发送已卸载。
+    fn default_bind_keeps_gso_and_gro_opt_in_and_honest() {
         let fib = empty_fib();
-        let server =
-            DataPlaneUdpServer::bind("127.0.0.1:0".parse().unwrap(), NodeShortId([9; 3]), fib, 1, 64)
-                .unwrap();
+        let server = DataPlaneUdpServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeShortId([9; 3]),
+            fib,
+            1,
+            64,
+        )
+        .unwrap();
         let caps = server.offload_caps();
         assert!(!caps.udp_gso_send_enabled);
+        assert!(!caps.udp_gro_recv_enabled);
         server.shutdown();
+    }
+
+    #[test]
+    fn plan_gso_run_coalesces_uniform_tail_interleaved_and_preserves_fifo() {
+        // Interleaved peers [A:100, B:200, A:100, A:60, A:100, B:200]
+        let peers = [1u8, 2, 1, 1, 1, 2];
+        let lens = [100usize, 200, 100, 60, 100, 200];
+        let mut consumed = [false; 6];
+        let mut out = [0usize; 6];
+
+        // Run 1: Peer 1 -> indices [0, 2, 3] (100, 100, smaller tail 60; stops before index 4!)
+        let r1 = plan_gso_run(&peers, &lens, &mut consumed, &mut out).unwrap();
+        assert_eq!(r1, (3, 100, 260));
+        assert_eq!(&out[..3], &[0, 2, 3]);
+
+        // Run 2: Peer 2 -> indices [1, 5] (200, 200)
+        let r2 = plan_gso_run(&peers, &lens, &mut consumed, &mut out).unwrap();
+        assert_eq!(r2, (2, 200, 400));
+        assert_eq!(&out[..2], &[1, 5]);
+
+        // Run 3: Remaining Peer 1 -> index [4] (100)
+        let r3 = plan_gso_run(&peers, &lens, &mut consumed, &mut out).unwrap();
+        assert_eq!(r3, (1, 100, 100));
+        assert_eq!(&out[..1], &[4]);
+
+        assert!(plan_gso_run(&peers, &lens, &mut consumed, &mut out).is_none());
+
+        // Larger packet breaks FIFO run immediately
+        let peers2 = [1u8, 1, 1];
+        let lens2 = [100usize, 120, 100];
+        let mut consumed2 = [false; 3];
+        let mut out2 = [0usize; 3];
+        let first = plan_gso_run(&peers2, &lens2, &mut consumed2, &mut out2).unwrap();
+        assert_eq!(first, (1, 100, 100));
+        assert_eq!(out2[0], 0);
+    }
+
+    #[test]
+    fn plan_gso_run_respects_max_segments_and_max_payload_bytes() {
+        let peers = [1u8; 70];
+        let lens = [1200usize; 70];
+        let mut consumed = [false; 70];
+        let mut out = [0usize; 70];
+
+        // 65400 / 1200 = 54 segments max per GSO super-datagram
+        let (cnt, seg, total) = plan_gso_run(&peers, &lens, &mut consumed, &mut out).unwrap();
+        assert_eq!(cnt, 54);
+        assert_eq!(seg, 1200);
+        assert_eq!(total, 54 * 1200);
+        assert!(total <= UDP_GSO_MAX_PAYLOAD_BYTES);
+
+        // Small packets hit UDP_GSO_MAX_SEGMENTS = 64 cap
+        let small_lens = [100usize; 70];
+        let mut consumed2 = [false; 70];
+        let (cnt2, seg2, total2) =
+            plan_gso_run(&peers, &small_lens, &mut consumed2, &mut out).unwrap();
+        assert_eq!(cnt2, UDP_GSO_MAX_SEGMENTS);
+        assert_eq!(seg2, 100);
+        assert_eq!(total2, 6400);
+    }
+
+    #[test]
+    fn next_gro_segment_splits_exact_tail_and_non_gro() {
+        let mut cur = 0usize;
+        assert_eq!(next_gro_segment(250, Some(100), &mut cur), Some((0, 100)));
+        assert_eq!(next_gro_segment(250, Some(100), &mut cur), Some((100, 200)));
+        assert_eq!(next_gro_segment(250, Some(100), &mut cur), Some((200, 250)));
+        assert_eq!(next_gro_segment(250, Some(100), &mut cur), None);
+
+        let mut cur2 = 0usize;
+        assert_eq!(next_gro_segment(120, None, &mut cur2), Some((0, 120)));
+        assert_eq!(next_gro_segment(120, None, &mut cur2), None);
+
+        let mut cur3 = 0usize;
+        assert_eq!(next_gro_segment(120, Some(0), &mut cur3), Some((0, 120)));
+        assert_eq!(next_gro_segment(120, Some(0), &mut cur3), None);
     }
 
     fn empty_fib() -> Arc<FibStore> {
@@ -600,7 +1676,7 @@ mod quarantine_tests {
     }
 
     #[test]
-    fn lab_server_rejects_wildcard_listener() {
+    fn server_rejects_wildcard_listener_without_explicit_opt_in() {
         let fib = empty_fib();
         for addr in ["0.0.0.0:0", "[::]:0"] {
             match DataPlaneUdpServer::bind(
@@ -645,7 +1721,6 @@ mod quarantine_tests {
         assert!(!srv1.reuseport_enabled());
         let addr = srv1.local_addr();
 
-        // 第二个独立节点绝不能绑定同一端口（无论是 1 worker 还是 4 worker）。
         for w in [1, 4] {
             let dup = DataPlaneUdpServer::bind(addr, NodeShortId([9, 9, 9]), empty_fib(), w, 4);
             match dup {
@@ -654,7 +1729,6 @@ mod quarantine_tests {
             }
         }
 
-        // 从 64 个不同本地源端口各发送 1 个有效加密包，全部 64 个必须交付到 srv1。
         let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_bytes).unwrap());
         let payload = b"exclusive-flow!!";
         for i in 1u64..=64 {
@@ -696,7 +1770,6 @@ mod quarantine_tests {
         assert_eq!(st.local_delivered, 64);
         assert_eq!(st.dropped, 0);
 
-        // 关闭首节点后，端口可重新独占绑定。
         srv1.shutdown();
         let srv2 = DataPlaneUdpServer::bind(addr, local_short, empty_fib(), 2, 4).unwrap();
         srv2.shutdown();
@@ -748,7 +1821,6 @@ mod quarantine_tests {
         assert!(srv.reuseport_enabled());
         let addr = srv.local_addr();
 
-        // 同进程第二个实例即使显式请求 reuseport 也必须被端口占领表拦截。
         match DataPlaneUdpServer::bind_with_reuseport(
             addr,
             NodeShortId([4, 5, 6]),
@@ -761,7 +1833,6 @@ mod quarantine_tests {
         }
 
         srv.shutdown();
-        // 关闭后释放占领，可重新启动。
         let srv2 = DataPlaneUdpServer::bind_with_reuseport(
             addr,
             NodeShortId([1, 2, 3]),

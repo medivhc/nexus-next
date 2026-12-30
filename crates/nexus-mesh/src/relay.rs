@@ -1,27 +1,33 @@
-//! 单二进制 443 端口复用无状态盲转中继（`nexus-relay`，R403 / F403-3）。
+//! 单二进制 443 端口复用无状态盲转中继（`nexus-relay`，R403 / F403-3；接入 `nexus-dataplane` R411/R412）。
 //!
 //! 关键特性：
-//! - 同一端口同时监听 UDP（Raw UDP 盲转）与 TCP/TLS 1.3（按 ALPN 复用 `nexus-mesh-v2/tls` 与 `http/1.1` WSS）；
+//! - 同一端口同时监听 UDP（由 [`nexus_dataplane::DataPlaneServerHandle`] 驱动的 `recvmmsg`/`sendmmsg`/GSO/GRO/SO_REUSEPORT 多核高速数据面）
+//!   与 TCP/TLS 1.3（按 ALPN 复用 `nexus-mesh-v2/tls` 与 `http/1.1` WSS）；
 //! - 支持跨传输协议互转（例如手机经 WSS-443 接入，家庭节点经 Raw UDP 接入，经同一中继端到端互通）；
-//! - 中继节点**不持有任何会话密钥**，仅按 32 字节 `NodeId` 盲转端到端加密的 `Noise_IKpsk2` 帧；
-//! - 注册报文必须携带 Ed25519 签名与时间戳窗口（`OP_REGISTER_SIGNED`），拒绝未签名抢注；
-//! - 叠加 #303 实验中继回环隔离与连接/并发上限（`MAX_PEERS` / `MAX_STREAMS`），待公网部署验收后放开。
+//! - 中继盲转帧（`b"NR"`，首字节 `0x4E`）与加密 L3/L4 会话帧（首字节 `0x21..=0x29`）在单端口零歧义复用；
+//! - 注册报文强制携带 Ed25519 签名与时间戳窗口（`OP_REGISTER_SIGNED`），拒绝未签名抢注；
+//! - 保留回环默认隔离（需显式 `--public-listen` 方可绑定非回环地址）、每源令牌桶限速与表项 TTL/LRU 驱逐（#386/#402）。
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use nexus_mesh_core::types::NodeId;
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use nexus_dataplane::{
+    DataPlaneConfig, DataPlaneEgress, DataPlaneServerHandle, ExternalDatagramAction,
+    ExternalDatagramHandler, FibSnapshot, FibStore, UdpOffloadCaps, UdpServerStats,
+    EXTERNAL_INLINE_REPLY_MAX,
+};
+use nexus_mesh_core::types::{NodeId, NodeShortId};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::tcp_tls::{accept_tcp_tls, read_length_prefixed, write_length_prefixed};
 use crate::tls::{generate_ephemeral_cert, make_server_config, ALPN_HTTP11, ALPN_TLS};
-use crate::udp::bind_udp_socket;
 use crate::wss::{accept_wss_upgrade, read_ws_binary_checked, write_ws_binary};
 
 pub const RELAY_MAGIC: [u8; 2] = *b"NR";
@@ -54,6 +60,8 @@ const KEEP_ALIVE_ACTIVE: Duration = Duration::from_secs(60);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// 空闲限速桶的回收 TTL，防止按源限速映射随源数量无限增长。
 const RATE_BUCKET_TTL: Duration = Duration::from_secs(300);
+/// 多 worker 读优先快速路径刷新 `last_seen` 的最小间隔，避免每个转发包抢占写锁。
+const LAST_SEEN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Per admitted UDP socket address, not a cryptographically authenticated
 /// packet identity (an address can be spoofed outside the loopback boundary).
@@ -92,7 +100,34 @@ impl TokenBucket {
 
 type RateBuckets = Arc<Mutex<HashMap<SocketAddr, TokenBucket>>>;
 
+fn consume_rate_limit(
+    table: &HashMap<NodeId, RegisteredEntry>,
+    buckets: &RateBuckets,
+    src: SocketAddr,
+    packet_bytes: usize,
+    now: Instant,
+) -> bool {
+    let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&src) {
+        // Remove buckets for sockets no longer registered before allocation.
+        // At most MAX_PEERS distinct admitted UDP addresses remain.
+        guard.retain(|addr, _| {
+            table
+                .values()
+                .any(|e| e.sink.same_connection(&PeerSink::Udp(*addr)))
+        });
+        if guard.len() >= MAX_PEERS {
+            return false;
+        }
+    }
+    guard
+        .entry(src)
+        .or_insert_with(|| TokenBucket::new(now))
+        .try_take(now, packet_bytes)
+}
+
 /// Called under the relay table write lock, after inspecting admitted sources.
+#[cfg_attr(not(test), allow(dead_code))]
 fn select_udp_forward(
     table: &mut HashMap<NodeId, RegisteredEntry>,
     buckets: &RateBuckets,
@@ -107,24 +142,7 @@ fn select_udp_forward(
     {
         return None;
     }
-    let mut guard = buckets.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.contains_key(&src) {
-        // Remove buckets for sockets no longer registered before allocation.
-        // At most MAX_PEERS distinct admitted UDP addresses remain.
-        guard.retain(|addr, _| {
-            table
-                .values()
-                .any(|e| e.sink.same_connection(&PeerSink::Udp(*addr)))
-        });
-        if guard.len() >= MAX_PEERS {
-            return None;
-        }
-    }
-    if !guard
-        .entry(src)
-        .or_insert_with(|| TokenBucket::new(now))
-        .try_take(now, packet_bytes)
-    {
+    if !consume_rate_limit(table, buckets, src, packet_bytes, now) {
         return None;
     }
     // A Forward carries no source NodeId. All entries sharing this UDP
@@ -289,6 +307,7 @@ impl PeerSink {
     }
 }
 
+/// 同步读写锁中继表（无任何锁守卫跨越 `.await`，可供 `nexus-dataplane` OS worker 线程直接零阻塞访问）。
 type RelayTable = Arc<RwLock<HashMap<NodeId, RegisteredEntry>>>;
 
 fn register_signed_peer(
@@ -350,15 +369,218 @@ fn register_stream_peer(
     register_signed_peer(table, id, owner_id, sink)
 }
 
-/// Local experimental relay; not suitable for production.
+/// [`RelayServer`] 完整配置（接入 `nexus-dataplane` 多核 UDP 内核卸载与持久化 Nonce 水位）。
+#[derive(Clone)]
+pub struct RelayConfig {
+    pub bind_addr: SocketAddr,
+    pub sni_names: Vec<String>,
+    /// 显式开启非回环监听与客户端接入（`--public-listen`），默认 `false`（回环隔离）。
+    pub public_listen: bool,
+    /// 强制要求 Ed25519 签名注册（`OP_REGISTER_SIGNED`），默认 `true`；置为 `false` 将 fail-closed 拒绝启动。
+    pub require_signed_registration: bool,
+    /// `nexus-dataplane` 独立 UDP worker 线程数（`--workers`，默认 `1`，必须 `>= 1`）。
+    pub workers: usize,
+    /// 启用每 worker `SO_REUSEPORT` 独立内核接收队列（`--reuseport`，默认 `false`）。
+    pub reuseport: bool,
+    /// 启用 Linux `UDP_SEGMENT` (GSO) 发送聚合卸载（`--gso`，默认 `false`）。
+    pub enable_gso: bool,
+    /// 启用 Linux `UDP_GRO` 接收聚合卸载（`--gro`，默认 `false`）。
+    pub enable_gro: bool,
+    /// 可选崩溃/重启安全 Nonce 水位持久化文件（`--nonce-state-file`）。
+    pub nonce_state_file: Option<PathBuf>,
+    /// 可选加密会话 `FibStore`（与中继同端口复用 L3/L4 数据面转发；默认空表）。
+    pub fib_store: Option<Arc<FibStore>>,
+    /// 内嵌数据面的本机 `NodeShortId`。
+    pub local_short: NodeShortId,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("sni_names", &self.sni_names)
+            .field("public_listen", &self.public_listen)
+            .field(
+                "require_signed_registration",
+                &self.require_signed_registration,
+            )
+            .field("workers", &self.workers)
+            .field("reuseport", &self.reuseport)
+            .field("enable_gso", &self.enable_gso)
+            .field("enable_gro", &self.enable_gro)
+            .field("nonce_state_file", &self.nonce_state_file)
+            .field("has_fib_store", &self.fib_store.is_some())
+            .field("local_short", &self.local_short)
+            .finish()
+    }
+}
+
+impl RelayConfig {
+    pub fn loopback(bind_addr: SocketAddr) -> Self {
+        Self {
+            bind_addr,
+            sni_names: vec!["nexus.relay".to_string(), "localhost".to_string()],
+            public_listen: false,
+            require_signed_registration: true,
+            workers: 1,
+            reuseport: false,
+            enable_gso: false,
+            enable_gro: false,
+            nonce_state_file: None,
+            fib_store: None,
+            local_short: NodeShortId([0; 3]),
+        }
+    }
+
+    /// 启动前 fail-closed 参数与安全边界校验。
+    pub fn validate(&self) -> io::Result<()> {
+        if !self.require_signed_registration {
+            let msg = if self.public_listen {
+                "public-listen relay requires mandatory Ed25519 signed registration (OP_REGISTER_SIGNED)"
+            } else {
+                "relay requires mandatory Ed25519 signed registration (OP_REGISTER_SIGNED)"
+            };
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+        if !self.bind_addr.ip().is_loopback() && !self.public_listen {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "experimental unauthenticated mesh relay is loopback-only (pass --public-listen to opt into non-loopback binding with signed registration)",
+            ));
+        }
+        if self.workers == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relay workers must be >= 1",
+            ));
+        }
+        if self.sni_names.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relay SNI list must not be empty",
+            ));
+        }
+        for name in &self.sni_names {
+            crate::wss::validate_wss_sni(name)?;
+        }
+        Ok(())
+    }
+}
+
+struct RelayDataplaneHandler {
+    table: RelayTable,
+    rate_buckets: RateBuckets,
+    next_owner: Arc<AtomicU64>,
+    public_listen: bool,
+}
+
+impl ExternalDatagramHandler for RelayDataplaneHandler {
+    fn handle_datagram(&self, src: SocketAddr, frame: &[u8]) -> ExternalDatagramAction {
+        // `FrameHeader` 首字节恒为 `0x21..=0x29`，与 `RELAY_MAGIC` (`0x4E, 0x52`) 100% 不相交：
+        // 加密会话报文零加锁直通 `DataPlaneWorker::process_in_place`。
+        if frame.len() < 2 || frame[0..2] != RELAY_MAGIC {
+            return ExternalDatagramAction::PassToSessionWorker;
+        }
+        if !self.public_listen && !src.ip().is_loopback() {
+            return ExternalDatagramAction::Drop;
+        }
+        match decode_relay_packet(frame) {
+            Some(RelayPacket::RegisterSigned {
+                node_id,
+                ts_secs,
+                signature,
+            }) => {
+                if !verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
+                    return ExternalDatagramAction::Drop;
+                }
+                let owner_id = self.next_owner.fetch_add(1, Ordering::Relaxed);
+                let mut tbl = self.table.write().unwrap_or_else(|e| e.into_inner());
+                if register_signed_peer(&mut tbl, node_id, owner_id, PeerSink::Udp(src)) {
+                    let mut ack = [0u8; EXTERNAL_INLINE_REPLY_MAX];
+                    ack[0] = RELAY_MAGIC[0];
+                    ack[1] = RELAY_MAGIC[1];
+                    ack[2] = OP_REGISTERED_ACK;
+                    ExternalDatagramAction::ReplyInline {
+                        dst: src,
+                        buf: ack,
+                        len: 3,
+                    }
+                } else {
+                    ExternalDatagramAction::Drop
+                }
+            }
+            Some(RelayPacket::Forward { dst, payload }) => {
+                let now = Instant::now();
+                let (target, needs_refresh) = {
+                    let tbl = self.table.read().unwrap_or_else(|e| e.into_inner());
+                    let mut admitted = false;
+                    let mut stale_seen = false;
+                    for e in tbl.values() {
+                        if e.sink.same_connection(&PeerSink::Udp(src)) {
+                            admitted = true;
+                            if now.duration_since(e.last_seen) >= LAST_SEEN_REFRESH_INTERVAL {
+                                stale_seen = true;
+                            }
+                        }
+                    }
+                    if !admitted {
+                        return ExternalDatagramAction::Drop;
+                    }
+                    if !consume_rate_limit(&tbl, &self.rate_buckets, src, frame.len(), now) {
+                        return ExternalDatagramAction::Drop;
+                    }
+                    (tbl.get(&dst).map(|e| e.sink.clone()), stale_seen)
+                };
+
+                if needs_refresh {
+                    let mut tbl = self.table.write().unwrap_or_else(|e| e.into_inner());
+                    for e in tbl
+                        .values_mut()
+                        .filter(|e| e.sink.same_connection(&PeerSink::Udp(src)))
+                    {
+                        e.last_seen = now;
+                    }
+                }
+
+                match target {
+                    Some(PeerSink::Udp(dst_addr)) => {
+                        if !self.public_listen && !dst_addr.ip().is_loopback() {
+                            return ExternalDatagramAction::Drop;
+                        }
+                        // 零拷贝切片转发：直接走 dataplane worker 的 GSO / sendmmsg 批发送路径。
+                        ExternalDatagramAction::ForwardSlice {
+                            dst: dst_addr,
+                            offset: 35,
+                            len: payload.len(),
+                        }
+                    }
+                    Some(PeerSink::Stream(tx)) => {
+                        let _ = tx.try_send(payload.to_vec());
+                        ExternalDatagramAction::Consumed
+                    }
+                    None => ExternalDatagramAction::Drop,
+                }
+            }
+            // 拒绝未签名 Register 与非法包，防止任意客户端抢注公开 NodeId。
+            _ => ExternalDatagramAction::Drop,
+        }
+    }
+}
+
+/// 443 复用中继服务器（UDP 侧由 `nexus-dataplane` 多核数据面驱动，TCP/TLS+WSS 侧由 Tokio 驱动）。
 pub struct RelayServer {
     udp_addr: SocketAddr,
     tcp_addr: SocketAddr,
+    public_listen: bool,
+    worker_count: usize,
+    dataplane: Option<DataPlaneServerHandle>,
     shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+    sweep_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RelayServer {
-    /// 仅启动回环地址的实验中继，允许 `:0` 自动选择本机端口。
+    /// 仅启动回环地址的中继，允许 `:0` 自动选择本机端口。
     /// 注册需要 Ed25519 签名，且表项/并发连接均有上限。
     pub async fn start(bind_addr: SocketAddr) -> io::Result<Self> {
         Self::start_with_sni(bind_addr, &["nexus.relay", "localhost"]).await
@@ -366,28 +588,20 @@ impl RelayServer {
 
     /// 启动 443 复用中继并指定自签名 TLS 证书 SAN/SNI 列表（用于公网抗封锁前 SNI 伪装配置）。
     pub async fn start_with_sni(bind_addr: SocketAddr, sni_names: &[&str]) -> io::Result<Self> {
-        if !bind_addr.ip().is_loopback() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "experimental unauthenticated mesh relay is loopback-only",
-            ));
-        }
-        if sni_names.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "relay SNI list must not be empty",
-            ));
-        }
-        for name in sni_names {
-            crate::wss::validate_wss_sni(name)?;
-        }
-        let tcp_listener = TcpListener::bind(bind_addr).await?;
-        let actual_addr = tcp_listener.local_addr()?;
-        // 绑定与 TCP 相同的精确端口号（单端口 443 复用）。
-        let udp_socket = Arc::new(bind_udp_socket(actual_addr, true)?);
-        let udp_addr = udp_socket.local_addr()?;
+        let mut cfg = RelayConfig::loopback(bind_addr);
+        cfg.sni_names = sni_names.iter().map(|s| (*s).to_string()).collect();
+        Self::start_with_config(cfg).await
+    }
 
-        let (certs, key) = generate_ephemeral_cert(sni_names).map_err(io::Error::other)?;
+    /// 按完整 [`RelayConfig`] 启动 443 复用中继，将 UDP 转发路径接入 [`DataPlaneServerHandle`]。
+    pub async fn start_with_config(config: RelayConfig) -> io::Result<Self> {
+        config.validate()?;
+
+        let tcp_listener = TcpListener::bind(config.bind_addr).await?;
+        let actual_addr = tcp_listener.local_addr()?;
+
+        let sni_refs: Vec<&str> = config.sni_names.iter().map(String::as_str).collect();
+        let (certs, key) = generate_ephemeral_cert(&sni_refs).map_err(io::Error::other)?;
         let tls_cfg = make_server_config(certs, key, vec![ALPN_TLS.to_vec(), ALPN_HTTP11.to_vec()])
             .map_err(io::Error::other)?;
 
@@ -396,55 +610,38 @@ impl RelayServer {
         let next_owner = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-        // UDP 盲转任务
-        {
-            let sock = Arc::clone(&udp_socket);
-            let tbl = Arc::clone(&table);
-            let rate_buckets = Arc::clone(&rate_buckets);
-            let owner_seq = Arc::clone(&next_owner);
-            let mut rx = shutdown_rx.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    tokio::select! {
-                        _ = rx.changed() => break,
-                        res = sock.recv_from(&mut buf) => {
-                            let Ok((n, src)) = res else { continue };
-                            if !src.ip().is_loopback() { continue; }
-                            match decode_relay_packet(&buf[..n]) {
-                                Some(RelayPacket::RegisterSigned { node_id, ts_secs, signature }) => {
-                                    if verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
-                                        let owner_id = owner_seq.fetch_add(1, Ordering::Relaxed);
-                                        if register_signed_peer(&mut *tbl.write().await, node_id, owner_id, PeerSink::Udp(src)) {
-                                            let _ = sock.send_to(&[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK], src).await;
-                                        }
-                                    }
-                                }
-                                Some(RelayPacket::Forward { dst, payload }) => {
-                                    let sink = select_udp_forward(
-                                        &mut *tbl.write().await,
-                                        &rate_buckets,
-                                        src,
-                                        dst,
-                                        n,
-                                        Instant::now(),
-                                    );
-                                    if let Some(target) = sink {
-                                        dispatch_to_sink(&sock, target, payload).await;
-                                    }
-                                }
-                                // 拒绝未签名 Register，防止任意客户端抢注公开 NodeId。
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            });
-        }
+        let handler = Arc::new(RelayDataplaneHandler {
+            table: Arc::clone(&table),
+            rate_buckets: Arc::clone(&rate_buckets),
+            next_owner: Arc::clone(&next_owner),
+            public_listen: config.public_listen,
+        });
+        let fib_store = config
+            .fib_store
+            .unwrap_or_else(|| Arc::new(FibStore::new(FibSnapshot::default())));
+
+        // 绑定与 TCP 相同的精确端口号（单端口 443 复用），由 nexus-dataplane 驱动批收发与 GSO/GRO。
+        let dp_cfg = DataPlaneConfig {
+            bind_addr: actual_addr,
+            local_short: config.local_short,
+            workers: config.workers,
+            slab_slots: 64,
+            slot_bytes: 65_536,
+            reuseport: config.reuseport,
+            enable_gso: config.enable_gso,
+            enable_gro: config.enable_gro,
+            allow_non_loopback: config.public_listen,
+            nonce_state_file: config.nonce_state_file,
+        };
+        let dataplane =
+            DataPlaneServerHandle::start_with_external_handler(dp_cfg, fib_store, handler)?;
+        let udp_addr = dataplane.local_addr();
+        let worker_count = dataplane.worker_count();
+        let egress = dataplane.egress();
+        let public_listen = config.public_listen;
 
         // TCP/TLS + WSS ALPN 复用接收任务
-        {
-            let sock = Arc::clone(&udp_socket);
+        let accept_task = {
             let tbl = Arc::clone(&table);
             let owner_seq = Arc::clone(&next_owner);
             let mut rx = shutdown_rx.clone();
@@ -455,11 +652,12 @@ impl RelayServer {
                         _ = rx.changed() => break,
                         res = tcp_listener.accept() => {
                             let Ok((tcp, peer)) = res else { continue };
-                            if !peer.ip().is_loopback() { continue; }
+                            if !public_listen && !peer.ip().is_loopback() { continue; }
                             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else { continue };
                             let tls_cfg = Arc::clone(&tls_cfg);
                             let tbl = Arc::clone(&tbl);
-                            let sock = Arc::clone(&sock);
+                            let egress = egress.clone();
+                            let stream_shutdown = rx.clone();
                             let owner_id = owner_seq.fetch_add(1, Ordering::Relaxed);
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -469,17 +667,17 @@ impl RelayServer {
                                 if is_wss && accept_wss_upgrade(&mut tls).await.is_err() {
                                     return;
                                 }
-                                serve_stream_peer(tls, is_wss, tbl, sock, owner_id).await;
+                                serve_stream_peer(tls, is_wss, tbl, egress, owner_id, stream_shutdown).await;
                             });
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         // UDP 表项 TTL 老化任务：周期性驱逐失活的 UDP 表项并回收空闲限速桶。
         // TCP 流表项由连接断开时清理，不在此驱逐。
-        {
+        let sweep_task = {
             let tbl = Arc::clone(&table);
             let buckets = Arc::clone(&rate_buckets);
             let mut rx = shutdown_rx.clone();
@@ -490,7 +688,7 @@ impl RelayServer {
                         _ = rx.changed() => break,
                         _ = interval.tick() => {
                             let now = Instant::now();
-                            sweep_expired_peers(&mut *tbl.write().await, now);
+                            sweep_expired_peers(&mut tbl.write().unwrap_or_else(|e| e.into_inner()), now);
                             buckets
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -498,13 +696,18 @@ impl RelayServer {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         Ok(Self {
             udp_addr,
             tcp_addr: actual_addr,
+            public_listen,
+            worker_count,
+            dataplane: Some(dataplane),
             shutdown_tx: Some(shutdown_tx),
+            accept_task: Some(accept_task),
+            sweep_task: Some(sweep_task),
         })
     }
 
@@ -516,9 +719,58 @@ impl RelayServer {
         self.tcp_addr
     }
 
+    pub fn offload_caps(&self) -> UdpOffloadCaps {
+        self.dataplane
+            .as_ref()
+            .map_or_else(UdpOffloadCaps::default, DataPlaneServerHandle::offload_caps)
+    }
+
+    pub fn dataplane_stats(&self) -> UdpServerStats {
+        self.dataplane
+            .as_ref()
+            .map_or_else(UdpServerStats::default, DataPlaneServerHandle::stats)
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    pub fn is_public_listen(&self) -> bool {
+        self.public_listen
+    }
+
+    pub fn dataplane_handle(&self) -> Option<&DataPlaneServerHandle> {
+        self.dataplane.as_ref()
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
+        }
+        if let Some(h) = self.accept_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.sweep_task.take() {
+            h.abort();
+        }
+        if let Some(mut dp) = self.dataplane.take() {
+            dp.shutdown();
+        }
+    }
+
+    /// 异步等待 TCP 监听任务、TTL 清扫任务与 UDP 数据面全部退出，确保端口立即释放。
+    pub async fn shutdown_async(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(h) = self.accept_task.take() {
+            let _ = h.await;
+        }
+        if let Some(h) = self.sweep_task.take() {
+            let _ = h.await;
+        }
+        if let Some(mut dp) = self.dataplane.take() {
+            dp.shutdown();
         }
     }
 }
@@ -537,10 +789,10 @@ fn sweep_expired_peers(table: &mut HashMap<NodeId, RegisteredEntry>, now: Instan
     });
 }
 
-async fn dispatch_to_sink(udp_socket: &UdpSocket, sink: PeerSink, opaque_payload: &[u8]) {
+fn dispatch_to_sink(egress: &DataPlaneEgress, sink: PeerSink, opaque_payload: &[u8]) {
     match sink {
         PeerSink::Udp(addr) => {
-            let _ = udp_socket.send_to(opaque_payload, addr).await;
+            let _ = egress.send_to(opaque_payload, addr);
         }
         PeerSink::Stream(tx) => {
             let _ = tx.try_send(opaque_payload.to_vec());
@@ -552,14 +804,19 @@ async fn serve_stream_peer(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     is_wss: bool,
     table: RelayTable,
-    udp_socket: Arc<UdpSocket>,
+    egress: DataPlaneEgress,
     owner_id: u64,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     let mut registered: Option<NodeId> = None;
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
+            _ = shutdown_rx.changed() => break,
             maybe_out = rx.recv() => {
                 let Some(payload) = maybe_out else { break };
                 let res = if is_wss {
@@ -582,13 +839,17 @@ async fn serve_stream_peer(
                 match decode_relay_packet(&frame) {
                     Some(RelayPacket::RegisterSigned { node_id, ts_secs, signature }) => {
                         if verify_signed_register(node_id, ts_secs, &signature, wall_time_secs()) {
-                            if !register_stream_peer(
-                                &mut *table.write().await,
-                                registered,
-                                node_id,
-                                owner_id,
-                                PeerSink::Stream(tx.clone()),
-                            ) {
+                            let ok = {
+                                let mut tbl = table.write().unwrap_or_else(|e| e.into_inner());
+                                register_stream_peer(
+                                    &mut tbl,
+                                    registered,
+                                    node_id,
+                                    owner_id,
+                                    PeerSink::Stream(tx.clone()),
+                                )
+                            };
+                            if !ok {
                                 break;
                             }
                             registered = Some(node_id);
@@ -605,7 +866,7 @@ async fn serve_stream_peer(
                     }
                     Some(RelayPacket::Forward { dst, payload }) => {
                         let sink = {
-                            let guard = table.read().await;
+                            let guard = table.read().unwrap_or_else(|e| e.into_inner());
                             if !registered.is_some_and(|id| {
                                 guard
                                     .get(&id)
@@ -616,7 +877,7 @@ async fn serve_stream_peer(
                             guard.get(&dst).map(|e| e.sink.clone())
                         };
                         if let Some(target) = sink {
-                            dispatch_to_sink(&udp_socket, target, payload).await;
+                            dispatch_to_sink(&egress, target, payload);
                         }
                     }
                     // 拒绝未签名 Register，防止抢注公开 NodeId。
@@ -628,7 +889,7 @@ async fn serve_stream_peer(
 
     // 仅删除仍属于本连接的表项，防止旧连接断开误删新连接注册。
     if let Some(id) = registered {
-        let mut tbl = table.write().await;
+        let mut tbl = table.write().unwrap_or_else(|e| e.into_inner());
         if tbl.get(&id).is_some_and(|e| e.owner_id == owner_id) {
             tbl.remove(&id);
         }
@@ -638,7 +899,9 @@ async fn serve_stream_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    // covers: R403
+    // covers: R403 F403-3
+    // covers: R411 F411-1
+    // covers: R412 F412-1, F412-2
 
     #[tokio::test]
     async fn experimental_relay_rejects_non_loopback_before_bind() {
@@ -911,5 +1174,184 @@ mod tests {
         buckets.retain(|_, b| now.duration_since(b.last_refill) < RATE_BUCKET_TTL);
         assert_eq!(buckets.len(), 1);
         assert!(buckets.contains_key(&"127.0.0.1:6000".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn public_listen_fails_closed_without_signed_registration() {
+        let mut cfg = RelayConfig::loopback("0.0.0.0:0".parse().unwrap());
+        cfg.public_listen = true;
+        cfg.require_signed_registration = false;
+        assert_eq!(
+            RelayServer::start_with_config(cfg)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+
+        let mut cfg2 = RelayConfig::loopback("127.0.0.1:0".parse().unwrap());
+        cfg2.require_signed_registration = false;
+        assert_eq!(
+            RelayServer::start_with_config(cfg2)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+
+        let cfg3 = RelayConfig::loopback("0.0.0.0:0".parse().unwrap());
+        assert_eq!(
+            RelayServer::start_with_config(cfg3)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+
+        let mut cfg4 = RelayConfig::loopback("127.0.0.1:0".parse().unwrap());
+        cfg4.workers = 0;
+        assert_eq!(
+            RelayServer::start_with_config(cfg4)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+    }
+
+    #[tokio::test]
+    async fn public_listen_enforces_signed_registration_on_wire() {
+        let mut cfg = RelayConfig::loopback("127.0.0.1:0".parse().unwrap());
+        cfg.public_listen = true;
+        cfg.require_signed_registration = true;
+        cfg.workers = 2;
+        cfg.reuseport = true;
+        let mut relay = RelayServer::start_with_config(cfg).await.unwrap();
+        assert!(relay.is_public_listen());
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        let seed = [0x42u8; 32];
+        let sk = SigningKey::from_bytes(&seed);
+        let node_id = NodeId(sk.verifying_key().to_bytes());
+
+        // Unsigned OP_REGISTER -> dropped (no ACK)
+        sock.send_to(&encode_register(node_id), relay.udp_addr())
+            .unwrap();
+        let mut buf = [0u8; 64];
+        assert!(sock.recv_from(&mut buf).is_err());
+
+        // Tampered OP_REGISTER_SIGNED -> dropped
+        let mut tampered = encode_signed_register_now(&seed);
+        tampered[100] ^= 0xff;
+        sock.send_to(&tampered, relay.udp_addr()).unwrap();
+        assert!(sock.recv_from(&mut buf).is_err());
+
+        // Valid OP_REGISTER_SIGNED -> receives OP_REGISTERED_ACK
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sock.send_to(&encode_signed_register_now(&seed), relay.udp_addr())
+            .unwrap();
+        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(from, relay.udp_addr());
+        assert_eq!(
+            &buf[..n],
+            &[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK]
+        );
+        relay.shutdown();
+    }
+
+    #[tokio::test]
+    async fn multi_worker_dataplane_relay_forwards_udp_burst_and_cohosts_nonce_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce_path = dir.path().join("relay_nonce.state");
+
+        let mut cfg = RelayConfig::loopback("127.0.0.1:0".parse().unwrap());
+        cfg.workers = 4;
+        cfg.reuseport = true;
+        cfg.enable_gso = true;
+        cfg.enable_gro = true;
+        cfg.nonce_state_file = Some(nonce_path.clone());
+
+        let mut relay = RelayServer::start_with_config(cfg.clone()).await.unwrap();
+        assert_eq!(relay.worker_count(), 4);
+        assert_eq!(relay.udp_addr().port(), relay.tcp_addr().port());
+        assert!(nonce_path.exists());
+        let first_floor = relay.dataplane_handle().unwrap().nonce_floor();
+
+        let caps = relay.offload_caps();
+        assert_eq!(caps.batch_mmsg, cfg!(target_os = "linux"));
+        if cfg!(target_os = "linux") {
+            assert!(caps.reuseport_enabled);
+            if caps.udp_gso_supported {
+                assert!(caps.udp_gso_send_enabled);
+            }
+        }
+
+        let seed_a = [0x11u8; 32];
+        let seed_b = [0x22u8; 32];
+        let id_b = NodeId(SigningKey::from_bytes(&seed_b).verifying_key().to_bytes());
+
+        let sock_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock_a
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        sock_b
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut buf = [0u8; 256];
+        sock_a
+            .send_to(&encode_signed_register_now(&seed_a), relay.udp_addr())
+            .unwrap();
+        let (na, _) = sock_a.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            &buf[..na],
+            &[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK]
+        );
+
+        sock_b
+            .send_to(&encode_signed_register_now(&seed_b), relay.udp_addr())
+            .unwrap();
+        let (nb, _) = sock_b.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            &buf[..nb],
+            &[RELAY_MAGIC[0], RELAY_MAGIC[1], OP_REGISTERED_ACK]
+        );
+
+        // Burst 64 uniform OP_FORWARD frames A -> B across 4 dataplane workers + GSO
+        for seq in 0..64u32 {
+            let payload = format!("relay-burst-{seq:04}-uniform");
+            let pkt = encode_forward(id_b, payload.as_bytes());
+            sock_a.send_to(&pkt, relay.udp_addr()).unwrap();
+        }
+        let mut received = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let (n, from) = sock_b.recv_from(&mut buf).unwrap();
+            assert_eq!(from, relay.udp_addr());
+            received.insert(String::from_utf8(buf[..n].to_vec()).unwrap());
+        }
+        assert_eq!(received.len(), 64);
+        assert!(relay.dataplane_stats().forwarded >= 64);
+        let bound_addr = relay.tcp_addr();
+        relay.shutdown_async().await;
+
+        // Clean shutdown releases the port immediately AND restart strictly advances nonce floor!
+        cfg.bind_addr = bound_addr;
+        let mut relay2 = RelayServer::start_with_config(cfg.clone()).await.unwrap();
+        assert!(relay2.dataplane_handle().unwrap().nonce_floor() > first_floor);
+        relay2.shutdown_async().await;
+
+        // Corrupted nonce state file MUST fail closed before bind!
+        std::fs::write(&nonce_path, b"corrupted").unwrap();
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        assert_eq!(
+            RelayServer::start_with_config(cfg)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
     }
 }
