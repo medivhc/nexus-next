@@ -273,6 +273,39 @@ final class WorkspaceDownloadJob {
         return startRequest(request, runner);
     }
 
+    /** Re-read the durable request before preparing and again before starting.
+     * No transport or old network grant is restored by this lookup. */
+    synchronized Request registeredRecoveryRequest(String network, Path dir) throws IOException {
+        Snapshot previous = latest;
+        if (previous == null || previous.result.phase != Phase.FAILED
+                || previous.request.mode != Mode.REGISTERED_SOURCE
+                || !previous.request.belongsTo(network, dir))
+            throw new IllegalStateException("没有当前网络可以重新确认的来源任务");
+        restore(network, dir);
+        if (latest == null || latest.result.phase != Phase.FAILED
+                || !previous.request.sameIdentity(latest.request))
+            throw new IllegalStateException("来源任务身份已变更");
+        return latest.request;
+    }
+
+    /** The freshly admitted token must refer to the exact persisted task. */
+    synchronized Request startReconfirmedRegistered(ApprovedRegistered approved) throws IOException {
+        if (approved == null) throw new IllegalArgumentException("缺少已确认来源");
+        boolean accepted = false;
+        try {
+            Request request = approved.request();
+            if (request == null || request.mode != Mode.REGISTERED_SOURCE
+                    || latest == null || latest.result.phase != Phase.FAILED
+                    || !latest.request.sameIdentity(request)
+                    || !registeredRecoveryRequest(request.networkId, request.dataDir).sameIdentity(request))
+                throw new IllegalStateException("来源任务身份已变更");
+            accepted = true;
+            return startConfirmedRegistered(approved);
+        } finally {
+            if (!accepted) approved.dispose();
+        }
+    }
+
     /** Already admitted trusted local registered transfer. No generic runner fallback. */
     interface ApprovedRegistered extends Runner {
         Request request();

@@ -3,7 +3,8 @@
 
 Not wired into CI. Intended for the selected existing cargo build/test command,
 with its original flags, environment, working directory and exit status. The
-only added Cargo option is --message-format=json,json-render-diagnostics.
+standard added option is --message-format=json,json-render-diagnostics. The
+separately opt-in pinned unit timing diagnostic may also add --timings.
 """
 from __future__ import annotations
 
@@ -351,6 +352,16 @@ def run(argv, output, hosted_safe_output=False):
     except (OSError,subprocess.SubprocessError,UnicodeError,ValueError):
         ident=None
         capture.errors.add("input_identity_unavailable")
+    timing_dest = None
+    timing_module = None
+    if hosted_safe_output and os.environ.get("NEXUS_CI_UNIT_TIMINGS") == "1":
+        try:
+            import ci_cargo_unit_timings as timing_module
+            timing_dest = timing_module.prepare(root, argv, ident, hosted_safe_output)
+            if timing_dest is not None:
+                instrumented.append("--timings")
+        except (ImportError, OSError, ValueError):
+            timing_dest = None
     # No second compilation, no test rerun, no fallback on failure.
     command_start=time.monotonic()
     with subprocess.Popen(instrumented,cwd=root,stdout=subprocess.PIPE) as proc:
@@ -375,6 +386,13 @@ def run(argv, output, hosted_safe_output=False):
     report.update(identity=ident,source_clean_after=after["source_clean"] if after else None,
                   source_identity_unchanged=unchanged,elapsed_s=round(time.monotonic()-begin,3),
                   instrumented_command_wall_s=command_wall)
+    if timing_module is not None:
+        try:
+            report["unit_timing"] = timing_module.finish(timing_dest, report)
+        except Exception:
+            # No raw exception text, path, or fallback invocation.
+            report["unit_timing"] = {"status":"unavailable", "diagnostic_only":True,
+                                      "reuse_authorized":False,"gate_credit":False}
     # Optional diagnostics must not mask or replace Cargo's exit status.
     # Exclusive create prevents accidentally overwriting a prior receipt.
     try:

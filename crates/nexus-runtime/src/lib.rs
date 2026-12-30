@@ -484,6 +484,11 @@ impl<X: AsyncRead + AsyncWrite + Unpin> ProxyIo for X {}
 
 /// 入口握手（读出目标）的时间上限。
 const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 出口/直连拨号的总上限（#407）：TUN 侧连接已被接受，拨号无限等待会让
+/// 应用表现为发送一直转圈（黑洞 IP、无 IPv6 出口时的 v6 字面量）。
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Recycle an occupied dial slot only while untried alternatives remain.
+const DIAL_SLOT_LIMIT: Duration = Duration::from_secs(2);
 /// HTTP 代理请求头的长度上限。
 const PROXY_MAX_HEAD: usize = 64 * 1024;
 
@@ -4081,17 +4086,104 @@ impl<T: Transport, S: System> Node<T, S> {
         Ok(addrs)
     }
 
+    /// 并发拨一组地址，先成功者胜；全部失败或总超时才报错（#407）。
+    /// 顺序拨号时排在前面的黑洞地址（无 IPv6 出口的 v6、被墙的 IP）会把
+    /// 后面的可用地址无限期挡住，应用侧只看到连接已建立却没有回应。
+    async fn dial_first(
+        &self,
+        addrs: Vec<std::net::SocketAddr>,
+    ) -> Result<(S::Tcp, std::net::SocketAddr), String> {
+        self.dial_first_with_budget(addrs, DIAL_TIMEOUT, DIAL_SLOT_LIMIT).await
+    }
+
+    async fn dial_first_with_budget(
+        &self,
+        addrs: Vec<std::net::SocketAddr>,
+        budget: Duration,
+        slot_limit: Duration,
+    ) -> Result<(S::Tcp, std::net::SocketAddr), String> {
+        // 错峰竞速：首个立即拨，其余每 250ms 补一个，任一失败立即补下一个。
+        // 同时最多四个；只有还有未尝试地址且四个槽都占满时，才轮换最老槽，
+        // 避免前四个黑洞使后面的可用地址一直没有拨号机会。
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue: std::collections::VecDeque<_> = addrs.into_iter().filter(|addr| seen.insert(*addr)).collect();
+        let mut pending: FuturesUnordered<futures_util::future::LocalBoxFuture<'_, _>> =
+            FuturesUnordered::new();
+        let mut active = std::collections::BTreeMap::new();
+        let mut next_id = 0usize;
+        macro_rules! launch {
+            ($addr:expr) => {{
+                let addr = $addr;
+                let id = next_id;
+                next_id += 1;
+                let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+                let _ = active.insert(id, (tokio::time::Instant::now(), abort));
+                pending.push(Box::pin(async move {
+                    (id, addr, futures_util::future::Abortable::new(self.system.tcp_connect(addr), registration).await)
+                }));
+            }};
+        }
+        if let Some(addr) = queue.pop_front() {
+            launch!(addr);
+        }
+        let mut last = "没有地址".to_string();
+        let dial = async {
+            loop {
+                if pending.is_empty() {
+                    return Err(last);
+                }
+                let has_untried = !queue.is_empty();
+                let can_launch = pending.len() < 4;
+                let delay = if can_launch {
+                    Duration::from_millis(250)
+                } else {
+                    active.first_key_value().map(|(_, (started, _))| {
+                        (*started + slot_limit).saturating_duration_since(tokio::time::Instant::now())
+                    }).unwrap_or_default()
+                };
+                let stagger = tokio::time::sleep(delay);
+                tokio::pin!(stagger);
+                tokio::select! {
+                    biased;
+                    Some((id, addr, result)) = pending.next() => {
+                        let _ = active.remove(&id);
+                        match result {
+                            Ok(Ok(conn)) => return Ok((conn, addr)),
+                            Ok(Err(e)) => last = e.to_string(),
+                            Err(_) => last = "拨号候选轮换".to_string(),
+                        }
+                        if let Some(next) = queue.pop_front() {
+                            launch!(next);
+                        }
+                    },
+                    _ = &mut stagger, if has_untried => {
+                        if can_launch {
+                            if let Some(next) = queue.pop_front() {
+                                launch!(next);
+                            }
+                        } else if let Some((_, (_, abort))) = active.first_key_value() {
+                            // The aborted future stays in pending until polled,
+                            // so the next candidate cannot exceed four active dials.
+                            abort.abort();
+                        }
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(budget, dial).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("拨号超时（{} 秒）", budget.as_secs())),
+        }
+    }
+
     /// 出口：替别的设备连到目标。不连本机地址：本机上的程序要给别人用，应当发布成服务。
     async fn serve_exit<St: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: St, target: Target) {
         let result = async {
-            let mut last = String::new();
-            for addr in self.exit_addresses(&target).await? {
-                match self.system.tcp_connect(addr).await {
-                    Ok(c) => return Ok(c),
-                    Err(e) => last = format!("出口连不上 {target}：{e}"),
-                }
-            }
-            Err(err(ErrorCode::Unreachable, last))
+            let addrs = self.exit_addresses(&target).await?;
+            self.dial_first(addrs)
+                .await
+                .map(|(conn, _)| conn)
+                .map_err(|e| err(ErrorCode::Unreachable, format!("出口连不上 {target}：{e}")))
         };
         let mut out = match result.await {
             Ok(c) => c,
@@ -4999,14 +5091,11 @@ impl<T: Transport, S: System> Node<T, S> {
             Host::Ip(ip) => vec![*ip],
             Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Dns(format!("解析不了 {name}：{e}")))?,
         };
-        let mut last = format!("{target} 没有地址");
-        for ip in ips {
-            match self.system.tcp_connect(std::net::SocketAddr::new(ip, target.port)).await {
-                Ok(c) => return Ok(Upstream::Tcp(c)),
-                Err(e) => last = format!("连不上 {target}：{e}"),
-            }
-        }
-        Err(ProxyFail::Refused(last))
+        let addrs = ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, target.port)).collect();
+        self.dial_first(addrs)
+            .await
+            .map(|(conn, _)| Upstream::Tcp(conn))
+            .map_err(|e| ProxyFail::Refused(format!("连不上 {target}：{e}")))
     }
 
     /// 经网络里的一台设备出去：对方判定授权、审计，再连到目标。
@@ -5056,18 +5145,11 @@ impl<T: Transport, S: System> Node<T, S> {
             Host::Ip(ip) => vec![*ip],
             Host::Name(name) => self.system.resolve(name).await.map_err(|e| ProxyFail::Dns(format!("解析不了上游代理 {name}：{e}")))?,
         };
-        for ip in ips {
-            if let Ok(c) = self
-                .system
-                .tcp_connect(std::net::SocketAddr::new(ip, up.port))
-                .await
-            {
-                return Ok((c, ip));
-            }
-        }
-        Err(ProxyFail::Unreachable(format!(
-            "上游代理 {upstream} 没有在运行"
-        )))
+        let addrs = ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, up.port)).collect();
+        self.dial_first(addrs)
+            .await
+            .map(|(conn, addr)| (conn, addr.ip()))
+            .map_err(|_| ProxyFail::Unreachable(format!("上游代理 {upstream} 没有在运行")))
     }
 
     /// 交给上游 SOCKS5 代理：目标原样交过去，不在本机解析。
@@ -6083,6 +6165,10 @@ mod tests {
         /// 解析时报其他错误（SERVFAIL）/ 一直不回应（超时）的名字（R155）。
         dns_fail: RefCell<std::collections::BTreeSet<String>>,
         dns_hang: RefCell<std::collections::BTreeSet<String>>,
+        /// 拨号一直不回应的地址（黑洞 IP / 无 IPv6 出口时的 v6 字面量，#407）。
+        tcp_hang: RefCell<std::collections::BTreeSet<std::net::SocketAddr>>,
+        tcp_inflight: Cell<usize>,
+        tcp_peak: Cell<usize>,
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         logs: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_route_write: Cell<bool>,
@@ -6152,6 +6238,17 @@ mod tests {
         type Pty = TestPty;
         type Tcp = DuplexStream;
         async fn tcp_connect(&self, addr: std::net::SocketAddr) -> io::Result<DuplexStream> {
+            struct InFlight<'a>(&'a Cell<usize>);
+            impl Drop for InFlight<'_> {
+                fn drop(&mut self) { self.0.set(self.0.get() - 1); }
+            }
+            let n = self.0.tcp_inflight.get() + 1;
+            self.0.tcp_inflight.set(n);
+            self.0.tcp_peak.set(self.0.tcp_peak.get().max(n));
+            let _guard = InFlight(&self.0.tcp_inflight);
+            if self.0.tcp_hang.borrow().contains(&addr) {
+                std::future::pending::<()>().await;
+            }
             self.0
                 .tcp_targets
                 .borrow_mut()
@@ -6894,6 +6991,150 @@ mod tests {
             self.state.is_killed.set(true);
             self.state.killed.notify_one();
         }
+    }
+
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_owner_roster_changes_during_actual_metadata_rpc() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"old-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),None);
+        let list=node.drive(DriveRequest::ListNet,None,server);
+        let remote=async {
+            let mut stream=incoming.recv().await.unwrap();
+            let header:RequestHeader=read_msg(&mut stream).await.unwrap();
+            assert!(matches!(&header.principal,Principal::Device));
+            assert_eq!(header.request("old-peer").unwrap(),Request::DriveInfo);
+            // The remote reply is from the already-requested old peer, but
+            // the current signed authority roster revokes it before receipt.
+            let mut changed=node.roster().unwrap();
+            changed.devices.retain(|d|d.node_id!=peer);
+            changed.version+=1;
+            node.trust.borrow_mut().roster=Some(changed.sign(&root));
+            write_response(&mut stream,&Response::DriveInfo {serving:true,workspaces:vec![("old-secret".into(),Some([9;32]))]}).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let ((),(),answer)=tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::join!(list,remote,client.rx.recv())
+        }).await.unwrap();
+        match answer {
+            Some(CtlResponse::Drive(DriveResponse::NetWorkspaces(r)))=>{
+                assert_eq!(r.state,nexus_wire::NetWorkspaceViewState::RosterChanged);
+                assert!(r.local.is_empty()&&r.workspaces.is_empty()&&r.peers.is_empty());
+                assert_eq!(r.roster_version,Some(node.roster_version()));
+            }
+            other=>panic!("unexpected R414 reply: {other:?}"),
+        }
+    }
+
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_owner_stale_roster_reply_never_pushes_metadata() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"stale-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),None);
+        let list=node.drive(DriveRequest::ListNet,None,server);
+        let remote=async {
+            let mut stream=incoming.recv().await.unwrap();
+            let header:RequestHeader=read_msg(&mut stream).await.unwrap();
+            assert!(matches!(&header.principal,Principal::Device));
+            assert_eq!(header.request("stale-peer").unwrap(),Request::DriveInfo);
+            write_response(&mut stream,&Response::Error(err(ErrorCode::StaleRoster,"stale fixture"))).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let ((),(),answer)=tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::join!(list,remote,client.rx.recv())
+        }).await.unwrap();
+        match answer {
+            Some(CtlResponse::Drive(DriveResponse::NetWorkspaces(r)))=>{
+                assert_eq!(r.state,nexus_wire::NetWorkspaceViewState::Partial);
+                assert!(r.local.is_empty()&&r.workspaces.is_empty());
+                assert_eq!(r.peers.len(),1);
+                assert_eq!(r.peers[0].state,nexus_wire::NetWorkspacePeerState::Error);
+                assert!(r.peers[0].serving.is_none());
+            }
+            other=>panic!("unexpected R414 reply: {other:?}"),
+        }
+        assert!(incoming.try_recv().is_err(),"read-only ListNet opened a roster push RPC");
+    }
+
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_owner_roster_epoch_cancels_inflight_probe() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"old-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),None);
+        let (done_tx,done_rx)=tokio::sync::oneshot::channel();
+        let list=async {
+            node.drive(DriveRequest::ListNet,None,server).await;
+            done_tx.send(()).unwrap();
+        };
+        let remote=async {
+            let mut stream=incoming.recv().await.unwrap();
+            let header:RequestHeader=read_msg(&mut stream).await.unwrap();
+            assert_eq!(header.request("old-peer").unwrap(),Request::DriveInfo);
+            // Hold the old stream open without answering. The epoch must
+            // cancel it even if the final roster value looks identical.
+            node.roster_epoch.send_modify(|v| *v+=1);
+            done_rx.await.unwrap();
+            drop(stream);
+        };
+        let ((),(),answer)=tokio::time::timeout(Duration::from_secs(1),async {
+            tokio::join!(list,remote,client.rx.recv())
+        }).await.unwrap();
+        match answer {
+            Some(CtlResponse::Drive(DriveResponse::NetWorkspaces(r)))=>{
+                assert_eq!(r.state,nexus_wire::NetWorkspaceViewState::RosterChanged);
+                assert!(r.local.is_empty()&&r.workspaces.is_empty()&&r.peers.is_empty());
+            }
+            other=>panic!("unexpected R414 reply: {other:?}"),
+        }
+        assert!(incoming.try_recv().is_err());
+    }
+
+    /// covers: R414
+    #[tokio::test]
+    async fn r414_agent_list_net_never_opens_owner_remote_probe() {
+        use nexus_wire::{DriveRequest,DriveResponse};
+        let peer=NodeId([2;32]);
+        let (tx,mut incoming)=mpsc::unbounded_channel();
+        let node=Node::new(TestTransport {id:0,network:Some((peer,tx))},TestSystem(Rc::default()),"home").unwrap();
+        node.init(None).unwrap();
+        let root=SecretKey::from_seed(node.trust.borrow().root_key.unwrap());
+        let mut roster=node.roster().unwrap();
+        roster.devices.push(Device {node_id:peer,name:"private-peer".into(),role:DeviceRole::Member,added_at:Timestamp(1)});
+        roster.version+=1;
+        node.trust.borrow_mut().roster=Some(roster.sign(&root));
+        let issued=node.agent_issue("reader".into(),&["drive.read@*/drive/allowed".into()],10000).unwrap();
+        let agent=AgentCredential::decode(&issued.credential).unwrap();
+        let ((_,_,server),mut client)=ctl_session(CtlRequest::Drive(DriveRequest::ListNet),Some(agent.clone()));
+        tokio::time::timeout(Duration::from_secs(1),node.drive(DriveRequest::ListNet,Some(agent),server)).await.unwrap();
+        assert!(matches!(client.rx.recv().await,Some(CtlResponse::Drive(DriveResponse::Workspaces(rows))) if rows.is_empty()));
+        assert!(incoming.try_recv().is_err(),"Agent ListNet opened an owner-device remote probe");
     }
 
     /// FP-7.1-02：不认识的请求得到说明版本的回应，而不是连接被断开。

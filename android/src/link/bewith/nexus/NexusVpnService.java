@@ -990,24 +990,33 @@ public class NexusVpnService extends VpnService {
         try {
             InetSocketAddress local = new InetSocketAddress(InetAddress.getByName(src), srcPort);
             InetSocketAddress remote = new InetSocketAddress(InetAddress.getByName(dst), dstPort);
-            int uid = getSystemService(ConnectivityManager.class).getConnectionOwnerUid(protocol, local, remote);
-            String[] packages = uid < 0 ? null : getPackageManager().getPackagesForUid(uid);
-            if (packages == null || packages.length == 0) {
-                return null;
-            }
-            Map<String, String> routes = appRoutes;
-            String route = routes.getOrDefault(packages[0], "");
-            for (String name : packages) {
-                if (!route.equals(routes.getOrDefault(name, ""))) {
-                    return null;
+            ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+            int uid = connectivity.getConnectionOwnerUid(protocol, local, remote);
+            // #407：流刚建立时 netd 的 socket 记录可能还没就绪（UDP 尤其明显），
+            // 一次查不到就整流拒绝会把应用的旁路连接打成黑洞。短暂重试几次，
+            // 仍查不到才按未知归属拒绝（fail-closed 边界不变）。
+            for (int attempt = 0; uid < 0 && attempt < 3; attempt++) {
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
+                uid = connectivity.getConnectionOwnerUid(protocol, local, remote);
             }
-            String configured = configuredUids.get(uid);
-            if (configured != null && !configured.equals(route)) {
+            boolean sameProfile = uid >= 0 &&
+                android.os.Process.myUserHandle().equals(UserHandle.getUserHandleForUid(uid));
+            String[] packages = sameProfile ? getPackageManager().getPackagesForUid(uid) : null;
+            String route = AppRouting.agreedLegacyRoute(sameProfile, packages, appRoutes, configuredUids.get(uid));
+            if (route == null) {
                 return null;
             }
             String packageName = packages.length == 1 ? attributedPackage(uid, packages[0]) : null;
-            // Shared UIDs and matches from another profile do not identify a unique local app.
+            // A single package that cannot be verified is not a shared UID.
+            if (packages.length == 1 && packageName == null) {
+                return null;
+            }
+            // Shared UIDs carry only the verified whole-app route, no unique app identity.
             return new String[] {route, packageName};
         } catch (RuntimeException | UnknownHostException e) {
             return null;

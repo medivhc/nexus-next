@@ -104,9 +104,13 @@ fn decision_chain_keeps_hard_constraints_first() {
     assert_eq!(layer("other.test:443", &app(BROWSER)).0, Layer::Global);
     assert_eq!(layer("www.example.com:443", &app(OTHER)), (Layer::Global, Decision::Default(Outbound::Direct)));
     assert_eq!(layer("www.example.com:443", &TunRouting::FakeIp), (Layer::Global, Decision::Default(Outbound::Direct)));
-    // fail-closed：接管了却认不出应用，或未分类的全量接管。
-    let unknown = TunRouting::Application { outbound: Some(Outbound::Direct), app_id: None };
+    // fail-closed：接管了却认不出应用且平台没有给出已配置出口，或未分类的全量接管。
+    let unknown = TunRouting::Application { outbound: None, app_id: None };
     assert_eq!(layer("www.example.com:443", &unknown).1, Decision::Default(Outbound::Reject));
+    // #407：共享 UID 时 Java 已确认该 UID 下全部包的 route 一致才给出 legacy 出口，
+    // app_id 为空只是无法唯一命名应用，不能因此把已配置的整应用出口丢掉拒绝。
+    let shared = TunRouting::Application { outbound: Some(via_home.clone()), app_id: None };
+    assert_eq!(layer("other.test:443", &shared), (Layer::AppDefault, Decision::Default(via_home.clone())));
     assert_eq!(layer("other.test:443", &TunRouting::FullCapture).1, Decision::Default(Outbound::Reject));
     // 已建立连接的复核同样按四层：浏览器经 home 的连接被允许。
     assert!(phone.policy_flow_permitted(&Target::parse("www.example.com:443").unwrap(), &app(BROWSER), None));
@@ -134,6 +138,32 @@ fn decision_chain_keeps_hard_constraints_first() {
     phone.route_app_rm(1).unwrap();
     assert_eq!(phone.route_app_rm(1).unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(layer("www.example.com:443", &app(BROWSER)).0, Layer::Global);
+}
+
+/// #407：共享 UID 只能保留已验证且不会遮蔽交叉规则的整应用出口。
+#[test]
+fn unknown_shared_uid_cannot_override_matching_app_domain_policy() {
+    let (phone, _home, _requests) = pair();
+    configure(&phone);
+    phone.route_app_add(cross("private.example.net", Outbound::Reject)).unwrap();
+    let layer = |target: &str, routing: &TunRouting| {
+        let layered = phone.managed_route_layer(&Target::parse(target).unwrap(), routing);
+        (layered.layer, layered.decision)
+    };
+    let direct = TunRouting::Application { outbound: Some(Outbound::Direct), app_id: None };
+    let via_home = TunRouting::Application { outbound: Some(Outbound::Exit("home".into())), app_id: None };
+    // The prior unknown attribution with a legacy direct route must not bypass
+    // this app-domain exit (the matching app may actually be the browser).
+    assert_eq!(layer("www.example.com:443", &direct), (Layer::AppDefault, Decision::Default(Outbound::Reject)));
+    // Nor can an agreed shared-UID exit bypass a matching deny rule.
+    assert_eq!(layer("private.example.net:443", &via_home), (Layer::AppDefault, Decision::Default(Outbound::Reject)));
+    // No app-domain rule can match this target, so the verified legacy
+    // assignment is still usable; shared UID is not a blanket rejection.
+    assert_eq!(layer("other.test:443", &via_home), (Layer::AppDefault, Decision::Default(Outbound::Exit("home".into()))));
+    assert_eq!(layer("other.test:443", &direct), (Layer::AppDefault, Decision::Default(Outbound::Direct)));
+    // Global hard policy still wins before ambiguous attribution.
+    assert_eq!(layer("x.blocked.example.com:443", &direct).0, Layer::Hard);
+    assert!(!phone.policy_flow_permitted(&Target::parse("www.example.com:443").unwrap(), &direct, None));
 }
 
 /// FP-R150-06：本机只接受本平台的选择器，出口要先存在。

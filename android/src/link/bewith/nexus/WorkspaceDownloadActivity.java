@@ -113,7 +113,7 @@ public final class WorkspaceDownloadActivity extends Activity {
         registeredStart.setText("确认来源及网络后下载");
         registeredStart.setContentDescription("workspace_download_registered_start");
         registeredStart.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { prepareRegistered(); }
+            @Override public void onClick(View v) { prepareRegistered(false); }
         });
         column.addView(registeredStart);
         cancelRegistered = new Button(this);
@@ -228,6 +228,11 @@ public final class WorkspaceDownloadActivity extends Activity {
 
     private void resumeDownload() {
         if (preparing || pendingConfirmation != null) return;
+        WorkspaceDownloadJob.Snapshot job = JOBS.snapshot();
+        if (job != null && job.request.mode == WorkspaceDownloadJob.Mode.REGISTERED_SOURCE) {
+            prepareRegistered(true);
+            return;
+        }
         try {
             NetworkProfiles.Selection current = activeSelection();
             if (!sameSelection(current)) {
@@ -277,18 +282,20 @@ public final class WorkspaceDownloadActivity extends Activity {
         }
     }
 
-    private void prepareRegistered() {
+    private void prepareRegistered(final boolean recovery) {
         if (!resumed || preparing || pendingConfirmation != null) return;
         final NetworkProfiles.Selection current;
         final WorkspaceDownloadJob.Request request;
         try {
             current = activeSelection();
             if (!sameSelection(current)) throw new IOException("网络变更");
-            request = new WorkspaceDownloadJob.Request(current.profile.id, current.dataDir,
-                    WorkspaceDownloadJob.workspacePath(path.getText().toString()),
-                    WorkspaceDownloadJob.pinnedCommit(commit.getText().toString()),
-                    java.util.UUID.randomUUID().toString(), WorkspaceDownloadJob.Mode.REGISTERED_SOURCE,
-                    sourceId.getText().toString().trim(), 1);
+            request = recovery
+                    ? JOBS.registeredRecoveryRequest(current.profile.id, current.dataDir)
+                    : new WorkspaceDownloadJob.Request(current.profile.id, current.dataDir,
+                        WorkspaceDownloadJob.workspacePath(path.getText().toString()),
+                        WorkspaceDownloadJob.pinnedCommit(commit.getText().toString()),
+                        java.util.UUID.randomUUID().toString(), WorkspaceDownloadJob.Mode.REGISTERED_SOURCE,
+                        sourceId.getText().toString().trim(), 1);
         } catch (Exception error) {
             Toast.makeText(this, "请检查固定版本、文件及已登记来源", Toast.LENGTH_LONG).show();
             return;
@@ -319,14 +326,14 @@ public final class WorkspaceDownloadActivity extends Activity {
                         }
                         pendingConfirmation = result;
                         render();
-                        showRegisteredConfirmation(result);
+                        showRegisteredConfirmation(result, recovery);
                     }
                 });
             }
         }, "registered-source-confirmation").start();
     }
 
-    private void showRegisteredConfirmation(final RegisteredWorkspaceDispatch prepared) {
+    private void showRegisteredConfirmation(final RegisteredWorkspaceDispatch prepared, final boolean recovery) {
         String[] choices = new String[prepared.candidates.size()];
         for (int i = 0; i < choices.length; i++) {
             WorkspaceNetworkScope.Candidate c = prepared.candidates.get(i);
@@ -343,6 +350,8 @@ public final class WorkspaceDownloadActivity extends Activity {
         addText(panel, "文件：" + prepared.request.path + "\n版本：" + prepared.request.commit
                 + "\n内容：" + prepared.manifest + "\n大小：" + prepared.size + " 字节"
                 + "\nHTTPS 主机：" + prepared.hostname + "\n证书 SHA-256：" + prepared.leaf
+                + "\n任务：" + prepared.request.jobId
+                + (recovery ? "\n重新确认原任务；不沿用旧连接许可。" : "")
                 + "\n仅使用所选连接；选择蜂窝或计费连接即明确授权该路径。");
         android.widget.RadioGroup group = new android.widget.RadioGroup(this);
         group.setOrientation(LinearLayout.VERTICAL);
@@ -371,7 +380,10 @@ public final class WorkspaceDownloadActivity extends Activity {
                     try {
                         if (!sameSelection(activeSelection())) throw new IOException("网络已切换");
                         WorkspaceNetworkScope.Candidate chosen = prepared.candidates.get(selected[0]);
-                        JOBS.startConfirmedRegistered(prepared.confirm(chosen, chosen.metered, chosen.cellular));
+                        WorkspaceDownloadJob.ApprovedRegistered approved =
+                                prepared.confirm(chosen, chosen.metered, chosen.cellular);
+                        if (recovery) JOBS.startReconfirmedRegistered(approved);
+                        else JOBS.startConfirmedRegistered(approved);
                         render();
                     } catch (Exception error) {
                         Toast.makeText(WorkspaceDownloadActivity.this, "确认失效或已有任务，请重新确认", Toast.LENGTH_LONG).show();
@@ -528,7 +540,9 @@ public final class WorkspaceDownloadActivity extends Activity {
         sourceId.setEnabled(editable);
         registeredStart.setEnabled(editable);
         cancelRegistered.setVisibility(running && registered ? View.VISIBLE : View.GONE);
-        boolean canResume = own && !registered && job.result.phase == WorkspaceDownloadJob.Phase.FAILED;
+        boolean canResume = own && job.result.phase == WorkspaceDownloadJob.Phase.FAILED;
+        resume.setText(registered ? "重新确认并继续上次下载" : "继续上次下载");
+        resume.setContentDescription(registered ? "workspace_download_registered_resume" : "workspace_download_resume");
         resume.setEnabled(canResume && editable);
         resume.setVisibility(canResume ? View.VISIBLE : View.GONE);
         progress.setVisibility(running && own ? View.VISIBLE : View.GONE);

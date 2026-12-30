@@ -1,6 +1,6 @@
 //! Local R120 forwarding evidence. Only classified metadata enters the bounded ring.
 
-use crate::{Device, Node, ProxyFail};
+use crate::{Device, Node, ProxyFail, TunRouting};
 use nexus_core_proto::{NodeId, PathKind};
 use nexus_fabric::Transport;
 use nexus_net_core::route::{Decision, Matcher, Outbound};
@@ -334,10 +334,12 @@ impl<T: Transport, S: System> Node<T, S> {
         protocol: FlowProtocol,
         reason: &str,
     ) {
-        let target = Target {
+        // #407：假 IP 反查回域名，诊断里才能看出被拒的是哪条旁路流；
+        // 反查不到才退回字面 IP。目标在记录里仍是脱敏的 host# 形式。
+        let target = self.tun_target(dst, &TunRouting::FakeIp).unwrap_or(Target {
             host: Host::Ip(dst.ip()),
             port: dst.port(),
-        };
+        });
         let mut trace = self.new_flow(&target, protocol, "tun", None, "reject", reason);
         trace.blocked(reason);
         self.finish_flow(trace, None);
