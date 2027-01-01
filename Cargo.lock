@@ -3119,8 +3119,13 @@ dependencies = [
  "nexus-fabric",
  "nexus-fabric-iroh",
  "nexus-fabric-sim",
+ "nexus-mesh",
+ "nexus-mesh-core",
  "nexus-net-core",
+ "nexus-proxy",
+ "nexus-proxy-core",
  "nexus-runtime",
+ "nexus-sys",
  "nexus-sys-real",
  "nexus-testkit",
  "nexus-web-core",
@@ -3128,6 +3133,7 @@ dependencies = [
  "nexus-wire",
  "nix 0.31.3",
  "p256 0.14.0",
+ "postcard",
  "qrcode",
  "rcgen",
  "ring",
@@ -3149,6 +3155,7 @@ dependencies = [
  "tun-rs",
  "url",
  "webpki-roots",
+ "zeroize",
  "zip",
 ]
 
@@ -3177,6 +3184,8 @@ dependencies = [
  "nix 0.31.3",
  "ring",
  "socket2",
+ "tempfile",
+ "tun-rs",
 ]
 
 [[package]]
@@ -3255,6 +3264,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "nexus-dataplane",
  "nexus-mesh-core",
  "noq",
  "postcard",

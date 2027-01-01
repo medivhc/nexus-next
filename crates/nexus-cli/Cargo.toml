@@ -27,11 +27,18 @@ nexus-net-core.workspace = true
 nexus-drive-core.workspace = true
 nexus-core-proto.workspace = true
 nexus-wire.workspace = true
+nexus-sys.workspace = true
 nexus-sys-real.workspace = true
 nexus-fabric.workspace = true
 nexus-fabric-iroh.workspace = true
 nexus-runtime.workspace = true
 nexus-web-core.workspace = true
+nexus-mesh-core.workspace = true
+nexus-mesh.workspace = true
+nexus-proxy-core.workspace = true
+nexus-proxy = { workspace = true, features = ["insecure-dns-lab"] }
+postcard.workspace = true
+zeroize = { version = "1", default-features = false }
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true

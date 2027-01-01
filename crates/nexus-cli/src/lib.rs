@@ -38,6 +38,7 @@ pub mod management_inbox;
 mod management_signed;
 mod management_sensors;
 mod management_socks5;
+pub mod mesh_v2;
 pub mod policy_validate;
 pub mod proxy_engine;
 pub mod route_optimize_cli;
@@ -232,6 +233,8 @@ pub enum Cmd {
         #[arg(long = "managed-service", value_name = "UNIT.service=/path/to/netns", value_parser = daemon::ManagedServiceBinding::parse)]
         managed_services: Vec<daemon::ManagedServiceBinding>,
         #[command(flatten)]
+        mesh_v2: Box<MeshV2Args>,
+        #[command(flatten)]
         anchor: Box<AnchorArgs>,
     },
     /// 在第一台设备上建立你的网络
@@ -305,6 +308,11 @@ pub enum Cmd {
     ProxyEngine {
         #[command(subcommand)]
         cmd: ProxyEngineCmd,
+    },
+    /// Mesh v2 管理工具：由管理设备为已验签名册成员签发 MembershipProof（R401 / R413）
+    Mesh {
+        #[command(subcommand)]
+        cmd: mesh_v2::MeshCmd,
     },
     /// 本机的同机标签（R148）：给出标签时设置，--clear 清除，省略时查看本机的同机归属与能力标签。
     /// 同一台物理主机上的几个常驻程序设同一个标签，nexus ls 就会提示它们同机。标签不进名册
@@ -1210,6 +1218,54 @@ pub struct AnchorArgs {
 impl AnchorArgs {
     pub fn enabled(&self) -> bool {
         self.anchor.is_some() || self.anchor_dev.is_some()
+    }
+}
+
+/// 可选双轨 Mesh v2 守护进程接入参数（R413；默认 `legacy` 不启用）。
+#[derive(clap::Args, Debug, Clone)]
+pub struct MeshV2Args {
+    /// 传输后端选择：legacy（默认，零改动）或 mesh-v2（opt-in 接入）。也可用环境变量 NEXUS_TRANSPORT_BACKEND 设置
+    #[arg(long = "transport-backend", value_name = "legacy|mesh-v2")]
+    pub transport_backend: Option<String>,
+    /// Mesh v2 UDP 监听地址（默认构建仅允许本机回环地址，例如 127.0.0.1:0）
+    #[arg(long = "mesh-v2-listen", value_name = "地址:端口")]
+    pub mesh_v2_listen: Option<String>,
+    /// 非管理节点的 Mesh v2 成员凭证 JSON 文件路径（默认 <data_dir>/mesh_v2_proof.json）
+    #[arg(long = "mesh-v2-proof", value_name = "文件")]
+    pub mesh_v2_proof: Option<PathBuf>,
+    /// Mesh v2 原生代理（NativeProxyEngine）监听地址，只能是本机回环地址
+    #[arg(long = "mesh-v2-proxy", value_name = "地址:端口")]
+    pub mesh_v2_proxy: Option<String>,
+    /// Mesh v2 Split DNS / MagicDNS 监听地址，只能是本机回环地址
+    #[arg(long = "mesh-v2-dns", value_name = "地址:端口")]
+    pub mesh_v2_dns: Option<String>,
+    /// 指定已验签名册中对端节点的直连引导地址（可重复，格式：节点名=地址:端口）
+    #[arg(long = "mesh-v2-peer", value_name = "节点名=地址:端口")]
+    pub mesh_v2_peer: Vec<String>,
+    /// 授权端点引荐者设备名（可重复，必须存在于已验签 SignedRoster 且非本机）
+    #[arg(long = "mesh-v2-introducer", value_name = "节点名")]
+    pub mesh_v2_introducer: Vec<String>,
+    /// 可选打开真实 OS L3 TUN 网卡并启用 Mesh L3 / DNS / FakeIP 统一分流环路（需要管理员权限）
+    #[arg(long = "mesh-v2-tun", value_name = "网卡名")]
+    pub mesh_v2_tun: Option<String>,
+    /// 最低接受的 MembershipProof 纪元号（默认 1，配合撤销轮换使用）
+    #[arg(long = "mesh-v2-min-epoch", value_name = "纪元", default_value_t = 1)]
+    pub mesh_v2_min_epoch: u64,
+}
+
+impl Default for MeshV2Args {
+    fn default() -> Self {
+        Self {
+            transport_backend: None,
+            mesh_v2_listen: None,
+            mesh_v2_proof: None,
+            mesh_v2_proxy: None,
+            mesh_v2_dns: None,
+            mesh_v2_peer: Vec::new(),
+            mesh_v2_introducer: Vec::new(),
+            mesh_v2_tun: None,
+            mesh_v2_min_epoch: 1,
+        }
     }
 }
 
@@ -2768,6 +2824,9 @@ pub async fn run_client<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &Cmd, ctl: &
         }
         Cmd::ProxyEngine { .. } => {
             return fail(sink, EXIT_USAGE, "usage", "proxy-engine 需由 nexus 可执行文件直接运行");
+        }
+        Cmd::Mesh { .. } => {
+            return fail(sink, EXIT_USAGE, "usage", "mesh 需由 nexus 可执行文件直接运行");
         }
         Cmd::Route { cmd: RouteCmd::Optimize { .. } } => {
             return fail(sink, EXIT_USAGE, "usage", "route optimize 需由 nexus 可执行文件直接运行");

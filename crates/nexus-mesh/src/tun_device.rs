@@ -5,6 +5,7 @@
 //! - 在无特权容器/单测中支持 `VirtualChannel` 注入原始 IPv4/IPv6 包，共享同一条 `MeshDaemon` 转发热路径。
 
 use std::io;
+#[cfg(not(target_os = "android"))]
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -29,7 +30,17 @@ pub enum L3TunInterface {
 }
 
 impl L3TunInterface {
+    /// Android 的 TUN 文件描述符由 `VpnService` 提供，`tun-rs` 的 `DeviceBuilder` 在该目标不可用。
+    #[cfg(target_os = "android")]
+    pub fn open_real(_name: &str, _ipv4: VirtualIpv4, _prefix: u8, _mtu: u16) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "real TUN via tun-rs is not available on Android; use VpnService",
+        ))
+    }
+
     /// 打开真实操作系统 L3 TUN 网卡并配置虚拟 IPv4（`100.64.0.0/10`）。
+    #[cfg(not(target_os = "android"))]
     pub fn open_real(name: &str, ipv4: VirtualIpv4, prefix: u8, mtu: u16) -> io::Result<Self> {
         let mut builder = tun_rs::DeviceBuilder::new();
         #[cfg(target_os = "macos")]
