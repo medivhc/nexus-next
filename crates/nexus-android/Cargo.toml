@@ -12,11 +12,15 @@ crate-type = ["cdylib", "rlib"]
 nexus-cli = { path = "../nexus-cli" }
 nexus-fabric.workspace = true
 nexus-fabric-iroh.workspace = true
+nexus-mesh-core.workspace = true
+nexus-mobile-core.workspace = true
 nexus-net-core.workspace = true
 nexus-core-proto.workspace = true
 nexus-runtime.workspace = true
+nexus-sys.workspace = true
 nexus-sys-real.workspace = true
 nexus-wire.workspace = true
+postcard.workspace = true
 tun-rs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde_json.workspace = true

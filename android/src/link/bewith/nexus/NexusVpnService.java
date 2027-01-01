@@ -4,8 +4,10 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -17,11 +19,13 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.util.Log;
@@ -332,8 +336,44 @@ public class NexusVpnService extends VpnService {
     private volatile boolean hadNetwork;
     private volatile boolean networkBack;
     private Runnable pendingRestart;
+    /** 仅当主界面处于前台可见时，按节流窗口唤醒事件驱动通知器；退后台/息屏零唤醒（R409）。 */
+    static void onForegroundTick() {
+        long now = SystemClock.elapsedRealtime();
+        ApprovalNotifier.onForegroundTick(now);
+        PolicyNotifier.onForegroundTick(now);
+    }
+
     /** 上次记进诊断日志的网络概况（R174）：变化时才记。 */
     private volatile String lastNetworkSummary = "";
+    /** R409：四档电源策略、设备环境快照、场景自动切档广播与息屏降档一次性定时器。 */
+    private volatile MobilePowerController.EffectivePolicy effectivePolicy;
+    private MobilePowerController.Environment deviceEnv;
+    private MobilePowerController.Rules powerRules;
+    private BroadcastReceiver deviceEnvReceiver;
+    private BroadcastReceiver packageReceiver;
+    private Runnable pendingQuiesce;
+    /** R410：桥接 Rust 有界真 LRU UID→Package 缓存（单调毫秒时钟）。 */
+    private final UidRouteResolver.Cache nativeUidCache = new UidRouteResolver.Cache() {
+        @Override
+        public String get(int uid, long nowMs) {
+            return NexusCore.nativeUidCacheGet(uid, nowMs);
+        }
+
+        @Override
+        public void insert(int uid, String packageName, long nowMs) {
+            NexusCore.nativeUidCacheInsert(uid, packageName, nowMs);
+        }
+
+        @Override
+        public void invalidate(int uid) {
+            NexusCore.nativeUidCacheInvalidate(uid);
+        }
+
+        @Override
+        public void clear() {
+            NexusCore.nativeUidCacheClear();
+        }
+    };
 
     private static final class CaptureState {
         final boolean full;
@@ -695,17 +735,23 @@ public class NexusVpnService extends VpnService {
                 recoverManagedCapture(captureGeneration, e.toString());
             }
             watchNetworks(powerMode);
+            registerMobileReceivers();
             runningProfile = profile;
             runningCaptureService = this;
+            MobilePowerController.EffectivePolicy activePolicy = effectivePolicy;
+            boolean idlePollTimers = activePolicy != null && activePolicy.idlePollTimersEnabled;
             if (approvals == null) {
                 approvals = new ApprovalNotifier(this, profile);
             }
+            approvals.setIdlePollTimersEnabled(idlePollTimers);
             approvals.start();
             if (policyNotices == null) {
                 policyNotices = new PolicyNotifier(this, profile);
             }
+            policyNotices.setIdlePollTimersEnabled(idlePollTimers);
             policyNotices.start();
             startStatus();
+            ShellDiag.event(this, "mobile.memory_budget", "status", NexusCore.nativeMemoryBudgetStatus());
             Log.i(TAG, "已启动：" + name);
             ShellDiag.event(this, "vpn.started",
                 "relay", summaryFor(connectionJson, relayOverride, true),
@@ -850,6 +896,7 @@ public class NexusVpnService extends VpnService {
                 restartForManagedCapture();
             }
         }, 100);
+        PolicyNotifier.pollSoon(500L);
         return "";
     }
 
@@ -886,6 +933,7 @@ public class NexusVpnService extends VpnService {
         try {
             startCaptureRuntime(sPowerMode);
             report();
+            PolicyNotifier.pollSoon(500L);
         } catch (IOException | RuntimeException e) {
             if (capture.activating) {
                 recoverManagedCapture(captureGeneration, e.toString());
@@ -926,6 +974,7 @@ public class NexusVpnService extends VpnService {
         if (current == null) {
             return "null";
         }
+        PolicyNotifier.pollSoon(500L);
         return new JSONObject()
             .put("scope", new JSONObject().put("full", current.full).put("bypass", new JSONArray(current.bypass)))
             .put("protected", canRebuildManagedCapture())
@@ -1006,18 +1055,19 @@ public class NexusVpnService extends VpnService {
             }
             boolean sameProfile = uid >= 0 &&
                 android.os.Process.myUserHandle().equals(UserHandle.getUserHandleForUid(uid));
-            String[] packages = sameProfile ? getPackageManager().getPackagesForUid(uid) : null;
-            String route = AppRouting.agreedLegacyRoute(sameProfile, packages, appRoutes, configuredUids.get(uid));
-            if (route == null) {
-                return null;
-            }
-            String packageName = packages.length == 1 ? attributedPackage(uid, packages[0]) : null;
-            // A single package that cannot be verified is not a shared UID.
-            if (packages.length == 1 && packageName == null) {
-                return null;
-            }
-            // Shared UIDs carry only the verified whole-app route, no unique app identity.
-            return new String[] {route, packageName};
+            final PackageManager pm = getPackageManager();
+            return UidRouteResolver.resolve(uid, sameProfile, SystemClock.elapsedRealtime(),
+                appRoutes, configuredUids, nativeUidCache, new UidRouteResolver.PackageLookup() {
+                    @Override
+                    public String[] packagesForUid(int targetUid) {
+                        return pm.getPackagesForUid(targetUid);
+                    }
+
+                    @Override
+                    public String attributedPackage(int targetUid, String pkgName) {
+                        return NexusVpnService.this.attributedPackage(targetUid, pkgName);
+                    }
+                });
         } catch (RuntimeException | UnknownHostException e) {
             return null;
         }
@@ -1036,6 +1086,7 @@ public class NexusVpnService extends VpnService {
 
     /** JNI 预检应用绑定，结果用于本次策略校验。 */
     private String[] validateManagedApp(String packageName, boolean bypass) {
+        PolicyNotifier.pollSoon(500L);
         if (Build.VERSION.SDK_INT < 29) {
             return new String[] {"unsupported", "按应用分流需要 Android 10 或更高版本"};
         }
@@ -1143,15 +1194,17 @@ public class NexusVpnService extends VpnService {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        String trimJson = NexusCore.nativeOnTrimMemory(level, SystemClock.elapsedRealtime());
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
-            ShellDiag.event(this, "service.trim_memory", "level", level);
+            ShellDiag.event(this, "service.trim_memory", "level", level, "result", trimJson);
         }
     }
 
     @Override
     public void onLowMemory() {
         super.onLowMemory();
-        ShellDiag.event(this, "service.low_memory");
+        String trimJson = NexusCore.nativeOnTrimMemory(TRIM_MEMORY_COMPLETE, SystemClock.elapsedRealtime());
+        ShellDiag.event(this, "service.low_memory", "result", trimJson);
     }
 
     @Override
@@ -1332,16 +1385,213 @@ public class NexusVpnService extends VpnService {
         applyPowerMode(powerMode, false);
     }
 
-    private void applyPowerMode(String requested, boolean persist) {
-        String normalized = requested == null ? "balanced" : requested.trim().toLowerCase();
-        boolean wantCellular = NexusCore.nativeShouldKeepCellular(normalized);
-        sPowerMode = wantCellular ? "realtime" : ("powersave".equals(normalized) ? "powersave" : "balanced");
-        if (persist) {
+    private void registerSystemReceiver(BroadcastReceiver receiver, IntentFilter filter) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(receiver, filter);
+        }
+    }
+
+    private boolean isWifiPresentLocked() {
+        for (String kind : networkTypes.values()) {
+            if ("wifi".equals(kind)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private MobilePowerController.Environment seedDeviceEnvironment() {
+        boolean screenOn = true;
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null) {
+                screenOn = pm.isInteractive();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        boolean charging = false;
+        int batteryPct = 100;
+        try {
+            Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery != null) {
+                int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                int plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                charging = plugged != 0
+                    || status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL;
+                int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                if (level >= 0 && scale > 0) {
+                    batteryPct = Math.max(0, Math.min(100, (level * 100) / scale));
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        boolean onWifi;
+        synchronized (ifaces) {
+            onWifi = isWifiPresentLocked();
+        }
+        long now = SystemClock.elapsedRealtime();
+        return new MobilePowerController.Environment(charging, onWifi, screenOn, screenOn ? -1L : now, batteryPct);
+    }
+
+    private synchronized void registerMobileReceivers() {
+        if (packageReceiver == null) {
+            packageReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) {
+                        return;
+                    }
+                    int uid = intent.getIntExtra(Intent.EXTRA_UID, -1);
+                    UidRouteResolver.onPackageChanged(uid, nativeUidCache);
+                }
+            };
+            IntentFilter pkgFilter = new IntentFilter();
+            pkgFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
+            pkgFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+            pkgFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+            pkgFilter.addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED);
+            pkgFilter.addDataScheme("package");
+            try {
+                registerSystemReceiver(packageReceiver, pkgFilter);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "注册包变更监听失败", e);
+                packageReceiver = null;
+            }
+        }
+        if (deviceEnvReceiver == null) {
+            deviceEnvReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null || intent.getAction() == null) {
+                        return;
+                    }
+                    handleDeviceEnvironmentBroadcast(intent.getAction());
+                }
+            };
+            IntentFilter envFilter = new IntentFilter();
+            envFilter.addAction(Intent.ACTION_SCREEN_ON);
+            envFilter.addAction(Intent.ACTION_SCREEN_OFF);
+            envFilter.addAction(Intent.ACTION_POWER_CONNECTED);
+            envFilter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            envFilter.addAction(Intent.ACTION_BATTERY_LOW);
+            envFilter.addAction(Intent.ACTION_BATTERY_OKAY);
+            try {
+                registerSystemReceiver(deviceEnvReceiver, envFilter);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "注册电源环境监听失败", e);
+                deviceEnvReceiver = null;
+            }
+        }
+    }
+
+    private synchronized void unregisterMobileReceivers() {
+        if (pendingQuiesce != null) {
+            main.removeCallbacks(pendingQuiesce);
+            pendingQuiesce = null;
+        }
+        if (packageReceiver != null) {
+            try {
+                unregisterReceiver(packageReceiver);
+            } catch (RuntimeException ignored) {
+            }
+            packageReceiver = null;
+        }
+        if (deviceEnvReceiver != null) {
+            try {
+                unregisterReceiver(deviceEnvReceiver);
+            } catch (RuntimeException ignored) {
+            }
+            deviceEnvReceiver = null;
+        }
+    }
+
+    private synchronized void handleDeviceEnvironmentBroadcast(String action) {
+        MobilePowerController.Environment current = deviceEnv != null ? deviceEnv : seedDeviceEnvironment();
+        long now = SystemClock.elapsedRealtime();
+        if (Intent.ACTION_SCREEN_ON.equals(action)) {
+            deviceEnv = current.withScreenOn(true, now);
+        } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+            deviceEnv = current.withScreenOn(false, now);
+        } else if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
+            deviceEnv = current.withCharging(true);
+        } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+            deviceEnv = current.withCharging(false);
+        } else if (Intent.ACTION_BATTERY_LOW.equals(action)) {
+            deviceEnv = current.withBatteryPct(MobilePowerController.DEFAULT_LOW_BATTERY_PCT);
+        } else if (Intent.ACTION_BATTERY_OKAY.equals(action)) {
+            deviceEnv = seedDeviceEnvironment();
+        } else {
+            return;
+        }
+        evaluateEffectivePowerPolicy(false);
+    }
+
+    private synchronized void applyPowerMode(String requested, boolean persist) {
+        String normalized = MobilePowerController.normalizeRequestedMode(requested);
+        sPowerMode = normalized;
+        powerRules = MobilePowerController.Rules.forMode(normalized);
+        if (deviceEnv == null) {
+            deviceEnv = seedDeviceEnvironment();
+        }
+        if (persist && profile != null) {
             writeSmallFile(new File(profileDirectory(), POWER_MODE_FILE), sPowerMode);
         }
-        // R281：同步给运行中的核心；核心尚未就绪时记录并等下次启动（nativeStart 已带模式）。
-        if (sRunning && profile != null) {
-            boolean synced = NexusCore.nativeSetPowerMode(profileDirectory().getAbsolutePath(), sPowerMode);
+        evaluateEffectivePowerPolicy(true);
+    }
+
+    private synchronized void evaluateEffectivePowerPolicy(boolean logModeLine) {
+        MobilePowerController.Rules rules = powerRules != null
+            ? powerRules : MobilePowerController.Rules.forMode(sPowerMode);
+        MobilePowerController.Environment env = deviceEnv != null ? deviceEnv : seedDeviceEnvironment();
+        deviceEnv = env;
+        long now = SystemClock.elapsedRealtime();
+        MobilePowerController.EffectivePolicy localFallback =
+            MobilePowerController.EffectivePolicy.resolveLocal(rules, env, now);
+        String reqJson = MobilePowerController.buildResolveRequestJson(rules, env, now);
+        String nativeJson = NexusCore.nativeResolvePowerPolicy(reqJson);
+        MobilePowerController.EffectivePolicy policy =
+            MobilePowerController.EffectivePolicy.fromNativeJson(nativeJson, localFallback);
+        MobilePowerController.EffectivePolicy previous = effectivePolicy;
+        effectivePolicy = policy;
+
+        if (pendingQuiesce != null) {
+            main.removeCallbacks(pendingQuiesce);
+            pendingQuiesce = null;
+        }
+        long quiesceDelayMs = MobilePowerController.nextQuiesceDelayMs(rules, env, now);
+        if (quiesceDelayMs > 0L) {
+            pendingQuiesce = new Runnable() {
+                @Override
+                public void run() {
+                    evaluateEffectivePowerPolicy(false);
+                }
+            };
+            main.postDelayed(pendingQuiesce, quiesceDelayMs);
+        }
+
+        if (approvals != null) {
+            approvals.setIdlePollTimersEnabled(policy.idlePollTimersEnabled);
+        }
+        if (policyNotices != null) {
+            policyNotices.setIdlePollTimersEnabled(policy.idlePollTimersEnabled);
+        }
+
+        boolean changed = previous == null || !previous.profile.equals(policy.profile);
+        if (changed) {
+            ShellDiag.event(this, "power.policy_applied",
+                "requested", sPowerMode,
+                "profile", policy.profile,
+                "allow_transit", policy.allowTransit,
+                "idle_poll_timers", policy.idlePollTimersEnabled);
+        }
+
+        // R281 / R409：同步给运行中的核心（平滑切换，绝不重建 TUN）；核心尚未就绪时由 nativeStart 带入。
+        if (sRunning && profile != null && (logModeLine || changed)) {
+            boolean synced = NexusCore.nativeSetPowerMode(profileDirectory().getAbsolutePath(), policy.legacyPowerMode);
             if (!synced) {
                 Log.w(TAG, "核心运行时未就绪，电源模式 " + sPowerMode + " 将在下次启动生效");
             }
@@ -1349,6 +1599,7 @@ public class NexusVpnService extends VpnService {
         if (cm == null) {
             return;
         }
+        boolean wantCellular = policy.keepCellular;
         if (wantCellular) {
             if (keepCellular == null) {
                 NetworkRequest cellular = new NetworkRequest.Builder()
@@ -1373,7 +1624,9 @@ public class NexusVpnService extends VpnService {
                     keepCellular = null;
                 }
             }
-            Log.i(TAG, "电源模式：" + sPowerMode + "（已请求保持蜂窝）");
+            if (logModeLine) {
+                Log.i(TAG, "电源模式：" + sPowerMode + "（已请求保持蜂窝）");
+            }
         } else {
             if (keepCellular != null) {
                 try {
@@ -1383,7 +1636,9 @@ public class NexusVpnService extends VpnService {
                 keepCellular = null;
             }
             updateUnderlyingNetworks(null);
-            Log.i(TAG, "电源模式：" + sPowerMode + "（不主动保持蜂窝）");
+            if (logModeLine) {
+                Log.i(TAG, "电源模式：" + sPowerMode + "（不主动保持蜂窝）");
+            }
         }
     }
 
@@ -1459,6 +1714,8 @@ public class NexusVpnService extends VpnService {
     private synchronized void shutdown() {
         RegisteredWorkspaceOwner.PROCESS.runtimeDetached(this);
         cancelPendingStart();
+        unregisterMobileReceivers();
+        nativeUidCache.clear();
         stopStatus();
         runningCaptureService = null;
         runningProfile = null;
@@ -1666,10 +1923,18 @@ public class NexusVpnService extends VpnService {
     /** 网络回调之后：网络从无到有时记下，下一次刷新按“网络恢复”处理（马上重试，退避清零）。 */
     private void onNetworkEvent() {
         boolean now;
+        boolean onWifi;
         String summary;
         synchronized (ifaces) {
             now = !ifaces.isEmpty();
+            onWifi = isWifiPresentLocked();
             summary = networkSummaryLocked();
+        }
+        synchronized (this) {
+            if (deviceEnv != null && deviceEnv.onWifi != onWifi) {
+                deviceEnv = deviceEnv.withOnWifi(onWifi);
+                evaluateEffectivePowerPolicy(false);
+            }
         }
         if (!summary.equals(lastNetworkSummary)) {
             ShellDiag.event(this, "network", "from", lastNetworkSummary, "to", summary);
@@ -1698,12 +1963,27 @@ public class NexusVpnService extends VpnService {
         }, delayMs);
     }
 
+    private String statusPowerMode() {
+        MobilePowerController.EffectivePolicy policy = effectivePolicy;
+        if (policy == null) {
+            return sPowerMode;
+        }
+        // 保留旧 3 档用户固定模式对历史时间间隔的兼容；自动切档或显式 4 档使用生效档位。
+        if ("realtime".equals(sPowerMode) && MobilePowerController.TIER_ALWAYS_ON.equals(policy.profile)) {
+            return "realtime";
+        }
+        return policy.profile;
+    }
+
     /** 在状态线程里：交出外壳的事实，拿回核心给出的状态，交给主线程显示和执行。 */
     private void pollStatus(Handler h, String trigger) {
         if (h != statusHandler) {
             return;
         }
-        long next = 15000;
+        MobilePowerController.EffectivePolicy policy = effectivePolicy;
+        long next = policy != null
+            ? policy.statusPollIntervalMs
+            : MobilePowerController.idleStatusPollIntervalMs(sPowerMode);
         try {
             CaptureState current = capture;
             boolean hasNetwork;
@@ -1727,7 +2007,7 @@ public class NexusVpnService extends VpnService {
                 .put("attempt", reconnectAttempt)
                 .put("busy_round", busyRound)
                 .put("trigger", trigger)
-                .put("power_mode", sPowerMode);
+                .put("power_mode", statusPowerMode());
             String prev = lastState;
             if (prev != null) {
                 facts.put("prev_state", prev);
@@ -1763,17 +2043,23 @@ public class NexusVpnService extends VpnService {
             return; // 已经停了
         }
         String state = view.optString("state");
+        String prevState = lastState;
         sEvicted = view.optBoolean("evicted", false);
         JSONObject latency = view.optJSONObject("latency");
         sLatency = latency == null ? "" : latency.toString();
         if ("connected".equals(state) || "not_joined".equals(state)) {
             reconnectAttempt = 0;
         }
-        if (!state.equals(lastState)) {
-            ShellDiag.event(this, "vpn.state", "from", lastState, "to", state, "runtime", view.optString("runtime"),
+        if (!state.equals(prevState)) {
+            ShellDiag.event(this, "vpn.state", "from", prevState, "to", state, "runtime", view.optString("runtime"),
                 "online", view.optInt("online"), "others", view.optInt("others"), "text", view.optString("text"));
         }
         lastState = state;
+        if (!"connected".equals(prevState) && "connected".equals(state)) {
+            // 连接刚就绪时补刷一次审批与策略提示（覆盖 startTunnel 时 ctl.sock 尚未就绪的窗口，不挂后台轮询）。
+            ApprovalNotifier.pollSoon();
+            PolicyNotifier.pollSoon();
+        }
         publishStatus(state, view.optInt("others"), view.optInt("online"));
         String text = view.optString("title") + "｜" + view.optString("text");
         if (!text.equals(lastText)) {

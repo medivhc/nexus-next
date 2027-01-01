@@ -105,7 +105,7 @@ fn staged_enrollment(dir: &Path, root: &str, name: String, raw: String,
             return Err("邀请与已核对网络不符，或未附受支持的发现服务地址");
         }
     }
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+    let runtime = crate::mobile_power::shared_runtime()
         .map_err(|_| "无法启动入网请求")?;
     let operation = async {
         tokio::time::timeout(Duration::from_secs(25), async {

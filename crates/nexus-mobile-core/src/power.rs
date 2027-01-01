@@ -94,6 +94,90 @@ impl MobilePowerPolicy {
     pub fn punch_budget(&self) -> PunchBudget {
         PunchBudget::for_power_profile(self.profile)
     }
+
+    pub fn profile_name(&self) -> &'static str {
+        power_profile_name(self.profile)
+    }
+
+    pub fn legacy_power_mode_name(&self) -> &'static str {
+        legacy_power_mode_name(self.profile)
+    }
+
+    pub fn node_role_name(&self) -> &'static str {
+        match self.node_role {
+            NodeRole::Leaf => "leaf",
+            NodeRole::Router => "router",
+        }
+    }
+
+    pub fn keep_cellular_with_wifi(&self) -> bool {
+        matches!(self.profile, PowerProfile::AlwaysOnMesh)
+    }
+
+    /// 稳态空闲下本地只读状态刷新间隔（毫秒），保证 `60_000 / ms <= max_idle_wakeups_per_min`。
+    pub fn idle_status_poll_interval_ms(&self) -> u64 {
+        match self.profile {
+            PowerProfile::UltraSaveLeaf => 180_000,
+            PowerProfile::BalancedSmart => 60_000,
+            PowerProfile::AlwaysOnMesh => 15_000,
+            PowerProfile::OnDemandExtreme => 300_000,
+        }
+    }
+
+    /// 连接中/重连中的有界指数退避状态刷新间隔（毫秒）。
+    pub fn busy_status_poll_interval_ms(&self, round: u32) -> u64 {
+        let cap = match self.profile {
+            PowerProfile::UltraSaveLeaf => 120_000,
+            PowerProfile::BalancedSmart => 60_000,
+            PowerProfile::AlwaysOnMesh => 30_000,
+            PowerProfile::OnDemandExtreme => 180_000,
+        };
+        5_000u64.saturating_mul(1u64 << round.min(16)).min(cap)
+    }
+}
+
+/// 解析 4 档规范名与兼容旧 3 档别名；无法识别返回 `None`（由调用方决定 fail-closed 或回退）。
+pub fn parse_power_profile(raw: &str) -> Option<PowerProfile> {
+    let normalized: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| match c {
+            '-' | '/' | ' ' => '_',
+            other => other,
+        })
+        .collect();
+    match normalized.as_str() {
+        "ultra_save_leaf" | "ultrasaveleaf" | "ultra_save" | "ultrasave" | "leaf" | "powersave"
+        | "power_save" | "idle" | "low_power" => Some(PowerProfile::UltraSaveLeaf),
+        "balanced_smart" | "balancedsmart" | "smart" | "balanced" => {
+            Some(PowerProfile::BalancedSmart)
+        }
+        "always_on_mesh" | "alwaysonmesh" | "always_on" | "alwayson" | "realtime" | "real_time"
+        | "performance" | "multipath" => Some(PowerProfile::AlwaysOnMesh),
+        "on_demand_extreme" | "ondemandextreme" | "on_demand" | "ondemand" | "extreme" => {
+            Some(PowerProfile::OnDemandExtreme)
+        }
+        _ => None,
+    }
+}
+
+pub fn power_profile_name(profile: PowerProfile) -> &'static str {
+    match profile {
+        PowerProfile::UltraSaveLeaf => "ultra_save_leaf",
+        PowerProfile::BalancedSmart => "balanced_smart",
+        PowerProfile::AlwaysOnMesh => "always_on_mesh",
+        PowerProfile::OnDemandExtreme => "on_demand_extreme",
+    }
+}
+
+/// 映射为 `nexus_net_core::power::PowerMode` 兼容字符串（旧控制协议 `SetPowerMode` 用）。
+pub fn legacy_power_mode_name(profile: PowerProfile) -> &'static str {
+    match profile {
+        PowerProfile::UltraSaveLeaf | PowerProfile::OnDemandExtreme => "powersave",
+        PowerProfile::BalancedSmart => "balanced",
+        PowerProfile::AlwaysOnMesh => "realtime",
+    }
 }
 
 /// 设备当前环境状态快照（由 Android/iOS 原生事件回调注入，无轮询）。

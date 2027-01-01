@@ -53,6 +53,7 @@ public final class ApprovalReceiver extends BroadcastReceiver {
             if (v.optBoolean("ok")) {
                 Log.i(ApprovalNotifier.TAG, key + " → " + v.optString("outcome"));
                 nm.cancel(key, 0);
+                ApprovalNotifier.pollSoon();
                 return;
             }
             error = v.optString("error", raw);

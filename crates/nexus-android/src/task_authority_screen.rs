@@ -19,8 +19,8 @@ fn invalid() -> String { "{\"error\":\"task unavailable or stale\"}".to_owned() 
 fn reply(env: &mut JNIEnv, s: String) -> jstring {
     env.new_string(s).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
-fn rt() -> Option<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().ok()
+fn rt() -> Option<&'static tokio::runtime::Runtime> {
+    crate::mobile_power::shared_runtime().ok()
 }
 fn node(s:&str) -> Option<NodeId> {
     if s.len()!=64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }

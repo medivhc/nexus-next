@@ -222,9 +222,12 @@ final class PushWake {
         return raw;
     }
 
+    private static final java.util.concurrent.atomic.AtomicLong sPushEventSeq =
+        new java.util.concurrent.atomic.AtomicLong(1L);
+
     /**
      * 推送到达。只认本机向分发器登记时用的 token；内容是核心发出的唤醒句柄，由核心核对。
-     * 核心在运行：核对句柄，认得就马上取一次待办。核心没在运行：用户上次开着 VPN 时把它拉起来（拉起后照常取待办发通知），
+     * 核心在运行：核对句柄，认得就写入 PushHub 并马上取一次待办。核心没在运行：用户上次开着 VPN 时把它拉起来（拉起后照常取待办发通知），
      * 系统不允许后台拉起时只显示一条不含任何内容的提示。
      */
     static void onMessage(Context context, String token, byte[] bytes, String id) {
@@ -248,8 +251,15 @@ final class PushWake {
             try {
                 JSONObject v = new JSONObject(NexusCore.nativePushWake(dir, message));
                 if (v.optBoolean("known")) {
-                    Log.i(TAG, "唤醒来自 " + v.optString("node") + "：马上取待办");
+                    String node = v.optString("node");
+                    Log.i(TAG, "唤醒来自 " + node + "：马上取待办");
+                    JSONObject event = new JSONObject()
+                        .put("event_id", sPushEventSeq.getAndIncrement())
+                        .put("kind", "peer_wake")
+                        .put("peer_short_hex", node);
+                    NexusCore.nativeOnPushEvent(event.toString());
                     ApprovalNotifier.pollSoon();
+                    PolicyNotifier.pollSoon();
                 } else {
                     Log.w(TAG, "不认识的唤醒句柄（旧句柄或伪造），已忽略");
                 }

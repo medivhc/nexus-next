@@ -12,11 +12,9 @@ fn envelope(env: JNIEnv, response: Result<Value, Error>) -> jstring {
     env.new_string(body.to_string()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-fn controller(dir: &str) -> (UnixCtl, Result<tokio::runtime::Runtime, Error>) {
+fn controller(dir: &str) -> (UnixCtl, Result<&'static tokio::runtime::Runtime, Error>) {
     let ctl = UnixCtl::new(Path::new(dir), None);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let runtime = crate::mobile_power::shared_runtime()
         .map_err(|_| Error::new("runtime", "无法启动本机控制请求"));
     (ctl, runtime)
 }

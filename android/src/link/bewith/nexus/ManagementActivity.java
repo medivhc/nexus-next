@@ -32,6 +32,8 @@ public final class ManagementActivity extends Activity {
     private void open(Intent intent) {
         String section = intent == null ? null : intent.getStringExtra(EXTRA_SECTION);
         if (pane == null) return;
+        ApprovalNotifier.pollSoon();
+        PolicyNotifier.pollSoon();
         // R139：从“有问题要问你”通知打开时到「agent 提问」页（页面读 #questions）。
         if ("confirm".equals(section) || "enrollment".equals(section) || "questions".equals(section)
                 || "sensors".equals(section)) {
@@ -49,6 +51,8 @@ public final class ManagementActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (pane == null) return;
+        ApprovalNotifier.pollSoon();
+        PolicyNotifier.pollSoon();
         String section = intent.getStringExtra(EXTRA_SECTION);
         if ("confirm".equals(section)) {
             pane.view().evaluateJavascript("location.hash = 'confirm'", null);
@@ -70,6 +74,8 @@ public final class ManagementActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (pane != null) pane.syncTheme();
+        ApprovalNotifier.pollSoon();
+        PolicyNotifier.pollSoon();
     }
 
     @Override

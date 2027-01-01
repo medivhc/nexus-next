@@ -1,0 +1,183 @@
+name: Mesh v2 Android AOSP Power & RSS Metrics (R409/R410)
+
+on:
+  workflow_dispatch:
+    inputs:
+      idle_seconds:
+        description: 'Screen-off idle observation window in seconds'
+        required: false
+        default: '120'
+        type: string
+      rss_source:
+        description: 'Primary RSS metric source for mobile_rss_mib'
+        required: false
+        default: 'rss_anon'
+        type: choice
+        options:
+          - rss_anon
+          - native_plus_so_pss
+          - total_pss
+          - vm_rss
+  pull_request:
+    paths:
+      - 'crates/nexus-mobile-core/**'
+      - 'crates/nexus-android/**'
+      - 'android/**'
+      - 'tools/android_mobile_metrics_e2e.py'
+      - 'tools/test_android_mobile_metrics_e2e.py'
+      - '.github/workflows/mesh-v2-android-metrics.yml'
+      - 'docs/measurements/mesh-v2-gates.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-v2-android-metrics-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  aosp-mobile-metrics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/nexus-management/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mesh-v2-android-metrics
+
+      - name: Host unit tests (Rust, Java, Python metrics harness)
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tools -p 'test_android_mobile_metrics_e2e.py' -v
+          cargo test --locked -p nexus-mobile-core
+          cargo test --locked -p nexus-android --lib
+
+          tmp_tst=$(mktemp -d)
+          trap 'rm -rf -- "$tmp_tst"' EXIT
+          javac -source 8 -target 8 -d "$tmp_tst" \
+            android/src/link/bewith/nexus/MiniJson.java \
+            android/src/link/bewith/nexus/AppRouting.java \
+            android/src/link/bewith/nexus/MobilePowerController.java \
+            android/src/link/bewith/nexus/EventDrivenNotifierGate.java \
+            android/src/link/bewith/nexus/UidRouteResolver.java \
+            android/src/link/bewith/nexus/RelayRebuildState.java \
+            android/src/link/bewith/nexus/WorkspaceDownloadJob.java \
+            android/tests/link/bewith/nexus/AppRoutingTest.java \
+            android/tests/link/bewith/nexus/MobilePowerControllerTest.java \
+            android/tests/link/bewith/nexus/EventDrivenNotifierGateTest.java \
+            android/tests/link/bewith/nexus/UidRouteResolverTest.java \
+            android/tests/link/bewith/nexus/RelayRebuildStateTest.java \
+            android/tests/link/bewith/nexus/WorkspaceDownloadJobTest.java
+          java -cp "$tmp_tst" link.bewith.nexus.AppRoutingTest
+          java -cp "$tmp_tst" link.bewith.nexus.MobilePowerControllerTest
+          java -cp "$tmp_tst" link.bewith.nexus.EventDrivenNotifierGateTest
+          java -cp "$tmp_tst" link.bewith.nexus.UidRouteResolverTest
+          java -cp "$tmp_tst" link.bewith.nexus.RelayRebuildStateTest
+          java -cp "$tmp_tst" link.bewith.nexus.WorkspaceDownloadJobTest
+
+      - name: Install Android SDK/NDK and build x86_64 debug APK
+        run: |
+          set -euo pipefail
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is required}}
+          manager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          test -n "$manager"
+          yes | "$manager" --licenses >/dev/null || true
+          "$manager" \
+            'platform-tools' \
+            'platforms;android-34' \
+            'build-tools;34.0.0' \
+            'ndk;27.3.13750724' \
+            'emulator' \
+            'system-images;android-34;google_apis;x86_64'
+
+          export ANDROID_NDK_HOME="$sdk/ndk/27.3.13750724"
+          export ANDROID_BUILD_TOOLS="$sdk/build-tools/34.0.0"
+          export PATH="$sdk/platform-tools:$PATH"
+          bash tools/build-android.sh x86_64
+          test -s target/android/nexus-debug.apk
+
+      - name: Boot AOSP API 34 emulator and collect R409/R410 mobile metrics
+        run: |
+          set -euo pipefail
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is required}}
+          manager=$(find -L "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          export PATH="$sdk/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/mesh-v2-android-avd"
+          mkdir -p "$ANDROID_AVD_HOME" target
+
+          "${manager%/*}/avdmanager" create avd -n Nexus_Metrics_API34 \
+            -p "$ANDROID_AVD_HOME/Nexus_Metrics_API34.avd" \
+            -k 'system-images;android-34;google_apis;x86_64' <<< no
+
+          accel=()
+          if test -c /dev/kvm; then sudo chmod a+rw /dev/kvm || true; fi
+          if ! "$sdk/emulator/emulator" -accel-check; then
+            export ANDROID_I_WANT_MY_TCG=yes
+            accel=(-accel off)
+          fi
+
+          adb start-server
+          "$sdk/emulator/emulator" -avd Nexus_Metrics_API34 -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim -no-metrics -gpu swiftshader \
+            -memory 2048 -cores 2 "${accel[@]}" >target/mesh-v2-android-emulator.log 2>&1 &
+          EMU_PID=$!
+          trap 'adb -s emulator-5554 emu kill >/dev/null 2>&1 || true; kill "$EMU_PID" >/dev/null 2>&1 || true' EXIT
+
+          deadline=$(( $(date +%s) + 1200 ))
+          while true; do
+            boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') || true
+            if [ "$boot" = "1" ]; then
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "AOSP emulator boot timed out" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+          adb -s emulator-5554 shell settings put global captive_portal_mode 0
+
+          python3 -u tools/android_mobile_metrics_e2e.py \
+            --serial emulator-5554 \
+            --apk target/android/nexus-debug.apk \
+            --idle-seconds "${{ inputs.idle_seconds || '120' }}" \
+            --rss-source "${{ inputs.rss_source || 'rss_anon' }}" \
+            --out target/mesh-v2-android-metrics.json \
+            --logcat-out target/mesh-v2-android-logcat.txt
+
+      - name: Evaluate AOSP metrics against Mesh v2 KPI gates (baseline only, #426)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 tools/bench_vs_easytier_mihomo.py \
+            --evaluate target/mesh-v2-android-metrics.json \
+            --markdown target/mesh-v2-android-metrics-scorecard.md
+          cat target/mesh-v2-android-metrics-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AOSP metrics artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-v2-android-metrics
+          if-no-files-found: ignore
+          path: |
+            target/mesh-v2-android-metrics.json
+            target/mesh-v2-android-metrics-scorecard.md
+            target/mesh-v2-android-emulator.log
+            target/mesh-v2-android-logcat.txt
