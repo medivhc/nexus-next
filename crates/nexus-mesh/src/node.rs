@@ -294,13 +294,39 @@ impl PeerRuntime {
     }
 }
 
+/// 预签发的真实成员鉴权材料（供非 Admin 的普通 Member 节点接入 Mesh v2，绝不持有 `root_seed`）。
+#[derive(Debug, Clone)]
+pub struct PreIssuedMeshAuth {
+    /// 网络根公钥（来自已验签的 `SignedRoster::root`）。
+    pub root_pub: [u8; 32],
+    /// 由持有根私钥的 Admin 节点签发给本机的 `MembershipProof`。
+    pub local_proof: MembershipProof,
+    /// 最低有效凭证纪元（必须 >= 1；低于此纪元的本地与远端凭证一律 fail-closed）。
+    pub min_epoch: u64,
+    /// 使用标准 RFC 7748 Ed25519→X25519 派生，使所有节点仅凭名册公钥即可完成静态 DH。
+    pub use_rfc7748_x25519: bool,
+}
+
+/// 获取 Unix 纪元毫秒墙钟时间，专用于 `MembershipProof.expires_at_ms` 校验。
+/// 若系统时钟异常早于 UNIX_EPOCH，返回 `u64::MAX - 1`（对所有真实时间戳凭证 fail-closed，
+/// 同时不破坏仅限回环实验室自签的 `u64::MAX` 哨兵值）。
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX - 1, |d| {
+            d.as_millis().min((u64::MAX - 1) as u128) as u64
+        })
+}
+
 struct SharedState {
     cfg: MeshDaemonConfig,
     trusted_endpoint_introducers: BTreeSet<NodeId>,
     introduced_probe_budget: Mutex<IntroducedProbeBudget>,
-    policy: HandshakePolicy,
+    root_pub: [u8; 32],
+    min_epoch: AtomicU64,
+    revoked_peers: RwLock<BTreeSet<NodeId>>,
     keypair: StaticKeypair,
-    local_proof: MembershipProof,
+    local_proof: RwLock<MembershipProof>,
     local_addr: NodeAddress,
     udp_socket: Arc<UdpSocket>,
     tun: Arc<L3TunInterface>,
@@ -317,6 +343,20 @@ struct SharedState {
     expected_routes: usize,
     relay_wss_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     metrics: DaemonMetrics,
+}
+
+impl SharedState {
+    fn current_min_epoch(&self) -> u64 {
+        self.min_epoch.load(Ordering::Acquire)
+    }
+
+    fn current_policy(&self) -> HandshakePolicy {
+        HandshakePolicy {
+            network_id: self.cfg.network_id,
+            root_pub: self.root_pub,
+            min_epoch: self.current_min_epoch(),
+        }
+    }
 }
 
 /// 正在运行的完整 Phase 1 L3 组网守护进程句柄。
@@ -379,13 +419,36 @@ impl MeshDaemon {
         relay_wss_path: Option<String>,
         trusted_endpoint_introducers: BTreeSet<NodeId>,
     ) -> io::Result<Self> {
+        Self::start_with_auth(
+            cfg,
+            tun,
+            None,
+            relay_wss_sni,
+            relay_wss_path,
+            trusted_endpoint_introducers,
+        )
+        .await
+    }
+
+    /// 使用可选预签发 `PreIssuedMeshAuth` 启动 Mesh v2 守护进程（R401 / R413）。
+    ///
+    /// - 当 `auth = Some(pre)` 时，绝不读取 `cfg.root_seed`，并在绑定任何 UDP 套接字之前
+    ///   对 `pre.local_proof` 执行完整 fail-closed 验签（签名、网络、节点、X25519、墙钟过期、min_epoch）。
+    /// - 保留默认构建下的回环隔离守卫（未启用 `insecure-mesh-lab` 时拒绝非回环或真实 TUN）。
+    pub async fn start_with_auth(
+        cfg: MeshDaemonConfig,
+        tun: L3TunInterface,
+        auth: Option<PreIssuedMeshAuth>,
+        relay_wss_sni: Option<String>,
+        relay_wss_path: Option<String>,
+        trusted_endpoint_introducers: BTreeSet<NodeId>,
+    ) -> io::Result<Self> {
         let wss_sni = relay_wss_sni.unwrap_or_else(|| DEFAULT_RELAY_WSS_SNI.to_string());
         let wss_path = relay_wss_path.unwrap_or_else(|| DEFAULT_RELAY_WSS_PATH.to_string());
         crate::wss::validate_wss_sni(&wss_sni)?;
         crate::wss::validate_wss_path(&wss_path)?;
 
-        // Membership is self-issued from the shared root seed and outer TLS is
-        // unauthenticated. Default builds may exercise only loopback fixtures.
+        // Default builds may exercise only loopback fixtures until M5 outer-TLS hardening.
         if !cfg!(feature = "insecure-mesh-lab")
             && (!cfg.listen_udp.ip().is_loopback()
                 || cfg.relay_udp.is_some_and(|addr| !addr.ip().is_loopback())
@@ -401,7 +464,59 @@ impl MeshDaemon {
                 "experimental mesh daemon is restricted to loopback fixtures",
             ));
         }
-        let keypair = StaticKeypair::from_ed25519_seed(cfg.node_seed);
+
+        let (keypair, root_pub, min_epoch, local_proof) = match auth {
+            Some(pre) => {
+                if pre.min_epoch == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "mesh v2 min_epoch must be >= 1",
+                    ));
+                }
+                let kp = if pre.use_rfc7748_x25519 {
+                    StaticKeypair::from_ed25519_seed_rfc7748(cfg.node_seed)
+                } else {
+                    StaticKeypair::from_ed25519_seed(cfg.node_seed)
+                };
+                if pre.local_proof.node_id != kp.node_id() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "mesh v2 membership proof node_id does not match local device_key",
+                    ));
+                }
+                pre.local_proof
+                    .verify(
+                        &pre.root_pub,
+                        cfg.network_id,
+                        &kp.x25519_public(),
+                        unix_now_ms(),
+                        pre.min_epoch,
+                    )
+                    .map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("invalid mesh v2 membership proof: {e:?}"),
+                        )
+                    })?;
+                (kp, pre.root_pub, pre.min_epoch, pre.local_proof)
+            }
+            None => {
+                let kp = StaticKeypair::from_ed25519_seed(cfg.node_seed);
+                let root_pub = SigningKey::from_bytes(&cfg.root_seed)
+                    .verifying_key()
+                    .to_bytes();
+                let proof = MembershipProof::issue(
+                    &cfg.root_seed,
+                    cfg.network_id,
+                    kp.node_id(),
+                    kp.x25519_public(),
+                    1,
+                    u64::MAX,
+                );
+                (kp, root_pub, 1, proof)
+            }
+        };
+
         if trusted_endpoint_introducers
             .iter()
             .any(|id| *id == keypair.node_id() || !cfg.peers.iter().any(|p| p.node_id == *id))
@@ -411,22 +526,6 @@ impl MeshDaemon {
                 "endpoint introducer must be a configured remote peer",
             ));
         }
-        let root_pub = SigningKey::from_bytes(&cfg.root_seed)
-            .verifying_key()
-            .to_bytes();
-        let policy = HandshakePolicy {
-            network_id: cfg.network_id,
-            root_pub,
-            min_epoch: 1,
-        };
-        let local_proof = MembershipProof::issue(
-            &cfg.root_seed,
-            cfg.network_id,
-            keypair.node_id(),
-            keypair.x25519_public(),
-            1,
-            u64::MAX,
-        );
 
         let mut members = cfg.all_member_ids.clone();
         members.push(keypair.node_id());
@@ -479,9 +578,11 @@ impl MeshDaemon {
             cfg,
             trusted_endpoint_introducers,
             introduced_probe_budget: Mutex::new(IntroducedProbeBudget::default()),
-            policy,
+            root_pub,
+            min_epoch: AtomicU64::new(min_epoch),
+            revoked_peers: RwLock::new(BTreeSet::new()),
             keypair,
-            local_proof,
+            local_proof: RwLock::new(local_proof),
             local_addr,
             udp_socket,
             tun: Arc::new(tun),
@@ -663,6 +764,150 @@ impl MeshDaemon {
         self.listen_addr
     }
 
+    pub fn ipam(&self) -> Arc<VirtualIpAllocator> {
+        Arc::clone(&self.shared.ipam)
+    }
+
+    pub fn min_epoch(&self) -> u64 {
+        self.shared.current_min_epoch()
+    }
+
+    /// 热更新本机 `MembershipProof`（例如纪元轮换或续期后，必须通过完整 fail-closed 验签）。
+    pub async fn update_local_proof(&self, new_proof: MembershipProof) -> io::Result<()> {
+        let local_id = self.shared.keypair.node_id();
+        if new_proof.node_id != local_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mesh v2 membership proof node_id does not match local device_key",
+            ));
+        }
+        new_proof
+            .verify(
+                &self.shared.root_pub,
+                self.shared.cfg.network_id,
+                &self.shared.keypair.x25519_public(),
+                unix_now_ms(),
+                self.shared.current_min_epoch(),
+            )
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("invalid mesh v2 membership proof: {e:?}"),
+                )
+            })?;
+        *self.shared.local_proof.write().await = new_proof;
+        Ok(())
+    }
+
+    /// 在线推进 `min_epoch` 并立即吊销指定对端：
+    /// 1. 单调递增 `min_epoch`（永不回退）；
+    /// 2. 立即销毁被吊销对端以及持有旧纪元/已过期凭证的活跃会话与在途握手；
+    /// 3. 从 OSPF LSDB 与路由表清除被吊销对端，后续任何重连握手均 fail-closed 拒绝。
+    ///
+    /// 返回本次被立即驱逐的活跃会话数。
+    pub async fn update_min_epoch_and_revoke(
+        &self,
+        new_min_epoch: u64,
+        revoked_peers: &[NodeId],
+    ) -> usize {
+        let prev_epoch = self
+            .shared
+            .min_epoch
+            .fetch_max(new_min_epoch, Ordering::AcqRel);
+        let effective_min_epoch = prev_epoch.max(new_min_epoch);
+
+        let revoked_set: BTreeSet<NodeId> = {
+            let mut revoked = self.shared.revoked_peers.write().await;
+            for &id in revoked_peers {
+                revoked.insert(id);
+            }
+            revoked.clone()
+        };
+
+        let mut removed_peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = Vec::new();
+        let remaining_peers: Vec<(NodeId, Arc<Mutex<PeerRuntime>>)> = if !revoked_set.is_empty() {
+            let mut peers = self.shared.peers.write().await;
+            for &id in &revoked_set {
+                if let Some(arc) = peers.remove(&id) {
+                    removed_peers.push((id, arc));
+                }
+            }
+            peers
+                .iter()
+                .map(|(&id, arc)| (id, Arc::clone(arc)))
+                .collect()
+        } else {
+            self.shared
+                .peers
+                .read()
+                .await
+                .iter()
+                .map(|(&id, arc)| (id, Arc::clone(arc)))
+                .collect()
+        };
+
+        let wall_now = unix_now_ms();
+        let mut dropped_sessions = 0usize;
+        let mut dropped_peer_ids: BTreeSet<NodeId> = BTreeSet::new();
+        let mut cleared_pending_ids: BTreeSet<NodeId> = BTreeSet::new();
+
+        for (pid, peer_arc) in removed_peers {
+            let mut g = peer_arc.lock().await;
+            if g.session.take().is_some() {
+                dropped_sessions += 1;
+            }
+            g.pending_init = None;
+            g.last_link_up = false;
+            g.verified_direct_rx = None;
+            g.introduced_endpoint.clear();
+            dropped_peer_ids.insert(pid);
+        }
+
+        for (pid, peer_arc) in remaining_peers {
+            let mut g = peer_arc.lock().await;
+            if effective_min_epoch > prev_epoch && g.pending_init.take().is_some() && g.session.is_none() {
+                cleared_pending_ids.insert(pid);
+            }
+            if let Some(sess) = g.session.as_ref() {
+                if sess.peer_proof_epoch() < effective_min_epoch
+                    || wall_now >= sess.peer_proof_expires_at_ms()
+                {
+                    g.session = None;
+                    g.pending_init = None;
+                    g.last_link_up = false;
+                    dropped_sessions += 1;
+                    dropped_peer_ids.insert(pid);
+                }
+            }
+        }
+
+        if !dropped_peer_ids.is_empty() || !cleared_pending_ids.is_empty() {
+            self.shared.session_to_peer.write().await.retain(|_, pid| {
+                !dropped_peer_ids.contains(pid) && !cleared_pending_ids.contains(pid)
+            });
+        }
+
+        if !revoked_set.is_empty() {
+            let mut remaining_members: Vec<NodeId> = self
+                .shared
+                .peers
+                .read()
+                .await
+                .keys()
+                .copied()
+                .collect();
+            remaining_members.push(self.shared.keypair.node_id());
+            let new_rt = {
+                let mut lsdb = self.shared.lsdb.write().await;
+                lsdb.set_authorized(remaining_members);
+                Arc::new(lsdb.compute_routing_table())
+            };
+            *self.shared.routing.write().await = new_rt;
+        }
+
+        dropped_sessions
+    }
+
     /// 模拟/触发直连链路断开（供 `<300ms` 切中继/备路径测试调用）。
     pub async fn drop_direct_path_for_peer(&self, peer_id: NodeId) {
         if let Some(p) = self.shared.peers.read().await.get(&peer_id).cloned() {
@@ -818,9 +1063,26 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
     let mut neighbors = Vec::new();
     let mut any_established = false;
     let mut topology_changed = false;
+    let mut evicted_peer_ids: BTreeSet<NodeId> = BTreeSet::new();
+    let wall_now = unix_now_ms();
+    let current_policy = st.current_policy();
+    let current_local_proof = st.local_proof.read().await.clone();
 
     for (peer_id, peer_arc) in peer_list {
         let mut guard = peer_arc.lock().await;
+        if let Some(sess) = guard.session.as_ref() {
+            if sess.peer_proof_epoch() < current_policy.min_epoch
+                || wall_now >= sess.peer_proof_expires_at_ms()
+            {
+                guard.session = None;
+                guard.pending_init = None;
+                if guard.last_link_up {
+                    guard.last_link_up = false;
+                    topology_changed = true;
+                }
+                evicted_peer_ids.insert(peer_id);
+            }
+        }
         if guard.session.is_none() {
             // 确定性发起规则：
             // - NodeId 较小一侧在有直连或中继时立即主动发起（优先避免双侧同时握手）；
@@ -867,9 +1129,9 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                         allow_plaintext_intra_vpc: false,
                     };
                     if let Ok((init_st, init_msg)) = initiate_handshake(
-                        st.policy,
+                        current_policy,
                         &st.keypair,
-                        st.local_proof.clone(),
+                        current_local_proof.clone(),
                         caps,
                         local_sid,
                         guard.bootstrap.x25519_public,
@@ -958,6 +1220,13 @@ async fn maintenance_tick(st: &SharedState, round: u64) {
                 }
             }
         }
+    }
+
+    if !evicted_peer_ids.is_empty() {
+        st.session_to_peer
+            .write()
+            .await
+            .retain(|_, pid| !evicted_peer_ids.contains(pid));
     }
 
     // 每 ~600ms 周期同步一次 OSPF LSA；一旦检测到邻居链路 Up/Down 跳变立即发布并泛洪以消除黑洞
@@ -1138,6 +1407,7 @@ async fn broadcast_peer_endpoints(st: &SharedState) {
 
 async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
     let now = now_ms();
+    let wall_now = unix_now_ms();
     let from_relay = st.cfg.relay_udp == Some(src) || st.cfg.relay_wss == Some(src);
 
     if decode_relay_packet(data) == Some(RelayPacket::RegisteredAck) {
@@ -1159,23 +1429,35 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             aes_hw: true,
             allow_plaintext_intra_vpc: false,
         };
+        let policy = st.current_policy();
+        let local_proof = st.local_proof.read().await.clone();
         let Ok((sess, resp_msg)) = respond_handshake(
-            st.policy,
+            policy,
             &st.keypair,
-            st.local_proof.clone(),
+            local_proof,
             caps,
             local_sid,
             &init_msg,
             entropy,
-            now,
+            wall_now,
         ) else {
             return;
         };
         let peer_id = sess.peer_node_id();
+        if st.revoked_peers.read().await.contains(&peer_id) {
+            return;
+        }
         let peer_arc = st.peers.read().await.get(&peer_id).cloned();
         let Some(peer_arc) = peer_arc else { return };
         {
             let mut g = peer_arc.lock().await;
+            // 二次检查吊销与纪元（消除与 update_min_epoch_and_revoke 的 TOCTOU 竞争）
+            if st.revoked_peers.read().await.contains(&peer_id)
+                || sess.peer_proof_epoch() < st.current_min_epoch()
+                || unix_now_ms() >= sess.peer_proof_expires_at_ms()
+            {
+                return;
+            }
             // 已有活跃会话且近 2 秒内收到过包，忽略重复/乱序到达的 HandshakeInit，防止覆写会话密钥
             if g.session.is_some() && now.saturating_sub(g.last_any_rx_ms) < 2_000 {
                 return;
@@ -1223,6 +1505,9 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
         let mut responder_bytes = [0u8; 32];
         responder_bytes.copy_from_slice(&data[4..36]);
         let responder_id = NodeId(responder_bytes);
+        if st.revoked_peers.read().await.contains(&responder_id) {
+            return;
+        }
         let Ok(resp_msg) = postcard::from_bytes::<HandshakeResp>(&data[36..]) else {
             return;
         };
@@ -1234,7 +1519,14 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             return;
         }
         if let Some((init_st, _)) = g.pending_init.take() {
-            if let Ok(sess) = init_st.finish(&resp_msg, now) {
+            if let Ok(sess) = init_st.finish(&resp_msg, wall_now) {
+                if sess.peer_node_id() != responder_id
+                    || sess.peer_proof_epoch() < st.current_min_epoch()
+                    || unix_now_ms() >= sess.peer_proof_expires_at_ms()
+                    || st.revoked_peers.read().await.contains(&responder_id)
+                {
+                    return;
+                }
                 let local_sid = sess.local_session();
                 g.session = Some(sess);
                 g.last_any_rx_ms = now;
@@ -1278,11 +1570,29 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
         return;
     };
 
+    let mut session_expired = false;
     let (hdr, payload, recovered_l3) = {
         let mut g = peer_arc.lock().await;
         let Some(sess) = g.session.as_mut() else {
             return;
         };
+        if sess.peer_proof_epoch() < st.current_min_epoch()
+            || wall_now >= sess.peer_proof_expires_at_ms()
+        {
+            g.session = None;
+            g.pending_init = None;
+            g.last_link_up = false;
+            session_expired = true;
+            // Drop lock before cleaning session_to_peer below.
+            drop(g);
+            if session_expired {
+                st.session_to_peer
+                    .write()
+                    .await
+                    .retain(|_, pid| *pid != peer_id);
+            }
+            return;
+        }
         let Ok((hdr, payload)) = sess.open_packet(data) else {
             return;
         };
@@ -1313,6 +1623,7 @@ async fn handle_udp_datagram(st: &SharedState, data: &[u8], src: SocketAddr) {
             }
             recovered = items;
         }
+        let _ = session_expired;
         (hdr, payload, recovered)
     };
 
@@ -1577,6 +1888,16 @@ async fn route_and_send_l3(
 
     let (pkts_to_send, path, direct) = {
         let mut g = peer_arc.lock().await;
+        if let Some(sess) = g.session.as_ref() {
+            if sess.peer_proof_epoch() < st.current_min_epoch()
+                || unix_now_ms() >= sess.peer_proof_expires_at_ms()
+            {
+                g.session = None;
+                g.pending_init = None;
+                g.last_link_up = false;
+                return Ok(());
+            }
+        }
         let path = g.active_path;
         let direct = g.direct_addr;
         let loss = g.effective_tx_loss();
@@ -1647,6 +1968,16 @@ async fn flush_pending_fec(st: &SharedState) {
             let mut g = peer_arc.lock().await;
             if !g.fec_sender.has_pending() {
                 continue;
+            }
+            if let Some(sess) = g.session.as_ref() {
+                if sess.peer_proof_epoch() < st.current_min_epoch()
+                    || unix_now_ms() >= sess.peer_proof_expires_at_ms()
+                {
+                    g.session = None;
+                    g.pending_init = None;
+                    g.last_link_up = false;
+                    continue;
+                }
             }
             let path = g.active_path;
             let direct = g.direct_addr;
@@ -1720,5 +2051,389 @@ mod introduced_endpoint_tests {
         assert!(!budget.claim(NodeId([5; 32]), t + Duration::from_millis(999)));
         assert!(budget.claim(NodeId([5; 32]), t + Duration::from_secs(1)));
         assert!(budget.claim(NodeId([1; 32]), t + Duration::from_secs(1)));
+    }
+}
+
+#[cfg(test)]
+mod pre_issued_auth_tests {
+    // covers: R401 F401-1
+    use super::*;
+    use nexus_mesh_core::noise::{network_id_from_root_pubkey, x25519_public_from_ed25519_pubkey};
+
+    fn make_ipv4_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total_len = (20 + payload.len()) as u16;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        pkt[20..].copy_from_slice(payload);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn start_with_auth_rejects_expired_wrong_root_mismatch_and_revoked_before_bind() {
+        let root_seed = [0x11u8; 32];
+        let wrong_root_seed = [0x99u8; 32];
+        let root_pub = SigningKey::from_bytes(&root_seed)
+            .verifying_key()
+            .to_bytes();
+        let net_id = network_id_from_root_pubkey(&root_pub);
+
+        let node_seed = [0x22u8; 32];
+        let kp = StaticKeypair::from_ed25519_seed_rfc7748(node_seed);
+        let now = unix_now_ms();
+
+        let base_cfg = || MeshDaemonConfig {
+            node_name: "member".into(),
+            node_seed,
+            root_seed: [0u8; 32],
+            network_id: net_id,
+            role: NodeRole::Leaf,
+            public_backbone: false,
+            listen_udp: "127.0.0.1:0".parse().unwrap(),
+            relay_udp: None,
+            relay_wss: None,
+            peers: vec![],
+            all_member_ids: vec![kp.node_id()],
+            proxy_subnets: vec![],
+            fec_mode: FecMode::Off,
+            status_file: None,
+        };
+
+        // 1. Expired Unix-epoch proof MUST be rejected fail-closed (catches monotonic vs wall-clock bug)
+        let expired_proof = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            kp.node_id(),
+            kp.x25519_public(),
+            1,
+            now.saturating_sub(10_000),
+        );
+        let err = MeshDaemon::start_with_auth(
+            base_cfg(),
+            L3TunInterface::NoTun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: expired_proof,
+                min_epoch: 1,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .err()
+        .expect("expired proof must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 2. Wrong root signature
+        let wrong_root_proof = MembershipProof::issue(
+            &wrong_root_seed,
+            net_id,
+            kp.node_id(),
+            kp.x25519_public(),
+            1,
+            now + 60_000,
+        );
+        let err = MeshDaemon::start_with_auth(
+            base_cfg(),
+            L3TunInterface::NoTun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: wrong_root_proof,
+                min_epoch: 1,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .err()
+        .expect("wrong root proof must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. Proof epoch < min_epoch
+        let stale_epoch_proof = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            kp.node_id(),
+            kp.x25519_public(),
+            1,
+            now + 60_000,
+        );
+        let err = MeshDaemon::start_with_auth(
+            base_cfg(),
+            L3TunInterface::NoTun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: stale_epoch_proof,
+                min_epoch: 2,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .err()
+        .expect("stale epoch must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 4. min_epoch == 0 rejected with InvalidInput
+        let valid_proof = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            kp.node_id(),
+            kp.x25519_public(),
+            1,
+            now + 60_000,
+        );
+        let err = MeshDaemon::start_with_auth(
+            base_cfg(),
+            L3TunInterface::NoTun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: valid_proof.clone(),
+                min_epoch: 0,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .err()
+        .expect("min_epoch=0 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 5. Proof bound to different node_id
+        let other_kp = StaticKeypair::from_ed25519_seed_rfc7748([0x44u8; 32]);
+        let wrong_node_proof = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            other_kp.node_id(),
+            kp.x25519_public(),
+            1,
+            now + 60_000,
+        );
+        let err = MeshDaemon::start_with_auth(
+            base_cfg(),
+            L3TunInterface::NoTun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: wrong_node_proof,
+                min_epoch: 1,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .err()
+        .expect("mismatched node_id must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn live_min_epoch_and_peer_revocation_drops_session_and_blocks_rehandshake() {
+        let root_seed = [0x51u8; 32];
+        let root_pub = SigningKey::from_bytes(&root_seed)
+            .verifying_key()
+            .to_bytes();
+        let net_id = network_id_from_root_pubkey(&root_pub);
+
+        let admin_seed = [0x52u8; 32];
+        let member_seed = [0x53u8; 32];
+        let admin_kp = StaticKeypair::from_ed25519_seed_rfc7748(admin_seed);
+        let member_kp = StaticKeypair::from_ed25519_seed_rfc7748(member_seed);
+        let now = unix_now_ms();
+
+        let admin_x25519 = x25519_public_from_ed25519_pubkey(&admin_kp.node_id().0).unwrap();
+        let member_x25519 = x25519_public_from_ed25519_pubkey(&member_kp.node_id().0).unwrap();
+
+        let admin_proof = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            admin_kp.node_id(),
+            admin_x25519,
+            2,
+            now + 600_000,
+        );
+        let member_proof_ep1 = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            member_kp.node_id(),
+            member_x25519,
+            1,
+            now + 600_000,
+        );
+
+        let (admin_tun, _admin_tx, mut admin_rx) = L3TunInterface::open_virtual(64);
+        let (member_tun, member_tx, _member_rx) = L3TunInterface::open_virtual(64);
+
+        let mut admin = MeshDaemon::start_with_auth(
+            MeshDaemonConfig {
+                node_name: "admin".into(),
+                node_seed: admin_seed,
+                root_seed: [0u8; 32],
+                network_id: net_id,
+                role: NodeRole::Router,
+                public_backbone: false,
+                listen_udp: "127.0.0.1:0".parse().unwrap(),
+                relay_udp: None,
+                relay_wss: None,
+                peers: vec![PeerBootstrap {
+                    name: "member".into(),
+                    node_id: member_kp.node_id(),
+                    x25519_public: member_x25519,
+                    direct_addr: None,
+                }],
+                all_member_ids: vec![admin_kp.node_id(), member_kp.node_id()],
+                proxy_subnets: vec![],
+                fec_mode: FecMode::Off,
+                status_file: None,
+            },
+            admin_tun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: admin_proof,
+                min_epoch: 1,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut member = MeshDaemon::start_with_auth(
+            MeshDaemonConfig {
+                node_name: "member".into(),
+                node_seed: member_seed,
+                root_seed: [0u8; 32],
+                network_id: net_id,
+                role: NodeRole::Leaf,
+                public_backbone: false,
+                listen_udp: "127.0.0.1:0".parse().unwrap(),
+                relay_udp: None,
+                relay_wss: None,
+                peers: vec![PeerBootstrap {
+                    name: "admin".into(),
+                    node_id: admin_kp.node_id(),
+                    x25519_public: admin_x25519,
+                    direct_addr: Some(admin.listen_addr()),
+                }],
+                all_member_ids: vec![admin_kp.node_id(), member_kp.node_id()],
+                proxy_subnets: vec![],
+                fec_mode: FecMode::Off,
+                status_file: None,
+            },
+            member_tun,
+            Some(PreIssuedMeshAuth {
+                root_pub,
+                local_proof: member_proof_ep1,
+                min_epoch: 1,
+                use_rfc7748_x25519: true,
+            }),
+            None,
+            None,
+            BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+
+        // 等待双方建链
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if admin.status().await.established_peers == vec!["member".to_string()]
+                && member.status().await.established_peers == vec!["admin".to_string()]
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for admin<->member session"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 发送一条 L3 报文确认数据面通畅
+        let pkt = make_ipv4_packet(
+            member.virtual_address().ipv4.0,
+            admin.virtual_address().ipv4.0,
+            b"before-revoke",
+        );
+        member_tx.send(pkt.clone()).await.unwrap();
+        let rx = tokio::time::timeout(Duration::from_secs(2), admin_rx.recv())
+            .await
+            .expect("should receive packet before revoke")
+            .expect("virtual tun open");
+        assert_eq!(&rx[20..], b"before-revoke");
+
+        // 1. 推进 min_epoch=2 -> 立即驱逐持 epoch=1 的 member 会话，且单调不可回退
+        let dropped = admin.update_min_epoch_and_revoke(2, &[]).await;
+        assert_eq!(dropped, 1);
+        assert_eq!(admin.min_epoch(), 2);
+        assert_eq!(admin.update_min_epoch_and_revoke(1, &[]).await, 0);
+        assert_eq!(admin.min_epoch(), 2);
+        assert!(admin.status().await.established_peers.is_empty());
+
+        // member 持旧 epoch=1 无法重连或送包
+        let stale_pkt = make_ipv4_packet(
+            member.virtual_address().ipv4.0,
+            admin.virtual_address().ipv4.0,
+            b"after-epoch-bump",
+        );
+        member_tx.send(stale_pkt).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(450), admin_rx.recv())
+                .await
+                .is_err(),
+            "revoked epoch=1 member must not deliver packets or re-handshake"
+        );
+        assert!(admin.status().await.established_peers.is_empty());
+
+        // 2. 给 member 签发新 epoch=2 凭证并热更新 -> 恢复连接
+        let member_proof_ep2 = MembershipProof::issue(
+            &root_seed,
+            net_id,
+            member_kp.node_id(),
+            member_x25519,
+            2,
+            unix_now_ms() + 600_000,
+        );
+        member.update_local_proof(member_proof_ep2).await.unwrap();
+        let _ = member.update_min_epoch_and_revoke(2, &[]).await;
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if admin.status().await.established_peers == vec!["member".to_string()] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "member with epoch=2 proof should reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 3. 按 NodeId 显式吊销 member -> 立即驱逐且持 epoch=2 也无法重连
+        let dropped2 = admin
+            .update_min_epoch_and_revoke(2, &[member.node_id()])
+            .await;
+        assert_eq!(dropped2, 1);
+        assert!(admin.status().await.established_peers.is_empty());
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(admin.status().await.established_peers.is_empty());
+
+        admin.shutdown();
+        member.shutdown();
     }
 }

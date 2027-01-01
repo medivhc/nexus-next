@@ -401,7 +401,7 @@ fn configure_resolver(name: &str, pool: &FakePool) -> ResolverGuard {
 
 /// 协议栈上的一条 TCP 连接。关闭写方向时，协议栈要等发出的数据都被确认才发 FIN，
 /// 但确认到达时不一定唤醒等待关闭的一方；这里定时再试，最多等 `SHUTDOWN_LIMIT`，之后当作已关闭。
-struct TunTcp {
+pub(crate) struct TunTcp {
     inner: ipstack::IpStackTcpStream,
     tick: Pin<Box<tokio::time::Sleep>>,
     deadline: Option<tokio::time::Instant>,
@@ -411,7 +411,7 @@ const SHUTDOWN_RETRY: Duration = Duration::from_millis(20);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 impl TunTcp {
-    fn new(inner: ipstack::IpStackTcpStream) -> Self {
+    pub(crate) fn new(inner: ipstack::IpStackTcpStream) -> Self {
         Self { inner, tick: Box::pin(tokio::time::sleep(SHUTDOWN_RETRY)), deadline: None }
     }
 }

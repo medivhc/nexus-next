@@ -68,7 +68,7 @@ fn main() {
             Cmd::Daemon {
                 action: _,
                 name, local_only, preflight, job_admission_budget, relay, relay_only, public_relay_fallback, egress_proxy, allow_virtual_direct, no_discovery, rendezvous, serve_relay, relay_bind, transit_udp, transit_udp_public, gateway,
-                no_scheduling, agent_socket, proxy, tun, tun_net, host_group, anchor: anchor_args,
+                no_scheduling, agent_socket, proxy, tun, tun_net, host_group, mesh_v2: mesh_v2_args, anchor: anchor_args,
                 #[cfg(target_os = "linux")]
                 managed_services,
             } => {
@@ -206,7 +206,87 @@ fn main() {
                         Err(code) => return code,
                     }
                 }
-                let mesh = daemon::MeshOptions { extra_rendezvous, serve_relay, serve_relay_fallback: relay_bind.is_none(), gateway: *gateway, transit_udp, transit_udp_fallback, transit_udp_public: udp_public };
+                // R413：opt-in Mesh v2 传输后端参数校验（默认 legacy 零改动）。
+                let mesh_v2_backend = match nexus_cli::mesh_v2::resolve_transport_backend(
+                    mesh_v2_args.transport_backend.as_deref(),
+                    std::env::var("NEXUS_TRANSPORT_BACKEND").ok().as_deref(),
+                ) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                        return nexus_cli::EXIT_INVALID_INPUT;
+                    }
+                };
+                let mesh_v2_listen = match mesh_v2_args.mesh_v2_listen.as_deref() {
+                    None => None,
+                    Some(v) => match parse_addr("--mesh-v2-listen", v) {
+                        Ok(a) => Some(a),
+                        Err(code) => return code,
+                    },
+                };
+                let mesh_v2_proxy = match mesh_v2_args.mesh_v2_proxy.as_deref() {
+                    None => None,
+                    Some(v) => match parse_addr("--mesh-v2-proxy", v) {
+                        Ok(a) if a.ip().is_loopback() => Some(a),
+                        Ok(_) => {
+                            let msg = format!("--mesh-v2-proxy 只能是本机回环地址，例如 127.0.0.1:1081：{v}");
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                        Err(code) => return code,
+                    },
+                };
+                let mesh_v2_dns = match mesh_v2_args.mesh_v2_dns.as_deref() {
+                    None => None,
+                    Some(v) => match parse_addr("--mesh-v2-dns", v) {
+                        Ok(a) if a.ip().is_loopback() => Some(a),
+                        Ok(_) => {
+                            let msg = format!("--mesh-v2-dns 只能是本机回环地址，例如 127.0.0.1:5354：{v}");
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                        Err(code) => return code,
+                    },
+                };
+                let mut mesh_v2_peers = std::collections::BTreeMap::new();
+                for spec in &mesh_v2_args.mesh_v2_peer {
+                    match nexus_cli::mesh_v2::parse_peer_spec(spec) {
+                        Ok((peer_name, addr)) => {
+                            mesh_v2_peers.insert(peer_name, addr);
+                        }
+                        Err(msg) => {
+                            Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                            return nexus_cli::EXIT_INVALID_INPUT;
+                        }
+                    }
+                }
+                if mesh_v2_args.mesh_v2_min_epoch == 0 {
+                    let msg = "--mesh-v2-min-epoch 必须 >= 1";
+                    Terminal.err(format!("{}\n", serde_json::json!({ "error": "invalid_input", "message": msg })).as_bytes());
+                    return nexus_cli::EXIT_INVALID_INPUT;
+                }
+                let mesh_v2_opts = nexus_cli::mesh_v2::MeshV2Options {
+                    backend: mesh_v2_backend,
+                    listen_udp: mesh_v2_listen,
+                    proof_file: mesh_v2_args.mesh_v2_proof.clone(),
+                    proxy_listen: mesh_v2_proxy,
+                    dns_listen: mesh_v2_dns,
+                    peers: mesh_v2_peers,
+                    introducers: mesh_v2_args.mesh_v2_introducer.clone(),
+                    tun_name: mesh_v2_args.mesh_v2_tun.clone(),
+                    min_epoch: mesh_v2_args.mesh_v2_min_epoch,
+                    ..Default::default()
+                };
+                let mesh = daemon::MeshOptions {
+                    extra_rendezvous,
+                    serve_relay,
+                    serve_relay_fallback: relay_bind.is_none(),
+                    gateway: *gateway,
+                    transit_udp,
+                    transit_udp_fallback,
+                    transit_udp_public: udp_public,
+                    mesh_v2: mesh_v2_opts,
+                };
                 // 锚点：先起中继和页面，本机也用自己的中继。
                 let _anchor = if anchor_args.enabled() {
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -304,6 +384,7 @@ fn main() {
                 nexus_cli::deep_explain_cli::run_deep_explain_main(&data_dir, &ctl, target, *json, &mut Terminal).await
             }
             Cmd::ProxyEngine { cmd } => nexus_cli::run_proxy_engine(&data_dir, cmd, &mut Terminal).await,
+            Cmd::Mesh { cmd } => nexus_cli::mesh_v2::run_mesh_cmd(&data_dir, agent.is_some(), cmd, &mut Terminal),
             Cmd::Policy { cmd: nexus_cli::PolicyCmd::Validate { file, json } } => {
                 nexus_cli::policy_validate::run_file(file, *json, &mut Terminal)
             }
