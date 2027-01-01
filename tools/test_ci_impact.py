@@ -23,6 +23,7 @@ class ImpactSelectionTests(unittest.TestCase):
             "crates/nexus-proxy/tests/dns_upstreams_e2e.rs",
             "crates/nexus-mesh/src/lib.rs",
             "crates/nexus-mesh-core/src/lib.rs",
+            "crates/nexus-dataplane/src/lib.rs",
         ):
             with self.subTest(path=path):
                 self.assertEqual(
@@ -31,7 +32,7 @@ class ImpactSelectionTests(unittest.TestCase):
                 )
 
     def test_standalone_other_crates_only_need_l1_core(self):
-        for crate in ("nexus-dataplane", "nexus-mobile-core"):
+        for crate in ("nexus-mobile-core",):
             with self.subTest(crate=crate):
                 self.assertEqual(
                     ci_impact.groups_for_paths([f"crates/{crate}/src/lib.rs"], "pull_request"),
