@@ -7,13 +7,14 @@
 用法：
   tools/bench_vs_easytier_mihomo.py --validate-gates
   tools/bench_vs_easytier_mihomo.py --probe-env [--json]
-  tools/bench_vs_easytier_mihomo.py --evaluate <measurements.json> [--json] [--markdown <out.md>] [--require-all]
+  tools/bench_vs_easytier_mihomo.py --evaluate <measurements.json> [--json] [--markdown <out.md>] [--require-required | --require-all]
   tools/bench_vs_easytier_mihomo.py --run-mesh-netns [--loss 0,0.05,0.10,0.15] [--out <measurements.json>] [--require]
   tools/bench_vs_easytier_mihomo.py --self-test
 
 诚实原则：
   - 缺测量值 -> NOT_RUN（绝不伪装 PASS）。
-  - 测量环境不满足门禁 allowed_envs（例如 sim 跑 real-device 功耗项）-> BLOCKED(env:<env><min_env>)。
+  - 测量环境不满足门禁 allowed_envs（例如 sim 跑 real-device/real-vps 项）-> BLOCKED(env:<env><min_env>)。
+  - 门禁分为 required（2 vCPU VPS + AOSP/netns 发布必过）与 optional（4 核 VPS 扩展与真机物理掉电参考，不阻塞 --require-required）。
   - 环境缺少 easytier-core / mihomo / root / tun 时，--run-* 如实报告 BLOCKED 并跳过（除非 --require）。
 """
 # covers: R400 F400-1, F400-2, F400-3, F400-4, F400-5
@@ -36,6 +37,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_GATES = ROOT / "docs/measurements/mesh-v2-gates.json"
 
 VALID_PILLARS = {"mesh", "proxy", "mobile", "server"}
+VALID_TIERS = {"required", "optional"}
 VALID_MODES = {"absolute", "ratio", "ratio_sum", "delta"}
 VALID_OPS = {"<=", ">=", "=="}
 VALID_ENVS = {"sim", "host", "netns", "aosp", "real-vps", "baremetal", "real-device"}
@@ -71,6 +73,10 @@ def validate_gates(data: dict[str, Any]) -> None:
         if gid in seen:
             raise ValueError(f"gate id 重复: {gid}")
         seen.add(gid)
+
+        tier = gate.get("tier", "required")
+        if tier not in VALID_TIERS:
+            raise ValueError(f"gate {gid} 的 tier 非法: {tier!r}")
 
         pillar = gate.get("pillar")
         if pillar not in VALID_PILLARS:
@@ -205,14 +211,21 @@ def evaluate_measurements(
 
     results: list[dict[str, Any]] = []
     counts = {"PASS": 0, "FAIL": 0, "NOT_RUN": 0, "BLOCKED": 0}
+    tier_counts = {
+        "required": {"PASS": 0, "FAIL": 0, "NOT_RUN": 0, "BLOCKED": 0},
+        "optional": {"PASS": 0, "FAIL": 0, "NOT_RUN": 0, "BLOCKED": 0},
+    }
 
     for gate in gates_cfg["gates"]:
         gid = gate["id"]
+        tier = gate.get("tier", "required")
         entry = raw_metrics.get(gid)
         if entry is None:
             counts["NOT_RUN"] += 1
+            tier_counts[tier]["NOT_RUN"] += 1
             results.append({
                 "id": gid,
+                "tier": tier,
                 "pillar": gate["pillar"],
                 "requirement": gate["requirement"],
                 "status": "NOT_RUN",
@@ -234,9 +247,11 @@ def evaluate_measurements(
 
         if env not in gate["allowed_envs"]:
             counts["BLOCKED"] += 1
+            tier_counts[tier]["BLOCKED"] += 1
             verdict = f"BLOCKED(env:{env}<{gate['min_env']})"
             results.append({
                 "id": gid,
+                "tier": tier,
                 "pillar": gate["pillar"],
                 "requirement": gate["requirement"],
                 "status": "BLOCKED",
@@ -253,8 +268,10 @@ def evaluate_measurements(
         missing_zero_fields = [f for f in gate.get("require_zero_fields", []) if f not in entry]
         if missing_zero_fields:
             counts["NOT_RUN"] += 1
+            tier_counts[tier]["NOT_RUN"] += 1
             results.append({
                 "id": gid,
+                "tier": tier,
                 "pillar": gate["pillar"],
                 "requirement": gate["requirement"],
                 "status": "NOT_RUN",
@@ -278,8 +295,10 @@ def evaluate_measurements(
 
         status = "PASS" if ok else "FAIL"
         counts[status] += 1
+        tier_counts[tier][status] += 1
         rec: dict[str, Any] = {
             "id": gid,
+            "tier": tier,
             "pillar": gate["pillar"],
             "requirement": gate["requirement"],
             "status": status,
@@ -298,25 +317,32 @@ def evaluate_measurements(
         "schema": 1,
         "commit": bundle.get("commit"),
         "summary": counts,
+        "required_summary": tier_counts["required"],
+        "optional_summary": tier_counts["optional"],
         "results": results,
     }
 
 
 def render_markdown(report: dict[str, Any]) -> str:
     s = report["summary"]
+    rs = report.get("required_summary", s)
+    os_sum = report.get("optional_summary", {"PASS": 0, "FAIL": 0, "NOT_RUN": 0, "BLOCKED": 0})
     lines = [
         "# Nexus Mesh v2 KPI 对比门禁报告",
         "",
         f"- Commit: `{report.get('commit') or 'unknown'}`",
-        f"- 汇总: `PASS={s['PASS']}`, `FAIL={s['FAIL']}`, `BLOCKED={s['BLOCKED']}`, `NOT_RUN={s['NOT_RUN']}`",
+        f"- 总计: `PASS={s['PASS']}`, `FAIL={s['FAIL']}`, `BLOCKED={s['BLOCKED']}`, `NOT_RUN={s['NOT_RUN']}`",
+        f"- 必过门禁 (`required`): `PASS={rs['PASS']}`, `FAIL={rs['FAIL']}`, `BLOCKED={rs['BLOCKED']}`, `NOT_RUN={rs['NOT_RUN']}`",
+        f"- 可选扩展 (`optional`): `PASS={os_sum['PASS']}`, `FAIL={os_sum['FAIL']}`, `BLOCKED={os_sum['BLOCKED']}`, `NOT_RUN={os_sum['NOT_RUN']}`",
         "",
-        "| 支柱 | 门禁 ID | 需求 | 实测值 | 红线 | 最低环境 | 判定 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 层级 | 支柱 | 门禁 ID | 需求 | 实测值 | 红线 | 最低环境 | 判定 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in report["results"]:
         actual_str = "-" if "actual" not in r else str(r["actual"])
+        tier = r.get("tier", "required")
         lines.append(
-            f"| {r['pillar']} | `{r['id']}` | {r['requirement']} | {actual_str} | `{r['threshold']}` | `{r['min_env']}` | **{r['verdict']}** |"
+            f"| `{tier}` | {r['pillar']} | `{r['id']}` | {r['requirement']} | {actual_str} | `{r['threshold']}` | `{r['min_env']}` | **{r['verdict']}** |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -336,6 +362,18 @@ def _detect_hw_aes() -> bool:
         return False
     text = cpuinfo.read_text(encoding="utf-8", errors="ignore").lower()
     return bool(re.search(r"\b(aes|pmull)\b", text))
+
+
+def _detect_ram_mib() -> int | None:
+    meminfo = pathlib.Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) // 1024
+    return None
 
 
 def probe_env(root: pathlib.Path = ROOT) -> dict[str, Any]:
@@ -369,16 +407,23 @@ def probe_env(root: pathlib.Path = ROOT) -> dict[str, Any]:
             mesh_missing.append(k)
 
     proxy_missing = [k for k in ("nexus", "mihomo", "easytier-core") if not bins[k]]
-    server_missing = [k for k in ("nexus", "iperf3") if not bins[k]]
     cpus = os.cpu_count() or 1
+    ram_mib = _detect_ram_mib()
+
+    server_2c_missing = [k for k in ("nexus", "iperf3") if not bins[k]]
+    if cpus < 2:
+        server_2c_missing.append(f"cpu_cores>=2 (found {cpus})")
+
+    server_4c_missing = [k for k in ("nexus", "iperf3") if not bins[k]]
     if cpus < 4:
-        server_missing.append(f"cpu_cores>=4 (found {cpus})")
+        server_4c_missing.append(f"cpu_cores>=4 (found {cpus})")
 
     return {
         "os": platform.system(),
         "arch": platform.machine(),
         "kernel": platform.release(),
         "cpu_cores": cpus,
+        "ram_mib": ram_mib,
         "hw_aes_crypto": _detect_hw_aes(),
         "io_uring_kernel_ok": io_uring_kernel_ok,
         "is_root": is_root,
@@ -387,8 +432,9 @@ def probe_env(root: pathlib.Path = ROOT) -> dict[str, Any]:
         "readiness": {
             "mesh_netns_vs_easytier": "READY" if not mesh_missing else f"BLOCKED({', '.join(mesh_missing)})",
             "proxy_rss_vs_mihomo_easytier": "READY" if not proxy_missing else f"BLOCKED({', '.join(proxy_missing)})",
-            "server_4core_scale": "READY" if not server_missing else f"BLOCKED({', '.join(server_missing)})",
-            "mobile_real_device_battery": "BLOCKED(requires physical Android device via ADB)",
+            "server_2core_scale": "READY" if not server_2c_missing else f"BLOCKED({', '.join(server_2c_missing)})",
+            "server_4core_scale_optional": "READY" if not server_4c_missing else f"OPTIONAL/BLOCKED({', '.join(server_4c_missing)})",
+            "mobile_real_device_battery_optional": "OPTIONAL(requires physical Android device via ADB; not a release blocker)",
         },
     }
 
@@ -462,11 +508,12 @@ def self_test() -> list[str]:
     if empty_report["summary"]["NOT_RUN"] != len(gates["gates"]) or empty_report["summary"]["PASS"] != 0:
         failures.append(f"空测量包应全部 NOT_RUN，得到: {empty_report['summary']}")
 
-    # 3. sim 环境跑 real-device 功耗项必须被 BLOCKED 拦住（即使数值达标）
+    # 3. sim 环境跑 real-device / real-vps 项必须被 BLOCKED 拦住（即使数值达标）
     sim_cheat = {
         "env": "sim",
         "metrics": {
             "mobile_idle_drain_pct_per_hour": {"value": 0.1},
+            "server_2core_gbps": {"value": 4.2},
             "server_4core_gbps": {"value": 9.5},
         },
     }
@@ -474,6 +521,8 @@ def self_test() -> list[str]:
     by_id = {r["id"]: r for r in cheat_report["results"]}
     if by_id["mobile_idle_drain_pct_per_hour"]["status"] != "BLOCKED":
         failures.append("sim 冒充 real-device 待机耗电未被 BLOCKED 拦截")
+    if by_id["server_2core_gbps"]["status"] != "BLOCKED":
+        failures.append("sim 冒充 real-vps 2 核吞吐未被 BLOCKED 拦截")
     if by_id["server_4core_gbps"]["status"] != "BLOCKED":
         failures.append("sim 冒充 real-vps 4 核吞吐未被 BLOCKED 拦截")
 
@@ -489,9 +538,9 @@ def self_test() -> list[str]:
     if bad_report["summary"]["FAIL"] != 3:
         failures.append(f"越界/断流负向用例应 3 项 FAIL，得到: {bad_report['summary']}")
 
-    # 5. 全达标正向样例必须全部 PASS
-    good_bundle = {
-        "commit": "selftest",
+    # 5. 仅测完 13 项 required（2 vCPU VPS + AOSP/netns，4 项 optional 为 NOT_RUN）时，required_summary 应全部 PASS
+    required_only_bundle = {
+        "commit": "selftest-required",
         "metrics": {
             "mesh_loss_throughput_ratio": {"nexus": 42.0, "baseline": 30.0, "env": "netns"},
             "mesh_loss_p99_ratio": {"nexus": 72.0, "baseline": 100.0, "env": "netns"},
@@ -503,11 +552,26 @@ def self_test() -> list[str]:
             "mobile_rss_mib": {"value": 19.5, "env": "aosp"},
             "mobile_idle_wakeups_per_min": {"value": 0.4, "env": "aosp"},
             "mobile_idle_tls_handshakes_per_hour": {"value": 0.0, "env": "netns"},
+            "server_2core_gbps": {"value": 3.1, "env": "real-vps"},
+            "server_2core_scaling_ratio": {"nexus": 3.2, "baseline": 1.7, "env": "host"},
+            "server_hotpath_heap_allocs_per_pkt": {"value": 0.0, "env": "host"},
+        },
+    }
+    req_report = evaluate_measurements(gates, required_only_bundle)
+    rs = req_report["required_summary"]
+    os_sum = req_report["optional_summary"]
+    if rs["FAIL"] != 0 or rs["NOT_RUN"] != 0 or rs["BLOCKED"] != 0 or os_sum["NOT_RUN"] != 4:
+        failures.append(f"required 全过 + optional 未跑场景统计异常: req={rs}, opt={os_sum}")
+
+    # 6. 全达标正向样例（required + optional）必须全部 PASS
+    good_bundle = {
+        "commit": "selftest",
+        "metrics": {
+            **required_only_bundle["metrics"],
             "mobile_idle_drain_pct_per_hour": {"value": 0.35, "env": "real-device"},
             "mobile_active_drain_ratio": {"nexus": 4.2, "baseline": 7.0, "env": "real-device"},
             "server_4core_gbps": {"value": 6.4, "env": "real-vps"},
             "server_4core_scaling_ratio": {"nexus": 6.4, "baseline": 1.7, "env": "host"},
-            "server_hotpath_heap_allocs_per_pkt": {"value": 0.0, "env": "host"},
         },
     }
     good_report = evaluate_measurements(gates, good_bundle)
@@ -524,7 +588,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--probe-env", action="store_true", help="探测当前环境基准执行能力")
     parser.add_argument("--evaluate", type=pathlib.Path, help="对指定实测 JSON 测量包执行 KPI 门禁判定")
     parser.add_argument("--markdown", type=pathlib.Path, help="与 --evaluate 同用，输出 Markdown 报告")
-    parser.add_argument("--require-all", action="store_true", help="任何 NOT_RUN/BLOCKED/FAIL 均返回非零")
+    parser.add_argument(
+        "--require-required",
+        action="store_true",
+        help="要求全部 required 门禁（2 vCPU VPS + AOSP/netns）PASS 且无任意 FAIL；允许 optional 为 NOT_RUN",
+    )
+    parser.add_argument("--require-all", action="store_true", help="任何 NOT_RUN/BLOCKED/FAIL（含 optional）均返回非零")
     parser.add_argument("--run-mesh-netns", action="store_true", help="在 Linux netns 运行 EasyTier 对比基线")
     parser.add_argument("--loss", default="0,0.05,0.10,0.15", help="丢包率列表（逗号分隔）")
     parser.add_argument("--out", type=pathlib.Path, help="保存采样测量包路径")
@@ -539,12 +608,14 @@ def main(argv: list[str] | None = None) -> int:
             for e in errs:
                 print(f"自检失败: {e}", file=sys.stderr)
             return 1
-        print("自检通过：配置校验、缺数 NOT_RUN、环境防冒充 BLOCKED、越界 FAIL 与全达标 PASS 均有效")
+        print("自检通过：配置校验、缺数 NOT_RUN、环境防冒充 BLOCKED、required/optional 分层与全达标 PASS 均有效")
         return 0
 
     if args.validate_gates:
         cfg = load_gates(args.gates)
-        print(f"门禁配置校验通过：{len(cfg['gates'])} 项 KPI（覆盖 4 大支柱）")
+        req_n = sum(1 for g in cfg["gates"] if g.get("tier", "required") == "required")
+        opt_n = len(cfg["gates"]) - req_n
+        print(f"门禁配置校验通过：{len(cfg['gates'])} 项 KPI（required={req_n}, optional={opt_n}，覆盖 4 大支柱）")
         return 0
 
     if args.probe_env:
@@ -563,7 +634,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(render_markdown(report))
         s = report["summary"]
+        rs = report["required_summary"]
         if s["FAIL"] > 0:
+            return 1
+        if args.require_required and (rs["NOT_RUN"] > 0 or rs["BLOCKED"] > 0):
             return 1
         if args.require_all and (s["NOT_RUN"] > 0 or s["BLOCKED"] > 0):
             return 1

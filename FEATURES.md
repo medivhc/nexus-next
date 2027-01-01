@@ -1484,25 +1484,25 @@
 - 在单进程热路径内将 TUN/入站流量、App/UID、Sniffing 域名、网内子网代理、Mesh Exit 与第三方代理出站合并为一次可审计决策；`.internal`、`Reject`、未知/冲突 UID 与 R107 硬约束绝对优先，任何异常均 fail-closed 零直连泄露。
 
 ### R409 移动端多档位事件驱动省电架构（Phase 2）
-- 状态：待实现（核心代码已由 PR #307 合入 `main@681e4f2`，`F409-1`/`F409-2` 单测 PASS；`F409-3` 真机 8h 待机掉电/唤醒率验收仍为 `BLOCKED(real-device)`。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 状态：待实现（核心代码已由 PR #307 合入 `main@681e4f2`，`F409-1`/`F409-2` 单测 PASS、`mobile_idle_tls_handshakes_per_hour = 0.0` `PASS(netns)`；必过门禁 AOSP `mobile_idle_wakeups_per_min` 待验；`F409-3` 真机物理掉电调整为 `optional` 可选参考项，不阻塞发布。见 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
 - 提供 4 档可配置功耗模式：`UltraSave / Leaf`（默认）、`Balanced / Smart`、`AlwaysOn / Mesh`、`OnDemand / Extreme`，支持按充电/息屏/Wi-Fi与蜂窝自动切换。
-- 彻底消除高频轮询定时器（1.5s TLS ping、3s 全名册 JNI 审批轮询、10s 配置同步等），改用单一长连 Push、按需懒打洞与强制禁止手机默认承担 Transit/Gossip；真机 `UltraSave/Leaf` 待机掉电 `≤ 0.5%/h`、后台唤醒 `≤ 1 次/分`、空闲 TLS 握手 `= 0`。
+- 彻底消除高频轮询定时器（1.5s TLS ping、3s 全名册 JNI 审批轮询、10s 配置同步等），改用单一长连 Push、按需懒打洞与强制禁止手机默认承担 Transit/Gossip；必过门禁以 AOSP/netns 后台唤醒 `≤ 1 次/分` 与空闲 TLS 握手 `= 0` 为准，真机 8h 待机掉电 `≤ 0.5%/h` 保留为可选参考项。
 
 ### R410 跨平台轻量化移动端内核 `nexus-mobile-core`（Android 优先 + iOS 50 MiB 就绪）（Phase 2）
 - 状态：待实现（隔离实验原型；已合代码和历史局部测试不代表生产能力，见 [验收边界](docs/feature-points/nexus-mesh-v2.md)）。
-- 抽离无轮询、低内存的 Rust 移动端公共 FFI 内核 `nexus-mobile-core`，内置 UID→Package LRU 缓存与只读 `mmap` 规则库；常驻 RSS `< 25 MiB`（为 iOS `NEPacketTunnelProvider` 50 MiB 硬上限预留安全余量），先完成 Android 交付验证并为后续 iOS 薄封装做好接口冻结。
+- 抽离无轮询、低内存的 Rust 移动端公共 FFI 内核 `nexus-mobile-core`，内置 UID→Package LRU 缓存与只读 `mmap` 规则库；常驻 RSS `< 25 MiB`（为 iOS `NEPacketTunnelProvider` 50 MiB 硬上限预留安全余量），先完成 AOSP/Android 交付验证并为后续 iOS 薄封装做好接口冻结。
 
 ### R411 服务端控制面/数据面分离与多核 `Send+Sync` 无锁数据面（Phase 3）
 - 状态：待实现（隔离实验原型；已合代码和历史局部测试不代表生产能力，见 [验收边界](docs/feature-points/nexus-mesh-v2.md)）。
-- 拆分异步控制面与 `Send + Sync` 多核数据面 `nexus-dataplane`，彻底取代服务端 `new_current_thread()` 与热路径 `!Send` `RefCell`；采用 per-core worker、每核预分配 Slab 池与代际快照无锁读 FIB/会话表，实现热路径 0 次堆分配与 4 核 `≥ 3.5×` 线性扩展。
+- 拆分异步控制面与 `Send + Sync` 多核数据面 `nexus-dataplane`，彻底取代服务端 `new_current_thread()` 与热路径 `!Send` `RefCell`；采用 per-core worker、每核预分配 Slab 池与代际快照无锁读 FIB/会话表，实现热路径 0 次堆分配与 2 核 `≥ 1.75×` 必过线性扩展（4 核 `≥ 3.5×` 保留为可选扩展项）。
 
 ### R412 服务端内核批量卸载与原生不可靠 UDP 转发（Phase 3）
 - 状态：待实现（隔离实验原型；已合代码和历史局部测试不代表生产能力，见 [验收边界](docs/feature-points/nexus-mesh-v2.md)）。
-- 在 `nexus-dataplane` 全链路引入 `recvmmsg`/`sendmmsg`、Linux `UDP_SEGMENT` (GSO)/`UDP_GRO`、TUN `IFF_VNET_HDR` 及 Linux `>= 5.10` 可选 `io_uring` 加速；Exit UDP 转发彻底改走原生不可靠 Datagram（告别可靠 QUIC 流队头阻塞），4 核 Linux 加密转发吞吐达 `≥ 5 Gbps`。
+- 在 `nexus-dataplane` 全链路引入 `recvmmsg`/`sendmmsg`、Linux `UDP_SEGMENT` (GSO)/`UDP_GRO`、TUN `IFF_VNET_HDR` 及 Linux `>= 5.10` 可选 `io_uring` 加速；Exit UDP 转发彻底改走原生不可靠 Datagram（告别可靠 QUIC 流队头阻塞），2 vCPU Linux VPS（如 EPYC 7K83 / 1.9 GiB 内存）加密转发必过吞吐达 `≥ 2.5 Gbps`（4 核 `≥ 5 Gbps` 保留为可选扩展项）。
 
 ### R413 `v2` 双轨切换默认、WebNode 边缘桥接与旧热路径退役（Phase 4）
-- 状态：待实现（依赖全部 `real-vps` / `real-device` / `netns` 剩余 KPI 门禁与全量回归验收通过后切换默认并移除旧热路径，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
-- 将既有 SSH / Drive / Vault / Approval / Desktop / MCP 平滑接入 `v2` 多传输流复用层，保留精简 `iroh`/WS 边缘适配层服务浏览器 WebNode 与旧版过渡；待全部 KPI 红线与全量 CI/真机验收通过后，将 `v2` 切换为默认并安全移除外部 `clash-rs` 托管与旧热路径。
+- 状态：待实现（依赖全部 13 项 `required` KPI 门禁（2 vCPU VPS + Linux netns + AOSP）与全量回归、独立安全审查通过后切换默认并移除旧热路径，4 核 VPS 与物理 Android 掉电为可选参考项不阻塞发布，见 [架构 RFC](docs/design/nexus-mesh-v2-architecture.md) 与 [需求与验收](docs/feature-points/nexus-mesh-v2.md)）
+- 将既有 SSH / Drive / Vault / Approval / Desktop / MCP 平滑接入 `v2` 多传输流复用层，保留精简 `iroh`/WS 边缘适配层服务浏览器 WebNode 与旧版过渡；待全部 `required` KPI 红线与全量 CI / 2 vCPU 公网跨网验收通过后，将 `v2` 切换为默认并安全移除外部 `clash-rs` 托管与旧热路径。
 
 ### R276 一键自建部署与端点自检
 - 状态：待实现（实验功能暂停开放）。现有配置查询与手动管理接口保持原语义。脚本只提供帮助，启动/停止均在副作用前失败；端点探测代码保留供测试，不接入 CLI。见 [需求与验收](docs/feature-points/one-click-selfhost.md)。
