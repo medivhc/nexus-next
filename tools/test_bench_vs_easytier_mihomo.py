@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/bench_vs_easytier_mihomo.py (R400)."""
+"""Unit tests for tools/bench_vs_easytier_mihomo.py (R400, R415)."""
 # covers: R400 F400-1, F400-2, F400-3, F400-4, F400-5
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ class TestMeshV2BenchmarkGates(unittest.TestCase):
 
     def test_f400_1_validate_default_and_reject_invalid_configs(self) -> None:
         bench.validate_gates(self.gates)
-        self.assertEqual(len(self.gates["gates"]), 15)
+        self.assertEqual(len(self.gates["gates"]), 20)
 
         bad_schema = copy.deepcopy(self.gates)
         bad_schema["schema"] = 2
@@ -117,6 +117,55 @@ class TestMeshV2BenchmarkGates(unittest.TestCase):
         self.assertEqual(by_id["mesh_migration_recovery_ms"]["status"], "NOT_RUN")
         self.assertEqual(by_id["mesh_migration_recovery_ms"]["verdict"], "NOT_RUN")
         self.assertIn("tcp_drops", by_id["mesh_migration_recovery_ms"]["reason"])
+
+    def test_r415_discovery_cold_start_and_degradation_gates(self) -> None:
+        ok_bundle = {
+            "metrics": {
+                "mesh_cold_start_connect_p95_ms": {"value": 1450.0, "env": "sim"},
+                "mesh_discovery_outage_bootstrap_rate": {"value": 100.0, "env": "sim"},
+                "mesh_revoked_record_replay_accepted": {"value": 0.0, "env": "sim"},
+                "mesh_pkarr_lan_addr_leak_count": {"value": 0.0, "env": "host"},
+                "mesh_proof_renew_session_drops": {
+                    "value": 0.0,
+                    "leaf_unsolicited_wakeups": 0,
+                    "env": "sim",
+                },
+            }
+        }
+        ok_report = bench.evaluate_measurements(self.gates, ok_bundle)
+        ok_by_id = {r["id"]: r for r in ok_report["results"]}
+        self.assertEqual(ok_by_id["mesh_cold_start_connect_p95_ms"]["verdict"], "PASS(sim)")
+        self.assertEqual(ok_by_id["mesh_discovery_outage_bootstrap_rate"]["verdict"], "PASS(sim)")
+        self.assertEqual(ok_by_id["mesh_revoked_record_replay_accepted"]["verdict"], "PASS(sim)")
+        self.assertEqual(ok_by_id["mesh_pkarr_lan_addr_leak_count"]["verdict"], "PASS(host)")
+        self.assertEqual(ok_by_id["mesh_proof_renew_session_drops"]["verdict"], "PASS(sim)")
+
+        # 省略 leaf_unsolicited_wakeups 必须为 NOT_RUN，非零必须 FAIL
+        missing_wake = {
+            "metrics": {
+                "mesh_proof_renew_session_drops": {"value": 0.0, "env": "sim"},
+            }
+        }
+        mw_by_id = {r["id"]: r for r in bench.evaluate_measurements(self.gates, missing_wake)["results"]}
+        self.assertEqual(mw_by_id["mesh_proof_renew_session_drops"]["status"], "NOT_RUN")
+
+        bad_bundle = {
+            "metrics": {
+                "mesh_cold_start_connect_p95_ms": {"value": 3600.0, "env": "sim"},
+                "mesh_discovery_outage_bootstrap_rate": {"value": 80.0, "env": "sim"},
+                "mesh_revoked_record_replay_accepted": {"value": 1.0, "env": "sim"},
+                "mesh_pkarr_lan_addr_leak_count": {"value": 1.0, "env": "host"},
+                "mesh_proof_renew_session_drops": {
+                    "value": 0.0,
+                    "leaf_unsolicited_wakeups": 1,
+                    "env": "sim",
+                },
+            }
+        }
+        bad_report = bench.evaluate_measurements(self.gates, bad_bundle)
+        bad_by_id = {r["id"]: r for r in bad_report["results"]}
+        self.assertEqual(bad_report["summary"]["FAIL"], 5)
+        self.assertIn("leaf_unsolicited_wakeups=1", bad_by_id["mesh_proof_renew_session_drops"]["reason"])
 
 
 if __name__ == "__main__":

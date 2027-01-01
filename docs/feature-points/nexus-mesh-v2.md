@@ -1,8 +1,8 @@
-# Nexus Mesh v2 功能点与验收标准（R400–R413）
+# Nexus Mesh v2 功能点与验收标准（R400–R413、R415）
 
-- **上游架构设计**：[docs/design/nexus-mesh-v2-architecture.md](../design/nexus-mesh-v2-architecture.md)
+- **上游架构设计**：[docs/design/nexus-mesh-v2-architecture.md](../design/nexus-mesh-v2-architecture.md)、[RFC-R415 发现与冷启动引导](../design/nexus-mesh-v2-discovery-bootstrap.md)
 - **KPI 门禁定义**：[docs/measurements/mesh-v2-gates.json](../measurements/mesh-v2-gates.json)
-- **基线提交**：`main@c35bf98bf1d7d10b53ca2aa1eaade40a248d4fca`
+- **基线提交**：`main@c35bf98bf1d7d10b53ca2aa1eaade40a248d4fca`（R415 增补基线：`main@ba738a44` + PR #423）
 
 > 所有新功能点均纳入 `tools/check.py` 功能点级追溯检查；凡需真机/公网 VPS 的项目在未完成对应环境实测前如实标注 `NOT_RUN` / `BLOCKED(real-device)`，禁止用仿真成绩冒充真机通过。
 
@@ -85,11 +85,19 @@
 
 ---
 
-## Phase 4：全端切换默认与旧热路径退役（R413）
+## Phase 4：全端切换默认、节点发现冷启动与旧热路径退役（R413、R415）
 
 ### R413 `v2` 双轨切换默认、WebNode 边缘桥接与旧热路径退役
 - **F413-1**：Given 启用 `v2` 默认后端，When 执行既有 `SSH`、`Drive`、`Vault`、`Approval`、`Desktop`、`MCP` 与浏览器 `WebNode` 全量回归测试，Then 功能全部通过且与上一主版本保持约定互通或清晰提示。
 - **F413-2**：Given 全量 KPI 门禁与 Required CI 绿灯，When 清理外部 `clash-rs` 子进程托管与旧 iroh 热路径补丁，Then 仓库零死代码、`tools/check.py` 与 `--self-test` 全绿。
+
+### R415 Mesh v2 节点发现、冷启动引导与凭证自动续期（Issue #400）
+> 原 Issue #400 讨论的 `R414` 已被 Drive 全网工作区视图（PR #414）占用，本需求正式编号为 `R415`；架构与协议设计见 [RFC-R415](../design/nexus-mesh-v2-discovery-bootstrap.md)。二进制不内置官方发现/中继默认地址。
+- **F415-1**：Given 节点持有真实 `device_key`、`SignedRoster` 与 `network_id`，When 签发与校验 `SignedNodeRecord` 和第三方 `ObservedEndpointAttestation`，Then 域分离 Ed25519 验签拒绝弱公钥与篡改、单调 `seq` 跨重启防重放、面向 `pkarr` 编码强制剔除私网/LAN/CGNAT/FakeIP 地址且载荷 `≤ 512` 字节。
+- **F415-2**：Given 新节点不传任何 `--mesh-v2-peer` 静态地址、仅凭身份 + `SignedRoster` + `MembershipProof` + L0 种子/本地缓存启动，When 并行执行 L0 种子/缓存、L1 `pkarr`、L2 多中继在线视图（`net_tag` 隔离）与 L3 加密 Gossip 扩散，Then 自动完成 Noise 握手并移交 R403/R405 互通 L3/Proxy，满足 `mesh_cold_start_connect_p95_ms ≤ 3000 ms` 门禁。
+- **F415-3**：Given 配置 L1 `pkarr` 发布集与查询集无交集、或全部 `pkarr` 端点不可达，When 启动/执行 `doctor` 自检与冷启动，Then 无交集配置显式报错/告警（防端点错位失明），出站统一收口到 `--egress-proxy`；L1 全挂时依托 L0 缓存 + L2 多中继在线视图仍可 100% 降级入网（`mesh_discovery_outage_bootstrap_rate == 100%`）。
+- **F415-4**：Given 某设备已从 `SignedRoster` 撤销，When 该节点继续经 `pkarr`/Gossip/Relay 重放未过期 `SignedNodeRecord` 与旧 `MembershipProof`，Then 全网节点丢弃其发现记录、清理本地缓存与 MagicDNS，并联动 `update_min_epoch_and_revoke` 拒绝握手（`mesh_revoked_record_replay_accepted == 0`）。
+- **F415-5**：Given `Router`（30 天 TTL / 剩余 `≤ 10` 天续期）与 `Leaf`（60 天 TTL / 剩余 `≤ 20` 天被动续期，零独立后台唤醒）成员凭证进入续期窗口或收到更高 `min_epoch` 通告，When 通过在线 Admin 或离线时的常驻 Anchor 代存完成续签，Then 原子 `0o600` 落盘并热更新 `MeshDaemon::update_local_proof()`，活跃会话零断流（`mesh_proof_renew_session_drops == 0` 且 `leaf_unsolicited_wakeups == 0`）。
 
 ---
 
@@ -101,7 +109,7 @@
 
 | 需求 | 实现状态 | 自动化验证（sim / host / netns） | 真机 / 公网 VPS 验收 |
 | --- | --- | --- | --- |
-| `R400` | 已实现（PR #291） | `PASS(host)`：`--validate-gates`（15 项 KPI）、`--self-test`、`check.py` 通过 | `NOT_RUN`：实网基线待目标环境采集 |
+| `R400` | 已实现（PR #291；R415 增补 5 项发现/冷启动门禁，总计 20 项） | `PASS(host)`：`--validate-gates`、`--self-test`、`check.py` 通过（增补后待在本地/CI 复验） | `NOT_RUN`：实网基线待目标环境采集 |
 | `R401`–`R403` | 实验原型，待生产验证（PR #295 / #299 / #304） | `PASS(host)`：`nexus-mesh-core` 9/9 + `nexus-mesh` 14/14 PASS；回环迁移 `< 300 ms` PASS | `NOT_RUN`：`mesh_migration_recovery_ms`、`mesh_nat_punch_rate_delta` 与公网 443 中继部署待验 |
 | `R404` | 实验原型，待生产验证（PR #295 / #299 / #304） | `PASS(netns)`（[run #51802043205](https://github.com/medivhc/nexus-next/actions/runs/51802043205)）：`mesh_loss_throughput_ratio = 7.0244×`（`>= 1.2×`）、`mesh_loss_p99_ratio = 0.4083×`（`<= 0.8×`） | `NOT_RUN`：公网异网弱网待验 |
 | `R405` | 实验原型，待生产验证（PR #295 / #299 / #304） | `PASS(netns)`（[run #51759818498](https://github.com/medivhc/nexus-next/actions/runs/51759818498)）：`mesh_ospf_convergence_ms = 601.0 ms`（`<= 1000 ms`）；`SignedLsa` / fail-closed ACL E2E PASS | `NOT_RUN`：公网多跳骨干待验 |
@@ -112,3 +120,4 @@
 | `R411` | 实验原型，待生产验证（PR #309 / #317） | `PASS(host)`：`server_hotpath_heap_allocs_per_pkt = 0.000000`、`server_4core_scaling_ratio = 3.760×`（`>= 3.5×`）；按会话 `ReplayWindow` 隔离 PASS | `NOT_RUN`：公网 VPS 压测待验 |
 | `R412` | 待实现（`F412-2` 已合入 PR #317） | `PASS(host)`：`f412_2_udp_server_forwards_unreliable_encrypted_datagrams` PASS | `NOT_RUN`：`F412-1` 的 `SO_REUSEPORT` / `recvmmsg` / `UDP_SEGMENT` / `io_uring` 与 `real-vps` `server_4core_gbps` 待验 |
 | `R413` | 待实现（Phase 4） | `NOT_RUN` | `NOT_RUN` |
+| `R415` | 待实现（Phase A 纯逻辑内核与 RFC 已提交，Phase B/C 待实现） | `NOT_RUN`（`nexus-mesh-core::discovery` 单测覆盖 `F415-1`/`F415-3`/`F415-4`/`F415-5`，待本地/CI 执行） | `NOT_RUN`（2 vCPU VPS / AOSP 冷启动与发现全挂降级验收待 Phase B/C 落地） |

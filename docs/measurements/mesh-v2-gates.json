@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "updated": "2026-12-25",
-  "baseline_commit": "c35bf98bf1d7d10b53ca2aa1eaade40a248d4fca",
-  "notes": "Nexus Mesh v2 机器可判定 KPI 红线（R400）。缺数据一律 NOT_RUN；未达到 min_env（例如用 sim 跑 real-device 功耗项）一律 BLOCKED，绝不伪装 PASS。",
+  "updated": "2027-01-01",
+  "baseline_commit": "ba738a44a7114d3ff5a4d0cc67a56c82e093ca7f",
+  "notes": "Nexus Mesh v2 机器可判定 KPI 红线（R400、R415）。缺数据一律 NOT_RUN；未达到 min_env（例如用 sim 跑 real-device 功耗项）一律 BLOCKED，绝不伪装 PASS。",
   "gates": [
     {
       "id": "mesh_loss_throughput_ratio",
@@ -64,6 +64,67 @@
       "unit": "ms",
       "min_env": "sim",
       "allowed_envs": ["sim", "netns", "real-vps", "real-device"]
+    },
+    {
+      "id": "mesh_cold_start_connect_p95_ms",
+      "pillar": "mesh",
+      "requirement": "R415",
+      "description": "零手动 --mesh-v2-peer 参数下，新节点仅凭身份+SignedRoster+MembershipProof+种子完成冷启动握手并互通 L3/Proxy 的 P95 耗时",
+      "mode": "absolute",
+      "op": "<=",
+      "threshold": 3000.0,
+      "unit": "ms",
+      "min_env": "sim",
+      "allowed_envs": ["sim", "netns", "aosp", "real-vps", "real-device"]
+    },
+    {
+      "id": "mesh_discovery_outage_bootstrap_rate",
+      "pillar": "mesh",
+      "requirement": "R415",
+      "description": "阻断全部 L1 pkarr 端点后，仅凭 L0 本地缓存 + L2 多中继在线视图完成冷启动入网的成功率",
+      "mode": "absolute",
+      "op": ">=",
+      "threshold": 100.0,
+      "unit": "%",
+      "min_env": "sim",
+      "allowed_envs": ["sim", "netns", "aosp", "real-vps", "real-device"]
+    },
+    {
+      "id": "mesh_revoked_record_replay_accepted",
+      "pillar": "mesh",
+      "requirement": "R415",
+      "description": "已从 SignedRoster 移除的节点继续重放未过期 SignedNodeRecord 与旧 MembershipProof 时被接受的记录或建连次数",
+      "mode": "absolute",
+      "op": "==",
+      "threshold": 0.0,
+      "unit": "count",
+      "min_env": "sim",
+      "allowed_envs": ["sim", "host", "netns", "aosp", "real-vps", "real-device"]
+    },
+    {
+      "id": "mesh_pkarr_lan_addr_leak_count",
+      "pillar": "mesh",
+      "requirement": "R415",
+      "description": "L1 pkarr 编码载荷中泄漏私网/LAN/CGNAT/FakeIP 地址的条目数（同时要求发布/查询无交集校验生效且载荷 <= 512B）",
+      "mode": "absolute",
+      "op": "==",
+      "threshold": 0.0,
+      "unit": "count",
+      "min_env": "host",
+      "allowed_envs": ["host", "sim", "netns", "real-vps", "real-device"]
+    },
+    {
+      "id": "mesh_proof_renew_session_drops",
+      "pillar": "mesh",
+      "requirement": "R415",
+      "description": "凭证进入续期窗口后经在线 Admin 或离线 Anchor 代存完成无感续签并热更新时的活跃会话断流数（且要求 Leaf 独立后台唤醒数 == 0）",
+      "mode": "absolute",
+      "op": "==",
+      "threshold": 0.0,
+      "unit": "drops",
+      "require_zero_fields": ["leaf_unsolicited_wakeups"],
+      "min_env": "sim",
+      "allowed_envs": ["sim", "netns", "aosp", "real-vps", "real-device"]
     },
     {
       "id": "proxy_rule_match_us",

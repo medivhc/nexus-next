@@ -606,7 +606,7 @@ impl DiscoveryStore {
 
 #[cfg(test)]
 mod tests {
-    // R415 Phase A (Issue #400): discovery record, attestation, overlap & revocation unit tests.
+    // covers: R415 F415-1, F415-3, F415-4, F415-5
     use super::*;
 
     fn mk_node(seed_byte: u8) -> ([u8; 32], NodeId) {
