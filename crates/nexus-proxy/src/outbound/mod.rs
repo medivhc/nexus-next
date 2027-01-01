@@ -1,18 +1,25 @@
 //! 原生单进程现代代理出站协议栈（R407 / F407-1）。
 //!
-//! Experimental only. Legacy proxy remains unchanged.
-//! Trojan enforces strict TLS certificate/SNI verification (`allow_insecure_tls: true` fails closed);
-//! Shadowsocks remains quarantined pending verified interoperability and backpressure.
-//! Outbound protocols:
-//! - `Direct`：直连目标 TCP；
-//! - `Socks5`：RFC 1928 + RFC 1929 账号密码鉴权；
+//! 协议栈：
+//! - `Direct`：直连目标 TCP / UDP；
+//! - `Socks5`：RFC 1928 + RFC 1929 账号密码鉴权（TCP CONNECT + UDP ASSOCIATE `0x03`）；
 //! - `HttpConnect`：HTTP/1.1 `CONNECT` 隧道；
-//! - `Trojan`：严格证书校验 TLS 1.2/1.3 + SHA-224 hex 口令认证隧道（支持单跳与多跳链）；
-//! - `ShadowsocksAead`：SIP004/SIP007 AEAD（隔离态，待外部互操作与安全评审）；
-//! - `Vless`：VLESS v0 无状态轻量隧道头。
+//! - `Trojan`：严格证书校验 TLS 1.2/1.3 + SHA-224 hex 口令认证（TCP `0x01` + UDP Associate `0x03`）；
+//! - `Hysteria2`：严格 TLS 1.3 QUIC + HTTP/3 `/auth` + Brutal/BBRv3 + TCP `0x401` + RFC 9221 UDP + Salamander；
+//! - `Shadowsocks2022`：标准 SIP022 (`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`) TCP + UDP；
+//! - `VlessTls` / `VlessReality`：严格 TLS / XTLS REALITY TLS 1.3 + VLESS v0 TCP (`0x01`) + UDP (`0x02`)；
+//! - `AnyTls`：严格 TLS 1.3 + `SHA-256(password)` + 填充与帧多路复用；
+//! - 隔离态 fail-closed：`ShadowsocksAead`（历史自定义 SS）、明文 `Vless`、以及任何 `allow_insecure_tls = true` 节点在打开任何套接字前即返回 `Unsupported`。
 
+pub mod anytls;
+pub mod hysteria2;
+pub mod ss2022;
+pub mod trojan;
+pub mod vless;
+
+use std::future::Future;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -22,18 +29,41 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY
 use ring::hkdf::{Prk, Salt, HKDF_SHA256};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::ClientConfig;
-use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::net::{TcpStream, UdpSocket};
+
+pub use anytls::{
+    dial_anytls_on_stream, dial_anytls_with_roots, AnyTlsSession, AnyTlsStream, PaddingScheme,
+    ANYTLS_HANDSHAKE_TIMEOUT,
+};
+pub use hysteria2::{
+    dial_hysteria2_tcp, dial_hysteria2_udp, BrutalSharedRate, HybridBrutalBbrFactory,
+    Hysteria2Config, Hysteria2ConnectError, Hysteria2Session, Hysteria2TcpStream,
+    Hysteria2UdpSocket, HYSTERIA2_HANDSHAKE_TIMEOUT,
+};
+pub use ss2022::{
+    derive_ss2022_session_subkey, dial_ss2022_tcp, validate_ss2022_psk, Ss2022Cipher, Ss2022Stream,
+    Ss2022UdpSocket,
+};
+pub use trojan::{
+    dial_trojan_udp_with_roots, dial_trojan_with_roots, trojan_password_hex, TrojanUdpSocket,
+    TROJAN_HANDSHAKE_TIMEOUT,
+};
+pub use vless::{
+    dial_vless_reality, dial_vless_reality_udp, dial_vless_tls_udp_with_roots,
+    dial_vless_tls_with_roots, RealityTlsStream, VlessStream, VlessUdpSocket,
+    VLESS_HANDSHAKE_TIMEOUT,
+};
+
+use crate::quic_transport::ensure_ring_crypto_provider;
 
 const SS_TAG_LEN: usize = 16;
 const SS_SALT_LEN: usize = 32;
 const SS_NONCE_LEN: usize = 12;
 const SS_MAX_CHUNK: usize = 0x3fff;
 
-/// Trojan TCP 连接 + TLS 握手 + 请求头写出的默认总超时上限（防止慢速/黑洞上游无限挂起）。
-pub const TROJAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 单次 UDP 数据报最大有效载荷（字节）。
+pub const MAX_UDP_DATAGRAM_BYTES: usize = 65507;
 
 /// 代理目标地址（域名 / IPv4 / IPv6 + 端口）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +139,7 @@ impl TargetAddr {
     }
 }
 
-/// Shadowsocks AEAD 算法。
+/// 历史隔离 Shadowsocks AEAD 算法（保持兼容导出）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsCipher {
     Aes256Gcm,
@@ -144,14 +174,53 @@ pub enum OutboundSpec {
         password: String,
         allow_insecure_tls: bool,
     },
+    /// 历史自定义 Shadowsocks AEAD — 保持 fail-closed 隔离。
     ShadowsocksAead {
         addr: SocketAddr,
         cipher: SsCipher,
         password: String,
     },
+    /// 裸明文 VLESS — 保持 fail-closed 隔离，生产必须使用 `VlessTls` 或 `VlessReality`。
     Vless {
         addr: SocketAddr,
         uuid: [u8; 16],
+    },
+    Hysteria2 {
+        addr: SocketAddr,
+        sni: String,
+        password: String,
+        obfs_salamander_password: Option<String>,
+        up_mbps: u64,
+        down_mbps: u64,
+        cert_sha256_pin: Option<[u8; 32]>,
+        allow_insecure_tls: bool,
+        extra_roots: Vec<CertificateDer<'static>>,
+    },
+    Shadowsocks2022 {
+        addr: SocketAddr,
+        cipher: Ss2022Cipher,
+        psk_base64: String,
+    },
+    VlessTls {
+        addr: SocketAddr,
+        uuid: [u8; 16],
+        sni: String,
+        allow_insecure_tls: bool,
+        extra_roots: Vec<CertificateDer<'static>>,
+    },
+    VlessReality {
+        addr: SocketAddr,
+        uuid: [u8; 16],
+        server_name: String,
+        reality_public_key: [u8; 32],
+        short_id: Vec<u8>,
+    },
+    AnyTls {
+        addr: SocketAddr,
+        sni: String,
+        password: String,
+        allow_insecure_tls: bool,
+        extra_roots: Vec<CertificateDer<'static>>,
     },
 }
 
@@ -159,17 +228,112 @@ impl std::fmt::Debug for OutboundSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Direct => f.write_str("Direct"),
-            Self::Socks5 { addr, .. } => f.debug_struct("Socks5")
-                .field("addr", addr).field("credentials", &"[redacted]").finish(),
-            Self::HttpConnect { addr, .. } => f.debug_struct("HttpConnect")
-                .field("addr", addr).field("basic_auth", &"[redacted]").finish(),
-            Self::Trojan { addr, sni, allow_insecure_tls, .. } => f.debug_struct("Trojan")
-                .field("addr", addr).field("sni", sni)
-                .field("password", &"[redacted]").field("allow_insecure_tls", allow_insecure_tls).finish(),
-            Self::ShadowsocksAead { addr, cipher, .. } => f.debug_struct("ShadowsocksAead")
-                .field("addr", addr).field("cipher", cipher).field("password", &"[redacted]").finish(),
-            Self::Vless { addr, .. } => f.debug_struct("Vless")
-                .field("addr", addr).field("uuid", &"[redacted]").finish(),
+            Self::Socks5 { addr, .. } => f
+                .debug_struct("Socks5")
+                .field("addr", addr)
+                .field("credentials", &"[redacted]")
+                .finish(),
+            Self::HttpConnect { addr, .. } => f
+                .debug_struct("HttpConnect")
+                .field("addr", addr)
+                .field("basic_auth", &"[redacted]")
+                .finish(),
+            Self::Trojan {
+                addr,
+                sni,
+                allow_insecure_tls,
+                ..
+            } => f
+                .debug_struct("Trojan")
+                .field("addr", addr)
+                .field("sni", sni)
+                .field("password", &"[redacted]")
+                .field("allow_insecure_tls", allow_insecure_tls)
+                .finish(),
+            Self::ShadowsocksAead { addr, cipher, .. } => f
+                .debug_struct("ShadowsocksAead")
+                .field("addr", addr)
+                .field("cipher", cipher)
+                .field("password", &"[redacted]")
+                .finish(),
+            Self::Vless { addr, .. } => f
+                .debug_struct("Vless")
+                .field("addr", addr)
+                .field("uuid", &"[redacted]")
+                .finish(),
+            Self::Hysteria2 {
+                addr,
+                sni,
+                obfs_salamander_password,
+                up_mbps,
+                down_mbps,
+                cert_sha256_pin,
+                allow_insecure_tls,
+                extra_roots,
+                ..
+            } => f
+                .debug_struct("Hysteria2")
+                .field("addr", addr)
+                .field("sni", sni)
+                .field("password", &"[redacted]")
+                .field(
+                    "obfs_salamander_password",
+                    &if obfs_salamander_password.is_some() {
+                        "Some([redacted])"
+                    } else {
+                        "None"
+                    },
+                )
+                .field("up_mbps", up_mbps)
+                .field("down_mbps", down_mbps)
+                .field("cert_sha256_pin", &cert_sha256_pin.is_some())
+                .field("allow_insecure_tls", allow_insecure_tls)
+                .field("extra_roots_count", &extra_roots.len())
+                .finish(),
+            Self::Shadowsocks2022 { addr, cipher, .. } => f
+                .debug_struct("Shadowsocks2022")
+                .field("addr", addr)
+                .field("cipher", cipher)
+                .field("psk_base64", &"[redacted]")
+                .finish(),
+            Self::VlessTls {
+                addr,
+                sni,
+                allow_insecure_tls,
+                extra_roots,
+                ..
+            } => f
+                .debug_struct("VlessTls")
+                .field("addr", addr)
+                .field("uuid", &"[redacted]")
+                .field("sni", sni)
+                .field("allow_insecure_tls", allow_insecure_tls)
+                .field("extra_roots_count", &extra_roots.len())
+                .finish(),
+            Self::VlessReality {
+                addr, server_name, ..
+            } => f
+                .debug_struct("VlessReality")
+                .field("addr", addr)
+                .field("uuid", &"[redacted]")
+                .field("server_name", server_name)
+                .field("reality_public_key", &"[redacted]")
+                .field("short_id", &"[redacted]")
+                .finish(),
+            Self::AnyTls {
+                addr,
+                sni,
+                allow_insecure_tls,
+                extra_roots,
+                ..
+            } => f
+                .debug_struct("AnyTls")
+                .field("addr", addr)
+                .field("sni", sni)
+                .field("password", &"[redacted]")
+                .field("allow_insecure_tls", allow_insecure_tls)
+                .field("extra_roots_count", &extra_roots.len())
+                .finish(),
         }
     }
 }
@@ -183,7 +347,12 @@ impl OutboundSpec {
             | Self::HttpConnect { addr, .. }
             | Self::Trojan { addr, .. }
             | Self::ShadowsocksAead { addr, .. }
-            | Self::Vless { addr, .. } => Some(*addr),
+            | Self::Vless { addr, .. }
+            | Self::Hysteria2 { addr, .. }
+            | Self::Shadowsocks2022 { addr, .. }
+            | Self::VlessTls { addr, .. }
+            | Self::VlessReality { addr, .. }
+            | Self::AnyTls { addr, .. } => Some(*addr),
         }
     }
 
@@ -191,10 +360,35 @@ impl OutboundSpec {
         matches!(
             self,
             Self::ShadowsocksAead { .. }
+                | Self::Vless { .. }
                 | Self::Trojan {
                     allow_insecure_tls: true,
                     ..
                 }
+                | Self::Hysteria2 {
+                    allow_insecure_tls: true,
+                    ..
+                }
+                | Self::VlessTls {
+                    allow_insecure_tls: true,
+                    ..
+                }
+                | Self::AnyTls {
+                    allow_insecure_tls: true,
+                    ..
+                }
+        )
+    }
+
+    fn requires_chain_deadline(&self) -> bool {
+        matches!(
+            self,
+            Self::Trojan { .. }
+                | Self::VlessTls { .. }
+                | Self::VlessReality { .. }
+                | Self::AnyTls { .. }
+                | Self::Hysteria2 { .. }
+                | Self::Shadowsocks2022 { .. }
         )
     }
 }
@@ -205,23 +399,28 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for T {}
 
 pub type BoxedProxyStream = Box<dyn ProxyStream>;
 
-/// 计算 Trojan 密码的 SHA-224 小写十六进制摘要（56 字节）。
-pub fn trojan_password_hex(password: &str) -> String {
-    let digest = Sha224::digest(password.as_bytes());
-    let mut s = String::with_capacity(56);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+/// 异步出站 UDP 发送 Future。
+pub type UdpSendFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+/// 异步出站 UDP 接收 Future（返回 `(payload, source_target)`）。
+pub type UdpRecvFuture<'a> =
+    Pin<Box<dyn Future<Output = io::Result<(Vec<u8>, TargetAddr)>> + Send + 'a>>;
+
+/// 统一异步出站 UDP 会话（支持通过 `&self` 并发 `send_to` 与 `recv_from`）。
+pub trait ProxyUdpSocket: Send + Sync {
+    fn send_to<'a>(&'a self, payload: &'a [u8], target: &'a TargetAddr) -> UdpSendFuture<'a>;
+    fn recv_from<'a>(&'a self) -> UdpRecvFuture<'a>;
 }
+
+pub type BoxedProxyUdpSocket = Arc<dyn ProxyUdpSocket>;
 
 // Validate wire-safe target syntax without resolving a remote DNS name.
 // Direct/HTTP accept bracketed IPv6; binary address protocols require a bare IP.
-fn validate_target(target: &TargetAddr, bracketed_ipv6: bool) -> io::Result<()> {
+pub(crate) fn validate_target(target: &TargetAddr, bracketed_ipv6: bool) -> io::Result<()> {
     let host = target.host.as_str();
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid outbound target");
-    if target.port == 0 || host.is_empty() || host.len() > 255
+    if target.port == 0
+        || host.is_empty()
+        || host.len() > 255
         || host.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(bad());
@@ -230,14 +429,20 @@ fn validate_target(target: &TargetAddr, bracketed_ipv6: bool) -> io::Result<()> 
         if host.parse::<Ipv6Addr>().is_ok() {
             return Ok(());
         }
-        if bracketed_ipv6 && host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-            .is_some_and(|s| s.parse::<Ipv6Addr>().is_ok())
+        if bracketed_ipv6
+            && host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.parse::<Ipv6Addr>().is_ok())
         {
             return Ok(());
         }
         return Err(bad());
     }
-    if host.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']')) {
+    if host
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']'))
+    {
         return Err(bad());
     }
     Ok(())
@@ -245,128 +450,115 @@ fn validate_target(target: &TargetAddr, bracketed_ipv6: bool) -> io::Result<()> 
 
 fn validate_hop(spec: &OutboundSpec, target: &TargetAddr) -> io::Result<()> {
     if spec.server_addr().is_some_and(|addr| addr.port() == 0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid outbound server port"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid outbound server port",
+        ));
     }
-    validate_target(target, matches!(spec, OutboundSpec::Direct | OutboundSpec::HttpConnect { .. }))?;
+    validate_target(
+        target,
+        matches!(
+            spec,
+            OutboundSpec::Direct | OutboundSpec::HttpConnect { .. }
+        ),
+    )?;
     match spec {
-        OutboundSpec::Socks5 { username, password, .. } => {
+        OutboundSpec::Socks5 {
+            username, password, ..
+        } => {
             if username.as_ref().is_some_and(|s| s.len() > 255)
                 || password.as_ref().is_some_and(|s| s.len() > 255)
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "socks5 credential too long"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "socks5 credential too long",
+                ));
             }
             target.encode_socks_addr()?;
         }
         OutboundSpec::HttpConnect { basic_auth, .. } => {
-            if basic_auth.as_ref().is_some_and(|s| s.is_empty() ||
-                !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')))
-            {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP Basic authentication token"));
+            if basic_auth.as_ref().is_some_and(|s| {
+                s.is_empty()
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid HTTP Basic authentication token",
+                ));
             }
         }
-        OutboundSpec::Vless { .. } => { target.encode_vless_addr()?; }
-        OutboundSpec::Trojan { .. } | OutboundSpec::ShadowsocksAead { .. } => { target.encode_socks_addr()?; }
+        OutboundSpec::Vless { .. } => {
+            target.encode_vless_addr()?;
+        }
+        OutboundSpec::Trojan {
+            sni,
+            password,
+            allow_insecure_tls,
+            ..
+        } => {
+            let _ = trojan::validate_trojan_request(sni, password, *allow_insecure_tls, target)?;
+        }
+        OutboundSpec::ShadowsocksAead { .. } => {
+            target.encode_socks_addr()?;
+        }
+        OutboundSpec::Hysteria2 {
+            addr,
+            sni,
+            password,
+            obfs_salamander_password,
+            up_mbps,
+            down_mbps,
+            cert_sha256_pin,
+            allow_insecure_tls,
+            extra_roots,
+        } => {
+            let cfg = Hysteria2Config {
+                addr: *addr,
+                sni: sni.clone(),
+                password: password.clone(),
+                obfs_salamander_password: obfs_salamander_password.clone(),
+                up_mbps: *up_mbps,
+                down_mbps: *down_mbps,
+                cert_sha256_pin: *cert_sha256_pin,
+                allow_insecure_tls: *allow_insecure_tls,
+                extra_roots: extra_roots.clone(),
+            };
+            hysteria2::validate_hysteria2_config(&cfg)?;
+        }
+        OutboundSpec::Shadowsocks2022 {
+            cipher, psk_base64, ..
+        } => {
+            let _ = ss2022::validate_ss2022_psk(*cipher, psk_base64)?;
+            target.encode_socks_addr()?;
+        }
+        OutboundSpec::VlessTls {
+            sni,
+            allow_insecure_tls,
+            ..
+        } => {
+            let _ = vless::validate_vless_tls_params(sni, *allow_insecure_tls, target)?;
+        }
+        OutboundSpec::VlessReality {
+            server_name,
+            reality_public_key,
+            short_id,
+            ..
+        } => {
+            vless::validate_reality_params(server_name, reality_public_key, short_id, target)?;
+        }
+        OutboundSpec::AnyTls {
+            sni,
+            password,
+            allow_insecure_tls,
+            ..
+        } => {
+            let _ = anytls::validate_anytls_params(sni, password, *allow_insecure_tls, target)?;
+        }
         OutboundSpec::Direct => {}
     }
     Ok(())
-}
-
-/// 在打开任何套接字前校验 Trojan 参数并构造原子请求头，绝不泄露明文口令或摘要。
-fn validate_trojan_request(
-    sni: &str,
-    password: &str,
-    allow_insecure_tls: bool,
-    target: &TargetAddr,
-) -> io::Result<(ServerName<'static>, Vec<u8>)> {
-    if allow_insecure_tls {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "trojan with allow_insecure_tls=true is rejected fail-closed; strict TLS verification is mandatory",
-        ));
-    }
-    if password.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "trojan password must not be empty",
-        ));
-    }
-    if sni.is_empty() || sni != sni.trim() || sni.bytes().any(|b| b.is_ascii_control()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid trojan sni",
-        ));
-    }
-    let server_name = ServerName::try_from(sni.to_string())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan sni"))?;
-    validate_target(target, false)?;
-    let encoded_target = target.encode_socks_addr()?;
-    let mut req = Vec::with_capacity(56 + 2 + 1 + encoded_target.len() + 2);
-    req.extend_from_slice(trojan_password_hex(password).as_bytes());
-    req.extend_from_slice(b"\r\n");
-    req.push(0x01); // CONNECT
-    req.extend_from_slice(&encoded_target);
-    req.extend_from_slice(b"\r\n");
-    Ok((server_name, req))
-}
-
-async fn trojan_handshake_on_stream<S>(
-    stream: S,
-    server_name: ServerName<'static>,
-    req: &[u8],
-    tls_cfg: Arc<ClientConfig>,
-    timeout: Duration,
-) -> io::Result<BoxedProxyStream>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::time::timeout(timeout, async move {
-        let mut tls = TlsConnector::from(tls_cfg)
-            .connect(server_name, stream)
-            .await
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("trojan tls handshake failed: {}", e.kind()),
-                )
-            })?;
-        tls.write_all(req).await?;
-        tls.flush().await?;
-        Ok::<BoxedProxyStream, io::Error>(Box::new(tls))
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "trojan handshake timed out"))?
-}
-
-/// 以严格 X.509 证书链与 SNI 校验拨号 Trojan 出站（支持附加受信任私有 CA 根证书与显式超时）。
-///
-/// 永远不会跳过证书或签名校验；参数校验失败时在打开 TCP 套接字前即 fail-closed 返回错误。
-pub async fn dial_trojan_with_roots(
-    addr: SocketAddr,
-    sni: &str,
-    password: &str,
-    target: &TargetAddr,
-    extra_roots: &[CertificateDer<'static>],
-    timeout: Duration,
-) -> io::Result<BoxedProxyStream> {
-    if addr.port() == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid outbound server port"));
-    }
-    let (server_name, req) = validate_trojan_request(sni, password, false, target)?;
-    let tls_cfg = make_strict_tls_client_config(extra_roots)?;
-    let deadline = tokio::time::Instant::now().checked_add(timeout)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid trojan timeout"))?;
-    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "trojan connect timed out"))??;
-    let _ = tcp.set_nodelay(true);
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "trojan handshake timed out",
-        ));
-    }
-    trojan_handshake_on_stream(tcp, server_name, &req, tls_cfg, remaining).await
 }
 
 /// Experimental native outbound; quarantined protocols fail before opening a socket.
@@ -377,21 +569,145 @@ pub async fn dial_outbound(
     if spec.is_quarantined() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "quarantined outbound (Shadowsocks or insecure Trojan TLS) rejected fail-closed",
+            "quarantined outbound (legacy Shadowsocks, plaintext VLESS, or insecure TLS) rejected fail-closed",
         ));
     }
-    // Direct keeps its established address/OS resolver behavior (including
-    // scoped IPv6). The new framing preflight applies only to wire protocols.
     if !matches!(spec, OutboundSpec::Direct) {
         validate_hop(spec, target)?;
     }
     dial_outbound_unchecked(spec, target).await
 }
 
+/// 统一出站 UDP 拨号入口（`Direct` / `Socks5` UDP ASSOCIATE / `Trojan` `0x03` / `Hysteria2` / `Shadowsocks2022` / `VlessTls` / `VlessReality`）。
+///
+/// 隔离协议（`ShadowsocksAead`、明文 `Vless`、任何 `allow_insecure_tls = true`）与纯 TCP 协议
+/// 在打开任何套接字前即 fail-closed 返回 `Unsupported`。
+pub async fn dial_outbound_udp(
+    spec: &OutboundSpec,
+    initial_target: &TargetAddr,
+) -> io::Result<BoxedProxyUdpSocket> {
+    if spec.is_quarantined() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "quarantined outbound udp rejected fail-closed",
+        ));
+    }
+    if !matches!(spec, OutboundSpec::Direct) {
+        validate_hop(spec, initial_target)?;
+    }
+    match spec {
+        OutboundSpec::Direct => DirectUdpSocket::bind_for(initial_target).await,
+        OutboundSpec::Socks5 {
+            addr,
+            username,
+            password,
+        } => Socks5UdpSocket::connect(*addr, username.as_deref(), password.as_deref()).await,
+        OutboundSpec::Trojan {
+            addr,
+            sni,
+            password,
+            allow_insecure_tls,
+        } => {
+            if *allow_insecure_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "trojan udp with allow_insecure_tls=true rejected fail-closed",
+                ));
+            }
+            trojan::dial_trojan_udp_with_roots(
+                *addr,
+                sni,
+                password,
+                initial_target,
+                &[],
+                TROJAN_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+        OutboundSpec::Hysteria2 {
+            addr,
+            sni,
+            password,
+            obfs_salamander_password,
+            up_mbps,
+            down_mbps,
+            cert_sha256_pin,
+            allow_insecure_tls,
+            extra_roots,
+        } => {
+            let cfg = Hysteria2Config {
+                addr: *addr,
+                sni: sni.clone(),
+                password: password.clone(),
+                obfs_salamander_password: obfs_salamander_password.clone(),
+                up_mbps: *up_mbps,
+                down_mbps: *down_mbps,
+                cert_sha256_pin: *cert_sha256_pin,
+                allow_insecure_tls: *allow_insecure_tls,
+                extra_roots: extra_roots.clone(),
+            };
+            hysteria2::dial_hysteria2_udp(&cfg, HYSTERIA2_HANDSHAKE_TIMEOUT).await
+        }
+        OutboundSpec::Shadowsocks2022 {
+            addr,
+            cipher,
+            psk_base64,
+        } => ss2022::Ss2022UdpSocket::connect(*addr, *cipher, psk_base64).await,
+        OutboundSpec::VlessTls {
+            addr,
+            uuid,
+            sni,
+            allow_insecure_tls,
+            extra_roots,
+        } => {
+            if *allow_insecure_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "vless-tls udp with allow_insecure_tls=true rejected fail-closed",
+                ));
+            }
+            vless::dial_vless_tls_udp_with_roots(
+                *addr,
+                uuid,
+                sni,
+                initial_target,
+                extra_roots,
+                VLESS_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+        OutboundSpec::VlessReality {
+            addr,
+            uuid,
+            server_name,
+            reality_public_key,
+            short_id,
+        } => {
+            vless::dial_vless_reality_udp(
+                *addr,
+                uuid,
+                server_name,
+                reality_public_key,
+                short_id,
+                initial_target,
+                VLESS_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+        OutboundSpec::HttpConnect { .. }
+        | OutboundSpec::AnyTls { .. }
+        | OutboundSpec::ShadowsocksAead { .. }
+        | OutboundSpec::Vless { .. } => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "outbound protocol does not support udp associate",
+        )),
+    }
+}
+
 /// 有序多跳代理链拨号（`hop_0 -> hop_1 -> ... -> target`）。
 ///
 /// 在打开任何套接字前预检全链合法性：拒绝空链、拒绝链内含隔离协议或 `Direct`、
-/// 并在拨号前校验每一跳参数，含 Trojan 时整个链共享一个握手时间预算，绝不静默缩成单跳。
+/// 并在拨号前校验每一跳参数，含加密握手跳时整个链共享一个握手时间预算，绝不静默缩成单跳。
 pub async fn dial_outbound_chain(
     specs: &[OutboundSpec],
     target: &TargetAddr,
@@ -399,19 +715,18 @@ pub async fn dial_outbound_chain(
     dial_outbound_chain_with_roots(specs, target, &[], TROJAN_HANDSHAKE_TIMEOUT).await
 }
 
-async fn dial_outbound_chain_with_roots(
+pub(crate) async fn dial_outbound_chain_with_roots(
     specs: &[OutboundSpec],
     target: &TargetAddr,
     extra_roots: &[CertificateDer<'static>],
     trojan_timeout: Duration,
 ) -> io::Result<BoxedProxyStream> {
     let dial = dial_outbound_chain_inner(specs, target, extra_roots, trojan_timeout);
-    if specs.iter().any(|spec| matches!(spec, OutboundSpec::Trojan { .. })) {
+    if specs.iter().any(OutboundSpec::requires_chain_deadline) {
         tokio::time::timeout(trojan_timeout, dial)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "outbound chain timed out"))?
     } else {
-        // Preserve the existing non-Trojan chain timeout policy.
         dial.await
     }
 }
@@ -442,7 +757,7 @@ async fn dial_outbound_chain_inner(
                     "quarantined outbound is not allowed in proxy chain",
                 ));
             }
-            return dial_trojan_with_roots(
+            return trojan::dial_trojan_with_roots(
                 *addr,
                 sni,
                 password,
@@ -468,6 +783,7 @@ async fn dial_outbound_chain_inner(
             ));
         }
     }
+
     // 在打开第 0 跳套接字前预检所有跳的参数与目标地址合法性。
     let mut prevalidated_trojan: Vec<Option<(ServerName<'static>, Vec<u8>)>> =
         Vec::with_capacity(specs.len());
@@ -486,7 +802,7 @@ async fn dial_outbound_chain_inner(
             ..
         } = spec
         {
-            prevalidated_trojan.push(Some(validate_trojan_request(
+            prevalidated_trojan.push(Some(trojan::validate_trojan_request(
                 sni,
                 password,
                 *allow_insecure_tls,
@@ -514,7 +830,7 @@ async fn dial_outbound_chain_inner(
         ..
     } = &specs[0]
     {
-        dial_trojan_with_roots(
+        trojan::dial_trojan_with_roots(
             *addr,
             sni,
             password,
@@ -550,17 +866,85 @@ async fn dial_outbound_chain_inner(
             OutboundSpec::HttpConnect { basic_auth, .. } => {
                 http_connect_handshake(&mut stream, &next_target, basic_auth.as_deref()).await?;
             }
-            OutboundSpec::Vless { uuid, .. } => {
-                vless_handshake(&mut stream, &next_target, uuid).await?;
-            }
             OutboundSpec::Trojan { .. } => {
                 let (server_name, req) = prevalidated_trojan[idx]
                     .take()
                     .expect("prevalidated trojan hop");
                 let tls_cfg = Arc::clone(shared_tls_cfg.as_ref().expect("tls cfg"));
-                stream =
-                    trojan_handshake_on_stream(stream, server_name, &req, tls_cfg, trojan_timeout)
-                        .await?;
+                stream = trojan::trojan_handshake_on_stream(
+                    stream,
+                    server_name,
+                    &req,
+                    tls_cfg,
+                    trojan_timeout,
+                )
+                .await?;
+            }
+            OutboundSpec::Shadowsocks2022 {
+                cipher, psk_base64, ..
+            } => {
+                let ss = ss2022::Ss2022Stream::connect_on_stream(
+                    stream,
+                    *cipher,
+                    psk_base64,
+                    &next_target,
+                )
+                .await?;
+                stream = Box::new(ss);
+            }
+            OutboundSpec::VlessTls {
+                uuid,
+                sni,
+                extra_roots: hop_roots,
+                ..
+            } => {
+                let mut combined_roots = extra_roots.to_vec();
+                combined_roots.extend_from_slice(hop_roots);
+                stream = vless::dial_vless_tls_on_stream(
+                    stream,
+                    uuid,
+                    sni,
+                    &next_target,
+                    &combined_roots,
+                    trojan_timeout,
+                )
+                .await?;
+            }
+            OutboundSpec::VlessReality {
+                uuid,
+                server_name,
+                reality_public_key,
+                short_id,
+                ..
+            } => {
+                stream = vless::dial_vless_reality_on_stream(
+                    stream,
+                    uuid,
+                    server_name,
+                    reality_public_key,
+                    short_id,
+                    &next_target,
+                    trojan_timeout,
+                )
+                .await?;
+            }
+            OutboundSpec::AnyTls {
+                sni,
+                password,
+                extra_roots: hop_roots,
+                ..
+            } => {
+                let mut combined_roots = extra_roots.to_vec();
+                combined_roots.extend_from_slice(hop_roots);
+                stream = anytls::dial_anytls_on_stream(
+                    stream,
+                    sni,
+                    password,
+                    &next_target,
+                    &combined_roots,
+                    trojan_timeout,
+                )
+                .await?;
             }
             _ => {
                 return Err(io::Error::new(
@@ -612,8 +996,15 @@ async fn dial_outbound_unchecked(
                     "trojan with allow_insecure_tls=true is rejected fail-closed",
                 ));
             }
-            dial_trojan_with_roots(*addr, sni, password, target, &[], TROJAN_HANDSHAKE_TIMEOUT)
-                .await
+            trojan::dial_trojan_with_roots(
+                *addr,
+                sni,
+                password,
+                target,
+                &[],
+                TROJAN_HANDSHAKE_TIMEOUT,
+            )
+            .await
         }
         OutboundSpec::ShadowsocksAead {
             addr,
@@ -628,47 +1019,352 @@ async fn dial_outbound_unchecked(
             ss.flush().await?;
             Ok(Box::new(ss))
         }
-        OutboundSpec::Vless { addr, uuid } => {
-            let mut tcp = TcpStream::connect(addr).await?;
-            let _ = tcp.set_nodelay(true);
-            vless_handshake(&mut tcp, target, uuid).await?;
-            Ok(Box::new(tcp))
+        OutboundSpec::Vless { .. } => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "plaintext vless is quarantined fail-closed; use VlessTls or VlessReality",
+        )),
+        OutboundSpec::Hysteria2 {
+            addr,
+            sni,
+            password,
+            obfs_salamander_password,
+            up_mbps,
+            down_mbps,
+            cert_sha256_pin,
+            allow_insecure_tls,
+            extra_roots,
+        } => {
+            let cfg = Hysteria2Config {
+                addr: *addr,
+                sni: sni.clone(),
+                password: password.clone(),
+                obfs_salamander_password: obfs_salamander_password.clone(),
+                up_mbps: *up_mbps,
+                down_mbps: *down_mbps,
+                cert_sha256_pin: *cert_sha256_pin,
+                allow_insecure_tls: *allow_insecure_tls,
+                extra_roots: extra_roots.clone(),
+            };
+            hysteria2::dial_hysteria2_tcp(&cfg, target, HYSTERIA2_HANDSHAKE_TIMEOUT).await
+        }
+        OutboundSpec::Shadowsocks2022 {
+            addr,
+            cipher,
+            psk_base64,
+        } => {
+            let s = ss2022::dial_ss2022_tcp(*addr, *cipher, psk_base64, target).await?;
+            Ok(Box::new(s))
+        }
+        OutboundSpec::VlessTls {
+            addr,
+            uuid,
+            sni,
+            allow_insecure_tls,
+            extra_roots,
+        } => {
+            if *allow_insecure_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "vless-tls with allow_insecure_tls=true is rejected fail-closed",
+                ));
+            }
+            vless::dial_vless_tls_with_roots(
+                *addr,
+                uuid,
+                sni,
+                target,
+                extra_roots,
+                VLESS_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+        OutboundSpec::VlessReality {
+            addr,
+            uuid,
+            server_name,
+            reality_public_key,
+            short_id,
+        } => {
+            vless::dial_vless_reality(
+                *addr,
+                uuid,
+                server_name,
+                reality_public_key,
+                short_id,
+                target,
+                VLESS_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+        OutboundSpec::AnyTls {
+            addr,
+            sni,
+            password,
+            allow_insecure_tls,
+            extra_roots,
+        } => {
+            if *allow_insecure_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "anytls with allow_insecure_tls=true is rejected fail-closed",
+                ));
+            }
+            anytls::dial_anytls_with_roots(
+                *addr,
+                sni,
+                password,
+                target,
+                extra_roots,
+                ANYTLS_HANDSHAKE_TIMEOUT,
+            )
+            .await
         }
     }
 }
 
-async fn vless_handshake<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    target: &TargetAddr,
-    uuid: &[u8; 16],
-) -> io::Result<()> {
-    let mut hdr = Vec::with_capacity(24 + target.host.len());
-    hdr.push(0x00); // VLESS version 0
-    hdr.extend_from_slice(uuid);
-    hdr.push(0x00); // addons length 0
-    hdr.push(0x01); // TCP command
-    hdr.extend_from_slice(&target.encode_vless_addr()?);
-    stream.write_all(&hdr).await?;
-    stream.flush().await?;
-    // 读取 VLESS 响应头（version(1) + addon_len(1) + addons）
-    let mut resp = [0u8; 2];
-    stream.read_exact(&mut resp).await?;
-    if resp[0] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid vless response version",
-        ));
-    }
-    if resp[1] > 0 {
-        let mut skip = vec![0u8; resp[1] as usize];
-        stream.read_exact(&mut skip).await?;
-    }
-    Ok(())
+// ============================================================================
+// Direct & SOCKS5 Outbound UDP Sockets
+// ============================================================================
+
+struct DirectUdpSocket {
+    socket: UdpSocket,
 }
 
-async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+impl DirectUdpSocket {
+    async fn bind_for(initial_target: &TargetAddr) -> io::Result<BoxedProxyUdpSocket> {
+        let bind_addr: SocketAddr = match initial_target.host.parse::<IpAddr>() {
+            Ok(IpAddr::V6(v6)) if v6.is_loopback() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+            }
+            Ok(IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            Ok(IpAddr::V4(v4)) if v4.is_loopback() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            }
+            _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        };
+        let socket = UdpSocket::bind(bind_addr).await?;
+        Ok(Arc::new(Self { socket }))
+    }
+}
+
+impl ProxyUdpSocket for DirectUdpSocket {
+    fn send_to<'a>(&'a self, payload: &'a [u8], target: &'a TargetAddr) -> UdpSendFuture<'a> {
+        Box::pin(async move {
+            if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "udp payload exceeds max datagram limit",
+                ));
+            }
+            let dst = if let Ok(ip) = target.host.parse::<IpAddr>() {
+                SocketAddr::new(ip, target.port)
+            } else {
+                tokio::net::lookup_host((target.host.as_str(), target.port))
+                    .await?
+                    .next()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "udp target host unresolved")
+                    })?
+            };
+            self.socket.send_to(payload, dst).await?;
+            Ok(())
+        })
+    }
+
+    fn recv_from<'a>(&'a self) -> UdpRecvFuture<'a> {
+        Box::pin(async move {
+            let mut buf = vec![0u8; 65535];
+            let (n, peer) = self.socket.recv_from(&mut buf).await?;
+            buf.truncate(n);
+            Ok((buf, TargetAddr::new(peer.ip().to_string(), peer.port())))
+        })
+    }
+}
+
+/// 出站 SOCKS5 UDP ASSOCIATE (`cmd = 0x03`, RFC 1928 §7)。
+pub struct Socks5UdpSocket {
+    _control_tcp: tokio::sync::Mutex<TcpStream>, // Keep TCP control channel alive per RFC 1928 §7
+    udp: UdpSocket,
+    relay_addr: SocketAddr,
+}
+
+impl Socks5UdpSocket {
+    pub async fn connect(
+        server_addr: SocketAddr,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> io::Result<BoxedProxyUdpSocket> {
+        let mut tcp = TcpStream::connect(server_addr).await?;
+        let _ = tcp.set_nodelay(true);
+        socks5_auth_handshake(&mut tcp, username, password).await?;
+
+        // Send UDP ASSOCIATE (cmd = 0x03) with 0.0.0.0:0 client hint
+        tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        tcp.flush().await?;
+
+        let mut hdr = [0u8; 4];
+        tcp.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("socks5 udp associate failed: rep={}", hdr[1]),
+            ));
+        }
+        let bnd_target = read_socks_addr(&mut tcp, hdr[3]).await?;
+        let mut relay_ip: IpAddr = bnd_target.host.parse().unwrap_or(server_addr.ip());
+        if relay_ip.is_unspecified() {
+            relay_ip = server_addr.ip();
+        }
+        let relay_addr = SocketAddr::new(relay_ip, bnd_target.port);
+        let bind_addr = match relay_addr.ip() {
+            IpAddr::V4(v4) if v4.is_loopback() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            }
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IpAddr::V6(v6) if v6.is_loopback() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+            }
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let udp = UdpSocket::bind(bind_addr).await?;
+        Ok(Arc::new(Self {
+            _control_tcp: tokio::sync::Mutex::new(tcp),
+            udp,
+            relay_addr,
+        }))
+    }
+}
+
+impl ProxyUdpSocket for Socks5UdpSocket {
+    fn send_to<'a>(&'a self, payload: &'a [u8], target: &'a TargetAddr) -> UdpSendFuture<'a> {
+        Box::pin(async move {
+            if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "socks5 udp payload too large",
+                ));
+            }
+            validate_target(target, false)?;
+            let addr_bytes = target.encode_socks_addr()?;
+            let mut pkt = Vec::with_capacity(3 + addr_bytes.len() + payload.len());
+            pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2) + FRAG(0)
+            pkt.extend_from_slice(&addr_bytes);
+            pkt.extend_from_slice(payload);
+            self.udp.send_to(&pkt, self.relay_addr).await?;
+            Ok(())
+        })
+    }
+
+    fn recv_from<'a>(&'a self) -> UdpRecvFuture<'a> {
+        Box::pin(async move {
+            let mut buf = vec![0u8; 65535];
+            let (n, peer) = self.udp.recv_from(&mut buf).await?;
+            if peer != self.relay_addr {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "socks5 udp reply from unexpected peer",
+                ));
+            }
+            if n < 4 || buf[0] != 0x00 || buf[1] != 0x00 || buf[2] != 0x00 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid or fragmented socks5 udp reply",
+                ));
+            }
+            let (target, consumed) = decode_socks5_addr_bytes(&buf[3..n])?;
+            let payload = buf[3 + consumed..n].to_vec();
+            Ok((payload, target))
+        })
+    }
+}
+
+pub(crate) fn decode_socks5_addr_bytes(buf: &[u8]) -> io::Result<(TargetAddr, usize)> {
+    let atyp = *buf
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing socks5 atyp"))?;
+    match atyp {
+        0x01 => {
+            if buf.len() < 7 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated socks5 ipv4 addr",
+                ));
+            }
+            let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+            let port = u16::from_be_bytes([buf[5], buf[6]]);
+            Ok((TargetAddr::new(ip.to_string(), port), 7))
+        }
+        0x04 => {
+            if buf.len() < 19 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated socks5 ipv6 addr",
+                ));
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[1..17]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([buf[17], buf[18]]);
+            Ok((TargetAddr::new(ip.to_string(), port), 19))
+        }
+        0x03 => {
+            let dlen = *buf.get(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated socks5 domain len")
+            })? as usize;
+            if dlen == 0 || buf.len() < 4 + dlen {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid socks5 domain addr",
+                ));
+            }
+            let host = std::str::from_utf8(&buf[2..2 + dlen])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8"))?
+                .to_string();
+            let port = u16::from_be_bytes([buf[2 + dlen], buf[3 + dlen]]);
+            Ok((TargetAddr::new(host, port), 4 + dlen))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid socks5 atyp",
+        )),
+    }
+}
+
+async fn read_socks_addr<R: AsyncRead + Unpin>(r: &mut R, atyp: u8) -> io::Result<TargetAddr> {
+    let host = match atyp {
+        0x01 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).await?;
+            Ipv4Addr::from(b).to_string()
+        }
+        0x04 => {
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b).await?;
+            Ipv6Addr::from(b).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            r.read_exact(&mut len).await?;
+            let mut b = vec![0u8; len[0] as usize];
+            r.read_exact(&mut b).await?;
+            String::from_utf8(b)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid socks5 domain"))?
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid socks5 atyp",
+            ));
+        }
+    };
+    let mut port_b = [0u8; 2];
+    r.read_exact(&mut port_b).await?;
+    Ok(TargetAddr::new(host, u16::from_be_bytes(port_b)))
+}
+
+async fn socks5_auth_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
-    target: &TargetAddr,
     username: Option<&str>,
     password: Option<&str>,
 ) -> io::Result<()> {
@@ -687,7 +1383,7 @@ async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         ));
     }
     match method[1] {
-        0x00 => {}
+        0x00 => Ok(()),
         0x02 => {
             let u = username.unwrap_or("").as_bytes();
             let p = password.unwrap_or("").as_bytes();
@@ -712,14 +1408,22 @@ async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
                     "socks5 auth failed",
                 ));
             }
+            Ok(())
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "socks5 auth method rejected",
-            ));
-        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socks5 auth method rejected",
+        )),
     }
+}
+
+async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    target: &TargetAddr,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> io::Result<()> {
+    socks5_auth_handshake(s, username, password).await?;
     let mut req = Vec::with_capacity(8 + target.host.len());
     req.extend_from_slice(&[0x05, 0x01, 0x00]);
     req.extend_from_slice(&target.encode_socks_addr()?);
@@ -784,34 +1488,42 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     if !buf.ends_with(b"\r\n\r\n") {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP CONNECT response"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid HTTP CONNECT response",
+        ));
     }
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP CONNECT response");
-    let end = buf.windows(2).position(|part| part == b"\r\n").ok_or_else(invalid)?;
+    let end = buf
+        .windows(2)
+        .position(|part| part == b"\r\n")
+        .ok_or_else(invalid)?;
     let line = &buf[..end];
-    // Status-line = HTTP-version SP status-code SP [reason-phrase].
-    // Do not parse an arbitrary whitespace-delimited or lossy UTF-8 string.
     if line.len() < 13
         || (&line[..8] != b"HTTP/1.0" && &line[..8] != b"HTTP/1.1")
         || line[8] != b' '
         || !line[9..12].iter().all(u8::is_ascii_digit)
         || line[12] != b' '
-        || !line[13..].iter().all(|b| matches!(*b, b'\t' | b' '..=b'~' | 0x80..=0xff))
+        || !line[13..]
+            .iter()
+            .all(|b| matches!(*b, b'\t' | b' '..=b'~' | 0x80..=0xff))
     {
         return Err(invalid());
     }
     if &line[9..12] != b"200" {
-        // Never echo untrusted upstream status text: it may contain credentials.
-        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "http connect rejected"));
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "http connect rejected",
+        ));
     }
     Ok(())
 }
 
 // ============================================================================
-// Shadowsocks AEAD (SIP004/SIP007) 流加密封装
+// 历史隔离 Shadowsocks AEAD (保留仅作隔离验证与向后兼容导出)
 // ============================================================================
 
-/// 由密码按 EVP_BytesToKey(MD5-free BLAKE3 兼容 32B 派生) 生成主密钥。
+/// 由密码按 EVP_BytesToKey(MD5-free BLAKE3 兼容 32B 派生) 生成主密钥（隔离态保留导出）。
 pub fn ss_derive_master_key(password: &str) -> [u8; 32] {
     blake3::derive_key("nexus/proxy/ss-aead-master-key", password.as_bytes())
 }
@@ -843,7 +1555,6 @@ fn make_aead_key(cipher: SsCipher, key: &[u8; 32]) -> io::Result<LessSafeKey> {
     Ok(LessSafeKey::new(u))
 }
 
-/// 双向加密 Shadowsocks AEAD TCP 流（客户端/服务端共用）。
 struct SsAeadStream {
     inner: TcpStream,
     cipher: SsCipher,
@@ -983,6 +1694,25 @@ impl SsAeadStream {
         self.dec_pos = 0;
         Ok(true)
     }
+
+    fn poll_drain_enc(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.enc_pos < self.enc_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.enc_buf[self.enc_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ss write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.enc_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.enc_buf.clear();
+        self.enc_pos = 0;
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl AsyncRead for SsAeadStream {
@@ -1020,27 +1750,6 @@ impl AsyncRead for SsAeadStream {
     }
 }
 
-impl SsAeadStream {
-    fn poll_drain_enc(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.enc_pos < self.enc_buf.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.enc_buf[self.enc_pos..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "ss write zero",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => self.enc_pos += n,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        self.enc_buf.clear();
-        self.enc_pos = 0;
-        Poll::Ready(Ok(()))
-    }
-}
-
 impl AsyncWrite for SsAeadStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -1048,7 +1757,6 @@ impl AsyncWrite for SsAeadStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // 先排空上一次尚未写完的密文分帧，绝不丢弃尾部或重复推进 nonce。
         match this.poll_drain_enc(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1060,7 +1768,6 @@ impl AsyncWrite for SsAeadStream {
         let take = buf.len().min(SS_MAX_CHUNK);
         this.enc_buf = this.seal_chunk(&buf[..take])?;
         this.enc_pos = 0;
-        // 尽量立即写出；即使底层返回 Pending，剩余密文也已安全保存在 enc_buf 中。
         if let Poll::Ready(Err(e)) = this.poll_drain_enc(cx) {
             return Poll::Ready(Err(e));
         }
@@ -1088,10 +1795,10 @@ impl AsyncWrite for SsAeadStream {
 // TLS ClientConfig 构建（严格 X.509 根证书校验，禁止无校验 verifier）
 // ============================================================================
 
-fn make_strict_tls_client_config(
+pub(crate) fn make_strict_tls_client_config(
     extra_roots: &[CertificateDer<'static>],
 ) -> io::Result<Arc<ClientConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_ring_crypto_provider();
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -1099,7 +1806,7 @@ fn make_strict_tls_client_config(
         roots.add(cert.clone()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid extra root certificate for trojan tls",
+                "invalid extra root certificate for tls",
             )
         })?;
     }
@@ -1109,7 +1816,6 @@ fn make_strict_tls_client_config(
     Ok(Arc::new(cfg))
 }
 
-// Loopback unit tests (strict CA verification for Trojan; historical loopback for quarantined SS).
 #[cfg(test)]
 mod quarantined_protocol_tests {
     use super::*;
@@ -1122,15 +1828,85 @@ mod quarantined_protocol_tests {
     fn outbound_debug_redacts_all_authentication_fields() {
         let addr = "127.0.0.1:9".parse().unwrap();
         let specs = [
-            OutboundSpec::Socks5 { addr, username: Some("sample-user".into()), password: Some("sample-pass".into()) },
-            OutboundSpec::HttpConnect { addr, basic_auth: Some("sample-auth".into()) },
-            OutboundSpec::Trojan { addr, sni: "test.local".into(), password: "sample-trojan".into(), allow_insecure_tls: false },
-            OutboundSpec::ShadowsocksAead { addr, cipher: SsCipher::Aes256Gcm, password: "sample-ss".into() },
-            OutboundSpec::Vless { addr, uuid: [99; 16] },
+            OutboundSpec::Socks5 {
+                addr,
+                username: Some("sample-user".into()),
+                password: Some("sample-pass".into()),
+            },
+            OutboundSpec::HttpConnect {
+                addr,
+                basic_auth: Some("sample-auth".into()),
+            },
+            OutboundSpec::Trojan {
+                addr,
+                sni: "test.local".into(),
+                password: "sample-trojan".into(),
+                allow_insecure_tls: false,
+            },
+            OutboundSpec::ShadowsocksAead {
+                addr,
+                cipher: SsCipher::Aes256Gcm,
+                password: "sample-ss".into(),
+            },
+            OutboundSpec::Vless {
+                addr,
+                uuid: [99; 16],
+            },
+            OutboundSpec::Hysteria2 {
+                addr,
+                sni: "hy2.local".into(),
+                password: "sample-hy2-password".into(),
+                obfs_salamander_password: Some("sample-obfs-psk".into()),
+                up_mbps: 100,
+                down_mbps: 200,
+                cert_sha256_pin: None,
+                allow_insecure_tls: false,
+                extra_roots: Vec::new(),
+            },
+            OutboundSpec::Shadowsocks2022 {
+                addr,
+                cipher: Ss2022Cipher::Aes128Gcm,
+                psk_base64: "sample-ss2022-psk".into(),
+            },
+            OutboundSpec::VlessTls {
+                addr,
+                uuid: [88; 16],
+                sni: "vless.local".into(),
+                allow_insecure_tls: false,
+                extra_roots: Vec::new(),
+            },
+            OutboundSpec::VlessReality {
+                addr,
+                uuid: [77; 16],
+                server_name: "reality.local".into(),
+                reality_public_key: [66; 32],
+                short_id: vec![0xab, 0xcd],
+            },
+            OutboundSpec::AnyTls {
+                addr,
+                sni: "anytls.local".into(),
+                password: "sample-anytls-pw".into(),
+                allow_insecure_tls: false,
+                extra_roots: Vec::new(),
+            },
         ];
         for spec in specs {
             let debug = format!("{spec:?}");
-            for secret in ["sample-user", "sample-pass", "sample-auth", "sample-trojan", "sample-ss", "[99,"] {
+            for secret in [
+                "sample-user",
+                "sample-pass",
+                "sample-auth",
+                "sample-trojan",
+                "sample-ss",
+                "sample-hy2-password",
+                "sample-obfs-psk",
+                "sample-ss2022-psk",
+                "sample-anytls-pw",
+                "[99,",
+                "[88,",
+                "[77,",
+                "[66,",
+            ] {
                 assert!(!debug.contains(secret), "unexpected credential in Debug");
             }
             assert!(debug.contains("[redacted]"));
@@ -1144,7 +1920,10 @@ mod quarantined_protocol_tests {
             ("HTTP/1.0 200 OK\r\n\r\n", None),
             ("HTTP/1.1 200 Connection established\r\n\r\n", None),
             ("HTTP/1.1 200 \r\n\r\n", None),
-            ("HTTP/1.1 407 remote-secret 200\r\n\r\n", Some(ConnectionRefused)),
+            (
+                "HTTP/1.1 407 remote-secret 200\r\n\r\n",
+                Some(ConnectionRefused),
+            ),
             ("HTTP/1.1 2000 remote-secret\r\n\r\n", Some(InvalidData)),
             ("HTTP/1.1\t200 remote-secret\r\n\r\n", Some(InvalidData)),
             ("HTTP/1.1  200 remote-secret\r\n\r\n", Some(InvalidData)),
@@ -1164,11 +1943,15 @@ mod quarantined_protocol_tests {
                 peer.write_all(response.as_bytes()).await.unwrap();
             };
             let target = TargetAddr::new("test.local", 443);
-            let (result, ()) = tokio::join!(http_connect_handshake(&mut client, &target, None), server);
+            let (result, ()) =
+                tokio::join!(http_connect_handshake(&mut client, &target, None), server);
             assert_eq!(result.as_ref().err().map(io::Error::kind), expected);
             if let Err(e) = result {
                 assert!(!e.to_string().contains("remote-secret"));
-                assert!(matches!(e.to_string().as_str(), "http connect rejected" | "invalid HTTP CONNECT response"));
+                assert!(matches!(
+                    e.to_string().as_str(),
+                    "http connect rejected" | "invalid HTTP CONNECT response"
+                ));
             }
         }
     }
@@ -1178,8 +1961,11 @@ mod quarantined_protocol_tests {
         use io::ErrorKind::{InvalidData, UnexpectedEof};
         let prefix = b"HTTP/1.1 200 OK\r\nX-Fill: ";
         let target = TargetAddr::new("test.local", 443);
-        let basic = "dXNlcjpwYXNz"; // synthetic Base64 of user:pass
-        let spec = OutboundSpec::HttpConnect { addr: "127.0.0.1:9".parse().unwrap(), basic_auth: Some(basic.into()) };
+        let basic = "dXNlcjpwYXNz";
+        let spec = OutboundSpec::HttpConnect {
+            addr: "127.0.0.1:9".parse().unwrap(),
+            basic_auth: Some(basic.into()),
+        };
         assert!(validate_hop(&spec, &target).is_ok());
         for (size, terminated, expected) in [
             (4096usize, true, None),
@@ -1189,9 +1975,13 @@ mod quarantined_protocol_tests {
         ] {
             let mut response = prefix.to_vec();
             response.resize(size - if terminated { 4 } else { 0 }, b'A');
-            if terminated { response.extend_from_slice(b"\r\n\r\n"); }
+            if terminated {
+                response.extend_from_slice(b"\r\n\r\n");
+            }
             assert_eq!(response.len(), size);
-            if expected.is_none() { response.extend_from_slice(b"payload"); }
+            if expected.is_none() {
+                response.extend_from_slice(b"payload");
+            }
             let (mut client, mut peer) = tokio::io::duplex(8192);
             let server = async {
                 let mut req = Vec::new();
@@ -1200,12 +1990,16 @@ mod quarantined_protocol_tests {
                     peer.read_exact(&mut byte).await.unwrap();
                     req.push(byte[0]);
                 }
-                assert!(req.windows(b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n".len())
+                assert!(req
+                    .windows(b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n".len())
                     .any(|line| line == b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
                 peer.write_all(&response).await.unwrap();
                 peer.shutdown().await.unwrap();
             };
-            let (result, ()) = tokio::join!(http_connect_handshake(&mut client, &target, Some(basic)), server);
+            let (result, ()) = tokio::join!(
+                http_connect_handshake(&mut client, &target, Some(basic)),
+                server
+            );
             assert_eq!(result.as_ref().err().map(io::Error::kind), expected);
             if result.is_ok() {
                 let mut payload = [0u8; 7];
@@ -1219,23 +2013,70 @@ mod quarantined_protocol_tests {
     async fn malformed_later_non_trojan_hop_never_connects_first() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let first = OutboundSpec::Socks5 { addr, username: None, password: None };
+        let first = OutboundSpec::Socks5 {
+            addr,
+            username: None,
+            password: None,
+        };
         let target = TargetAddr::new("test.local", 443);
         let bad = [
-            OutboundSpec::HttpConnect { addr, basic_auth: Some("bad\r\nheader".into()) },
-            OutboundSpec::Socks5 { addr, username: Some("x".repeat(256)), password: None },
-            OutboundSpec::Vless { addr: SocketAddr::new(addr.ip(), 0), uuid: [0; 16] },
+            OutboundSpec::HttpConnect {
+                addr,
+                basic_auth: Some("bad\r\nheader".into()),
+            },
+            OutboundSpec::Socks5 {
+                addr,
+                username: Some("x".repeat(256)),
+                password: None,
+            },
+            OutboundSpec::Shadowsocks2022 {
+                addr: SocketAddr::new(addr.ip(), 0),
+                cipher: Ss2022Cipher::Aes128Gcm,
+                psk_base64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            },
         ];
         for hop in bad {
             let error = dial_outbound_chain(&[first.clone(), hop], &target)
-                .await.err().expect("invalid later hop must fail");
+                .await
+                .err()
+                .expect("invalid later hop must fail");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
-        let error = dial_outbound_chain(&[first.clone(), OutboundSpec::HttpConnect { addr, basic_auth: None }],
-            &TargetAddr::new("bad\r\nhost", 443))
-            .await.err().expect("invalid final target must fail");
+        // Plaintext VLESS is quarantined and must fail with Unsupported pre-socket
+        let quarantined_err = dial_outbound_chain(
+            &[
+                first.clone(),
+                OutboundSpec::Vless {
+                    addr,
+                    uuid: [0; 16],
+                },
+            ],
+            &target,
+        )
+        .await
+        .err()
+        .expect("plaintext vless hop must fail closed");
+        assert_eq!(quarantined_err.kind(), io::ErrorKind::Unsupported);
+
+        let error = dial_outbound_chain(
+            &[
+                first.clone(),
+                OutboundSpec::HttpConnect {
+                    addr,
+                    basic_auth: None,
+                },
+            ],
+            &TargetAddr::new("bad\r\nhost", 443),
+        )
+        .await
+        .err()
+        .expect("invalid final target must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1243,18 +2084,37 @@ mod quarantined_protocol_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = async {
-            let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
             let mut greet = [0u8; 3];
-            tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut greet)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut greet))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(greet, [5, 1, 0]);
-            // A SOCKS server that never sends its response must be bounded by
-            // the same chain deadline, not only the later Trojan handshake.
             let mut buf = [0u8; 1];
-            assert_eq!(tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap(), 0);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
         };
         let specs = [
-            OutboundSpec::Socks5 { addr, username: None, password: None },
-            OutboundSpec::Trojan { addr, sni: "test.local".into(), password: "sample-pass".into(), allow_insecure_tls: false },
+            OutboundSpec::Socks5 {
+                addr,
+                username: None,
+                password: None,
+            },
+            OutboundSpec::Trojan {
+                addr,
+                sni: "test.local".into(),
+                password: "sample-pass".into(),
+                allow_insecure_tls: false,
+            },
         ];
         let target = TargetAddr::new("test.local", 443);
         let (result, ()) = tokio::join!(
@@ -1332,12 +2192,16 @@ mod quarantined_protocol_tests {
         addr
     }
 
-    async fn spawn_vless_relay(expected_uuid: [u8; 16]) -> SocketAddr {
+    async fn spawn_vless_tls_relay(expected_uuid: [u8; 16], acceptor: TlsAcceptor) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acc = acceptor.clone();
                 tokio::spawn(async move {
+                    let Ok(mut s) = acc.accept(tcp).await else {
+                        return;
+                    };
                     let mut hdr = [0u8; 19];
                     if s.read_exact(&mut hdr).await.is_err() {
                         return;
@@ -1372,9 +2236,9 @@ mod quarantined_protocol_tests {
     async fn historical_same_implementation_loopback() {
         let echo_addr = spawn_echo_server().await;
         let target = TargetAddr::new(echo_addr.ip().to_string(), echo_addr.port());
-        // 2. Native Trojan TLS 1.3 loopback with strict RootCertStore verification
+        // 1. Native Trojan TLS 1.3 loopback with strict RootCertStore verification
         {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            ensure_ring_crypto_provider();
             let cert =
                 rcgen::generate_simple_self_signed(vec!["trojan.local".to_string()]).unwrap();
             let cert_der = cert.cert.der().clone();
@@ -1420,14 +2284,13 @@ mod quarantined_protocol_tests {
             assert_eq!(&buf[..n], b"trojan-tls13-ok");
         }
 
-        // 3. Native Shadowsocks AEAD (AES-256-GCM & ChaCha20-Poly1305, still quarantined)
+        // 2. Native legacy Shadowsocks AEAD (still quarantined)
         for cipher in [SsCipher::Aes256Gcm, SsCipher::ChaCha20Poly1305] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ss_addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut ss = SsAeadStream::accept(tcp, cipher, "ss-pw").await.unwrap();
-                // Skip atyp(1) + ipv4(4) + port(2)
                 let mut addr_hdr = [0u8; 7];
                 ss.read_exact(&mut addr_hdr).await.unwrap();
                 assert_eq!(addr_hdr[0], 0x01);
@@ -1454,12 +2317,11 @@ mod quarantined_protocol_tests {
 
     // covers: R407 F407-1
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn trojan_multihop_chain_socks5_to_trojan_and_trojan_to_vless() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+    async fn trojan_multihop_chain_socks5_to_trojan_and_trojan_to_vless_tls() {
+        ensure_ring_crypto_provider();
         let echo_addr = spawn_echo_server().await;
         let socks_addr = spawn_socks5_relay().await;
         let vless_uuid = [0x42u8; 16];
-        let vless_addr = spawn_vless_relay(vless_uuid).await;
 
         let cert =
             rcgen::generate_simple_self_signed(vec!["chain.trojan.local".to_string()]).unwrap();
@@ -1470,6 +2332,8 @@ mod quarantined_protocol_tests {
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let vless_addr = spawn_vless_tls_relay(vless_uuid, acceptor.clone()).await;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let trojan_addr = listener.local_addr().unwrap();
         let expected_hash = trojan_password_hex("chain-pw");
@@ -1543,13 +2407,16 @@ mod quarantined_protocol_tests {
         let n1 = s1.read(&mut b1).await.unwrap();
         assert_eq!(&b1[..n1], b"hop-socks5-trojan");
 
-        // 2. Trojan -> VLESS -> Echo
+        // 2. Trojan -> VLESS-TLS -> Echo
         let mut s2 = dial_outbound_chain_with_roots(
             &[
                 trojan_spec,
-                OutboundSpec::Vless {
+                OutboundSpec::VlessTls {
                     addr: vless_addr,
                     uuid: vless_uuid,
+                    sni: "chain.trojan.local".to_string(),
+                    allow_insecure_tls: false,
+                    extra_roots: Vec::new(),
                 },
             ],
             &target,
@@ -1558,9 +2425,9 @@ mod quarantined_protocol_tests {
         )
         .await
         .unwrap();
-        s2.write_all(b"hop-trojan-vless").await.unwrap();
+        s2.write_all(b"hop-trojan-vless-tls").await.unwrap();
         let mut b2 = [0u8; 32];
         let n2 = s2.read(&mut b2).await.unwrap();
-        assert_eq!(&b2[..n2], b"hop-trojan-vless");
+        assert_eq!(&b2[..n2], b"hop-trojan-vless-tls");
     }
 }

@@ -4,10 +4,11 @@
 //! - `A` / `AAAA` 查询（未命中 `fake-ip-filter` 且非 `.internal`）立即返回双栈 FakeIPv4/FakeIPv6；
 //! - `.internal` 查询优先走网内 MagicDNS 回调；
 //! - `HTTPS`(65) / `SVCB`(64) / `SRV`(33) / `TXT`(16) / `MX`(15) / `CNAME`(5) 等全记录类型
-//!   与 `fake-ip-filter` 域名完整透传至上游 UDP DNS，**绝不静默丢弃非 A/AAAA 记录**。
+//!   与 `fake-ip-filter` 域名完整透传至上游 UDP / TCP / DoT / DoH / DoQ (RFC 9250) DNS，
+//!   **绝不静默丢弃非 A/AAAA 记录**。
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,50 +16,125 @@ use nexus_proxy_core::dns::{
     parse_dns_question, plan_dns_query, DnsQueryAction, DnsRecordType, DnsUpstream,
     DualStackFakeIpPool, SplitDnsConfig,
 };
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{watch, RwLock, Semaphore};
 use tokio_rustls::TlsConnector;
+
+use crate::quic_transport::{connect_strict_quic, ensure_ring_crypto_provider, QuicClientOptions};
 
 const MAX_INFLIGHT_DNS_QUERIES: usize = 256;
 const MAX_DNS_MESSAGE_BYTES: usize = 65535;
 const DNS_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+const DOQ_NO_ERROR: u32 = 0;
 
 /// 可注入的网内 `.internal` MagicDNS 解析回调。
 pub type MagicDnsResolver =
     Arc<dyn Fn(&str, DnsRecordType) -> Option<(Option<Ipv4Addr>, Option<Ipv6Addr>)> + Send + Sync>;
 
+/// 上游 DNS 访问策略：默认仅允许回环（保证单测/实验隔离），生产可按需放开严格 TLS 加密上游。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsUpstreamPolicy {
+    /// 仅允许回环上游地址（默认，保持历史测试与安全隔离兼容）。
+    #[default]
+    LoopbackOnly,
+    /// 允许非回环的严格 TLS 加密上游（DoH / DoT / DoQ），明文 UDP / TCP 仍仅限回环。
+    StrictTlsEncrypted,
+    /// 允许任意上游地址（包含非回环 UDP / TCP）。
+    AllowAll,
+}
+
+impl DnsUpstreamPolicy {
+    pub fn ensure_allowed(self, addr: SocketAddr, encrypted: bool) -> io::Result<()> {
+        match self {
+            Self::LoopbackOnly => ensure_loopback(addr),
+            Self::StrictTlsEncrypted => {
+                if encrypted || addr.ip().is_loopback() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "plaintext DNS upstream requires loopback under StrictTlsEncrypted policy",
+                    ))
+                }
+            }
+            Self::AllowAll => Ok(()),
+        }
+    }
+}
+
 /// 单进程本地 UDP 分流 DNS 服务器。
 pub struct SplitDnsServer {
     listen_addr: SocketAddr,
+    cfg: Arc<SplitDnsConfig>,
     pool: Arc<RwLock<DualStackFakeIpPool>>,
+    magic_dns: Option<MagicDnsResolver>,
+    policy: DnsUpstreamPolicy,
+    extra_roots: Arc<Vec<CertificateDer<'static>>>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SplitDnsServer {
+    /// 以默认回环上游策略启动本地分流 DNS 服务（保持既有调用签名 100% 兼容）。
     pub async fn bind(
         bind_addr: SocketAddr,
         cfg: SplitDnsConfig,
         pool: Arc<RwLock<DualStackFakeIpPool>>,
         magic_dns: Option<MagicDnsResolver>,
     ) -> io::Result<Self> {
+        Self::bind_with_policy(
+            bind_addr,
+            cfg,
+            pool,
+            magic_dns,
+            DnsUpstreamPolicy::LoopbackOnly,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// 以显式上游访问策略与可选附加受信任 CA 根证书启动本地分流 DNS 服务。
+    pub async fn bind_with_policy(
+        bind_addr: SocketAddr,
+        cfg: SplitDnsConfig,
+        pool: Arc<RwLock<DualStackFakeIpPool>>,
+        magic_dns: Option<MagicDnsResolver>,
+        policy: DnsUpstreamPolicy,
+        extra_roots: Vec<CertificateDer<'static>>,
+    ) -> io::Result<Self> {
         if !bind_addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "experimental DNS listener requires loopback",
+                "DNS listener requires loopback",
             ));
         }
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let listen_addr = socket.local_addr()?;
         let cfg = Arc::new(cfg);
+        let extra_roots = Arc::new(extra_roots);
         let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let sock_loop = Arc::clone(&socket);
+        let cfg_loop = Arc::clone(&cfg);
         let pool_loop = Arc::clone(&pool);
+        let magic_loop = magic_dns.clone();
+        let roots_loop = Arc::clone(&extra_roots);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
-                let Ok((n, peer)) = sock_loop.recv_from(&mut buf).await else {
+                let recv_res = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = sock_loop.recv_from(&mut buf) => res,
+                };
+                let Ok((n, peer)) = recv_res else {
                     break;
                 };
                 let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
@@ -67,12 +143,14 @@ impl SplitDnsServer {
                 };
                 let query = buf[..n].to_vec();
                 let sock = Arc::clone(&sock_loop);
-                let cfg = Arc::clone(&cfg);
+                let cfg = Arc::clone(&cfg_loop);
                 let pool = Arc::clone(&pool_loop);
-                let magic = magic_dns.clone();
+                let magic = magic_loop.clone();
+                let roots = Arc::clone(&roots_loop);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Some(resp) = handle_dns_query(&query, &cfg, &pool, magic.as_ref()).await
+                    if let Some(resp) =
+                        handle_dns_query(&query, &cfg, &pool, magic.as_ref(), policy, &roots).await
                     {
                         let _ = sock.send_to(&resp, peer).await;
                     }
@@ -80,7 +158,15 @@ impl SplitDnsServer {
             }
         });
 
-        Ok(Self { listen_addr, pool })
+        Ok(Self {
+            listen_addr,
+            cfg,
+            pool,
+            magic_dns,
+            policy,
+            extra_roots,
+            shutdown_tx,
+        })
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
@@ -90,6 +176,30 @@ impl SplitDnsServer {
     pub fn pool(&self) -> &Arc<RwLock<DualStackFakeIpPool>> {
         &self.pool
     }
+
+    /// 优雅关闭本地 UDP DNS 监听循环。
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// 直接处理原始 DNS 查询报文（供 TUN / FakeIP 直连拦截复用，无需额外 UDP 回环往返）。
+    pub async fn handle_query_bytes(&self, query: &[u8]) -> Option<Vec<u8>> {
+        handle_dns_query(
+            query,
+            &self.cfg,
+            &self.pool,
+            self.magic_dns.as_ref(),
+            self.policy,
+            &self.extra_roots,
+        )
+        .await
+    }
+}
+
+impl Drop for SplitDnsServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 async fn handle_dns_query(
@@ -97,6 +207,8 @@ async fn handle_dns_query(
     cfg: &SplitDnsConfig,
     pool: &Arc<RwLock<DualStackFakeIpPool>>,
     magic_dns: Option<&MagicDnsResolver>,
+    policy: DnsUpstreamPolicy,
+    extra_roots: &[CertificateDer<'static>],
 ) -> Option<Vec<u8>> {
     let q = parse_dns_question(query)?;
     let lower = q.qname.trim_end_matches('.').to_ascii_lowercase();
@@ -136,15 +248,29 @@ async fn handle_dns_query(
         }
         DnsQueryAction::ForwardUpstream(upstreams) => {
             for up in &upstreams {
-                if let Ok(resp) =
-                    forward_to_upstream(query, q.tx_id, up, DNS_UPSTREAM_TIMEOUT).await
+                if let Ok(resp) = forward_to_upstream(
+                    query,
+                    q.tx_id,
+                    up,
+                    DNS_UPSTREAM_TIMEOUT,
+                    policy,
+                    extra_roots,
+                )
+                .await
                 {
                     return Some(resp);
                 }
             }
             for up in &cfg.fallback {
-                if let Ok(resp) =
-                    forward_to_upstream(query, q.tx_id, up, DNS_UPSTREAM_TIMEOUT).await
+                if let Ok(resp) = forward_to_upstream(
+                    query,
+                    q.tx_id,
+                    up,
+                    DNS_UPSTREAM_TIMEOUT,
+                    policy,
+                    extra_roots,
+                )
+                .await
                 {
                     return Some(resp);
                 }
@@ -159,43 +285,54 @@ async fn forward_to_upstream(
     expected_tx_id: u16,
     upstream: &DnsUpstream,
     timeout: Duration,
+    policy: DnsUpstreamPolicy,
+    extra_roots: &[CertificateDer<'static>],
 ) -> io::Result<Vec<u8>> {
     match upstream {
         DnsUpstream::Udp(addr_str) => {
-            let addr = addr_str
-                .parse::<SocketAddr>()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid udp dns addr"))?;
-            forward_udp_dns(query, expected_tx_id, addr, timeout).await
+            let (host, port, _) = parse_host_port_sni(addr_str, 53)?;
+            let addr = resolve_upstream_addr(&host, port, timeout).await?;
+            forward_udp_dns_with_policy(query, expected_tx_id, addr, timeout, policy).await
         }
         DnsUpstream::Tcp(addr_str) => {
-            let addr = addr_str
-                .parse::<SocketAddr>()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tcp dns addr"))?;
-            forward_tcp_dns(query, expected_tx_id, addr, timeout).await
+            let (host, port, _) = parse_host_port_sni(addr_str, 53)?;
+            let addr = resolve_upstream_addr(&host, port, timeout).await?;
+            forward_tcp_dns_with_policy(query, expected_tx_id, addr, timeout, policy).await
         }
         DnsUpstream::DoT(target) => {
-            forward_dot_dns_with_tls(query, expected_tx_id, target, timeout, default_tls_config())
+            let tls_cfg = build_strict_dns_tls_config(extra_roots)?;
+            forward_dot_dns_with_policy(query, expected_tx_id, target, timeout, tls_cfg, policy)
                 .await
         }
         DnsUpstream::DoH(url) => {
-            forward_doh_dns_with_tls(query, expected_tx_id, url, timeout, default_tls_config())
-                .await
+            let tls_cfg = build_strict_dns_tls_config(extra_roots)?;
+            forward_doh_dns_with_policy(query, expected_tx_id, url, timeout, tls_cfg, policy).await
         }
-        DnsUpstream::DoQ(_) => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "DoQ upstream requires QUIC transport",
-        )),
+        DnsUpstream::DoQ(target) => {
+            forward_doq_dns(query, expected_tx_id, target, timeout, policy, extra_roots).await
+        }
     }
 }
 
-fn default_tls_config() -> Arc<rustls::ClientConfig> {
+fn build_strict_dns_tls_config(
+    extra_roots: &[CertificateDer<'static>],
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    ensure_ring_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(
+    for cert in extra_roots {
+        roots.add(cert.clone()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid extra root certificate for dns tls",
+            )
+        })?;
+    }
+    Ok(Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
-    )
+    ))
 }
 
 fn ensure_loopback(addr: SocketAddr) -> io::Result<()> {
@@ -224,17 +361,111 @@ fn validate_dns_response(resp: &[u8], expected_tx_id: u16) -> io::Result<()> {
     Ok(())
 }
 
+/// 解析 `host[:port][#sni]`（支持 IPv4、`[IPv6]:port` 与域名），返回 `(host, port, sni)`。
+fn parse_host_port_sni(raw: &str, default_port: u16) -> io::Result<(String, u16, String)> {
+    let (addr_part, sni_override) = match raw.split_once('#') {
+        Some((a, s)) => (a.trim(), Some(s.trim())),
+        None => (raw.trim(), None),
+    };
+    if addr_part.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty dns upstream target",
+        ));
+    }
+    let (host, port) = if let Some(rest) = addr_part.strip_prefix('[') {
+        let Some((ip_part, tail)) = rest.split_once(']') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid bracketed ipv6 dns upstream",
+            ));
+        };
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid dns upstream port")
+            })?
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid dns upstream authority",
+            ));
+        };
+        (ip_part.to_string(), port)
+    } else if let Ok(sa) = addr_part.parse::<SocketAddr>() {
+        (sa.ip().to_string(), sa.port())
+    } else if let Ok(ip) = addr_part.parse::<IpAddr>() {
+        (ip.to_string(), default_port)
+    } else if let Some((h, p_str)) = addr_part.rsplit_once(':') {
+        let port = p_str.parse::<u16>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid dns upstream port")
+        })?;
+        (h.to_string(), port)
+    } else {
+        (addr_part.to_string(), default_port)
+    };
+
+    if host.is_empty()
+        || port == 0
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid dns upstream host or port",
+        ));
+    }
+    let sni = match sni_override {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => host.clone(),
+    };
+    Ok((host, port, sni))
+}
+
+async fn resolve_upstream_addr(host: &str, port: u16, timeout: Duration) -> io::Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let mut resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream resolve timed out"))??;
+    resolved
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "dns upstream host unresolved"))
+}
+
+#[cfg(test)]
 async fn forward_udp_dns(
     query: &[u8],
     expected_tx_id: u16,
     upstream: SocketAddr,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    ensure_loopback(upstream)?;
-    let bind: SocketAddr = if upstream.is_ipv4() {
-        "127.0.0.1:0".parse().expect("valid v4 bind")
-    } else {
-        "[::1]:0".parse().expect("valid v6 bind")
+    forward_udp_dns_with_policy(
+        query,
+        expected_tx_id,
+        upstream,
+        timeout,
+        DnsUpstreamPolicy::LoopbackOnly,
+    )
+    .await
+}
+
+async fn forward_udp_dns_with_policy(
+    query: &[u8],
+    expected_tx_id: u16,
+    upstream: SocketAddr,
+    timeout: Duration,
+    policy: DnsUpstreamPolicy,
+) -> io::Result<Vec<u8>> {
+    policy.ensure_allowed(upstream, false)?;
+    let bind: SocketAddr = match upstream.ip() {
+        IpAddr::V4(v4) if v4.is_loopback() => "127.0.0.1:0".parse().expect("valid v4 bind"),
+        IpAddr::V4(_) => "0.0.0.0:0".parse().expect("valid v4 bind"),
+        IpAddr::V6(v6) if v6.is_loopback() => "[::1]:0".parse().expect("valid v6 bind"),
+        IpAddr::V6(_) => "[::]:0".parse().expect("valid v6 bind"),
     };
     let sock = UdpSocket::bind(bind).await?;
     sock.send_to(query, upstream).await?;
@@ -263,14 +494,31 @@ async fn forward_udp_dns(
     }
 }
 
-/// 通过 RFC 1035 TCP 2 字节大端长度前缀转发 DNS 查询（仅回环实验环境）。
+/// 通过 RFC 1035 TCP 2 字节大端长度前缀转发 DNS 查询（默认仅回环）。
 pub async fn forward_tcp_dns(
     query: &[u8],
     expected_tx_id: u16,
     upstream: SocketAddr,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    ensure_loopback(upstream)?;
+    forward_tcp_dns_with_policy(
+        query,
+        expected_tx_id,
+        upstream,
+        timeout,
+        DnsUpstreamPolicy::LoopbackOnly,
+    )
+    .await
+}
+
+async fn forward_tcp_dns_with_policy(
+    query: &[u8],
+    expected_tx_id: u16,
+    upstream: SocketAddr,
+    timeout: Duration,
+    policy: DnsUpstreamPolicy,
+) -> io::Result<Vec<u8>> {
+    policy.ensure_allowed(upstream, false)?;
     if query.len() > MAX_DNS_MESSAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -312,22 +560,12 @@ async fn exchange_len_prefixed_dns<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     Ok(resp)
 }
 
-fn parse_dot_target(target: &str) -> io::Result<(SocketAddr, String)> {
+fn parse_dot_target(target: &str) -> io::Result<(String, u16, String)> {
     let trimmed = target.strip_prefix("tls://").unwrap_or(target);
-    let (addr_part, sni_override) = match trimmed.split_once('#') {
-        Some((a, s)) => (a, Some(s)),
-        None => (trimmed, None),
-    };
-    let addr = addr_part
-        .parse::<SocketAddr>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoT addr"))?;
-    let sni = sni_override
-        .map(str::to_owned)
-        .unwrap_or_else(|| addr.ip().to_string());
-    Ok((addr, sni))
+    parse_host_port_sni(trimmed, 853)
 }
 
-/// 通过 RFC 7858 DNS-over-TLS（2 字节长度前缀）转发查询（仅回环实验环境）。
+/// 通过 RFC 7858 DNS-over-TLS（2 字节长度前缀）转发查询（默认回环策略，保持既有签名）。
 pub async fn forward_dot_dns_with_tls(
     query: &[u8],
     expected_tx_id: u16,
@@ -335,11 +573,39 @@ pub async fn forward_dot_dns_with_tls(
     timeout: Duration,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> io::Result<Vec<u8>> {
-    let (upstream, sni) = parse_dot_target(target)?;
-    ensure_loopback(upstream)?;
+    forward_dot_dns_with_policy(
+        query,
+        expected_tx_id,
+        target,
+        timeout,
+        tls_config,
+        DnsUpstreamPolicy::LoopbackOnly,
+    )
+    .await
+}
+
+async fn forward_dot_dns_with_policy(
+    query: &[u8],
+    expected_tx_id: u16,
+    target: &str,
+    timeout: Duration,
+    tls_config: Arc<rustls::ClientConfig>,
+    policy: DnsUpstreamPolicy,
+) -> io::Result<Vec<u8>> {
+    let (host, port, sni) = parse_dot_target(target)?;
     let server_name = ServerName::try_from(sni)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoT server name"))?;
-    tokio::time::timeout(timeout, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let upstream = resolve_upstream_addr(&host, port, timeout).await?;
+    policy.ensure_allowed(upstream, true)?;
+    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remain.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "dot dns upstream timeout",
+        ));
+    }
+    tokio::time::timeout(remain, async {
         let tcp = TcpStream::connect(upstream).await?;
         let _ = tcp.set_nodelay(true);
         let connector = TlsConnector::from(tls_config);
@@ -350,28 +616,27 @@ pub async fn forward_dot_dns_with_tls(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dot dns upstream timeout"))?
 }
 
-fn parse_doh_url(url: &str) -> io::Result<(SocketAddr, String, String)> {
+fn parse_doh_url(url: &str) -> io::Result<(String, u16, String, String)> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DoH url must be https://"))?;
     let (without_frag, sni_override) = match rest.split_once('#') {
-        Some((main, frag)) => (main, Some(frag)),
+        Some((main, frag)) => (main, Some(frag.trim())),
         None => (rest, None),
     };
     let (authority, path) = match without_frag.find('/') {
         Some(idx) => (&without_frag[..idx], &without_frag[idx..]),
         None => (without_frag, "/dns-query"),
     };
-    let addr = authority
-        .parse::<SocketAddr>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH authority addr"))?;
-    let sni = sni_override
-        .map(str::to_owned)
-        .unwrap_or_else(|| addr.ip().to_string());
-    Ok((addr, sni, path.to_owned()))
+    let (host, port, default_sni) = parse_host_port_sni(authority, 443)?;
+    let sni = match sni_override {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => default_sni,
+    };
+    Ok((host, port, sni, path.to_owned()))
 }
 
-/// 通过 RFC 8484 DNS-over-HTTPS（POST `application/dns-message`）转发查询（仅回环实验环境）。
+/// 通过 RFC 8484 DNS-over-HTTPS（POST `application/dns-message`）转发查询（默认回环策略，保持既有签名）。
 pub async fn forward_doh_dns_with_tls(
     query: &[u8],
     expected_tx_id: u16,
@@ -379,11 +644,39 @@ pub async fn forward_doh_dns_with_tls(
     timeout: Duration,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> io::Result<Vec<u8>> {
-    let (upstream, sni, path) = parse_doh_url(url)?;
-    ensure_loopback(upstream)?;
+    forward_doh_dns_with_policy(
+        query,
+        expected_tx_id,
+        url,
+        timeout,
+        tls_config,
+        DnsUpstreamPolicy::LoopbackOnly,
+    )
+    .await
+}
+
+async fn forward_doh_dns_with_policy(
+    query: &[u8],
+    expected_tx_id: u16,
+    url: &str,
+    timeout: Duration,
+    tls_config: Arc<rustls::ClientConfig>,
+    policy: DnsUpstreamPolicy,
+) -> io::Result<Vec<u8>> {
+    let (host, port, sni, path) = parse_doh_url(url)?;
     let server_name = ServerName::try_from(sni.clone())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH server name"))?;
-    tokio::time::timeout(timeout, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let upstream = resolve_upstream_addr(&host, port, timeout).await?;
+    policy.ensure_allowed(upstream, true)?;
+    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remain.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "doh dns upstream timeout",
+        ));
+    }
+    tokio::time::timeout(remain, async {
         let tcp = TcpStream::connect(upstream).await?;
         let _ = tcp.set_nodelay(true);
         let connector = TlsConnector::from(tls_config);
@@ -420,9 +713,7 @@ pub async fn forward_doh_dns_with_tls(
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 doh header"))?;
         let status_line = head_str.lines().next().unwrap_or("");
         if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
-            return Err(io::Error::other(format!(
-                "doh upstream status: {status_line}"
-            )));
+            return Err(io::Error::other("doh upstream returned non-200 status"));
         }
         let body = &raw[header_end + 4..];
         let is_chunked = head_str.lines().any(|l| {
@@ -464,6 +755,106 @@ pub async fn forward_doh_dns_with_tls(
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doh dns upstream timeout"))?
+}
+
+fn parse_doq_target(target: &str) -> io::Result<(String, u16, String)> {
+    let trimmed = target.strip_prefix("quic://").unwrap_or(target);
+    parse_host_port_sni(trimmed, 853)
+}
+
+/// 通过 RFC 9250 DNS-over-QUIC（ALPN `doq`，2 字节大端长度前缀，wire `tx_id = 0`）转发 DNS 查询。
+pub async fn forward_doq_dns(
+    query: &[u8],
+    expected_tx_id: u16,
+    target: &str,
+    timeout: Duration,
+    policy: DnsUpstreamPolicy,
+    extra_roots: &[CertificateDer<'static>],
+) -> io::Result<Vec<u8>> {
+    if query.len() < 12 || query.len() > MAX_DNS_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid doq dns query length",
+        ));
+    }
+    let (host, port, sni) = parse_doq_target(target)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let upstream = resolve_upstream_addr(&host, port, timeout).await?;
+    policy.ensure_allowed(upstream, true)?;
+
+    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remain.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "doq dns upstream timeout",
+        ));
+    }
+
+    let opts = QuicClientOptions {
+        alpn_protocols: vec![b"doq".to_vec()],
+        extra_roots: extra_roots.to_vec(),
+        cert_sha256_pin: None,
+        allow_insecure_tls: false,
+        enable_datagrams: false,
+        congestion_factory: None,
+        keep_alive: None,
+        disable_gso: false,
+    };
+
+    let (endpoint, conn) = connect_strict_quic(upstream, &sni, &opts, None, remain).await?;
+    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remain.is_zero() {
+        conn.close(DOQ_NO_ERROR.into(), b"");
+        endpoint.close(DOQ_NO_ERROR.into(), b"");
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "doq dns upstream timeout",
+        ));
+    }
+
+    let res = tokio::time::timeout(remain, async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, "doq open_bi failed"))?;
+
+        // RFC 9250 §4.2.1: client MUST set Message ID to 0 on the wire.
+        let mut wire_query = query.to_vec();
+        wire_query[0] = 0;
+        wire_query[1] = 0;
+        let qlen = u16::try_from(wire_query.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "doq query too large"))?;
+        send.write_all(&qlen.to_be_bytes()).await?;
+        send.write_all(&wire_query).await?;
+        send.finish()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "doq stream finish failed"))?;
+
+        let mut hdr = [0u8; 2];
+        AsyncReadExt::read_exact(&mut recv, &mut hdr).await?;
+        let resp_len = u16::from_be_bytes(hdr) as usize;
+        if !(12..=MAX_DNS_MESSAGE_BYTES).contains(&resp_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid doq response length",
+            ));
+        }
+        let mut resp = vec![0u8; resp_len];
+        AsyncReadExt::read_exact(&mut recv, &mut resp).await?;
+        if u16::from_be_bytes([resp[0], resp[1]]) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "doq response wire tx_id must be 0",
+            ));
+        }
+        resp[0..2].copy_from_slice(&expected_tx_id.to_be_bytes());
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doq dns upstream timeout"))?;
+
+    conn.close(DOQ_NO_ERROR.into(), b"");
+    endpoint.close(DOQ_NO_ERROR.into(), b"");
+    res
 }
 
 fn decode_http_chunked(input: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -591,5 +982,26 @@ mod quarantine_tests {
         )
         .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn upstream_policy_enforces_encrypted_vs_plaintext_rules() {
+        let public_addr: SocketAddr = "192.0.2.1:853".parse().unwrap();
+        let loopback_addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+        assert!(DnsUpstreamPolicy::LoopbackOnly
+            .ensure_allowed(public_addr, true)
+            .is_err());
+        assert!(DnsUpstreamPolicy::LoopbackOnly
+            .ensure_allowed(loopback_addr, false)
+            .is_ok());
+        assert!(DnsUpstreamPolicy::StrictTlsEncrypted
+            .ensure_allowed(public_addr, true)
+            .is_ok());
+        assert!(DnsUpstreamPolicy::StrictTlsEncrypted
+            .ensure_allowed(public_addr, false)
+            .is_err());
+        assert!(DnsUpstreamPolicy::AllowAll
+            .ensure_allowed(public_addr, false)
+            .is_ok());
     }
 }
