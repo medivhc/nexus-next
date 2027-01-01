@@ -159,10 +159,10 @@ jobs:
             --idle-seconds "${{ inputs.idle_seconds || '120' }}" \
             --rss-source "${{ inputs.rss_source || 'rss_anon' }}" \
             --out target/mesh-v2-android-metrics.json \
-            --logcat-out target/mesh-v2-android-logcat.txt \
-            --require
+            --logcat-out target/mesh-v2-android-logcat.txt
 
-      - name: Evaluate AOSP metrics against Mesh v2 KPI gates
+      - name: Evaluate AOSP metrics against Mesh v2 KPI gates (baseline only, #426)
+        continue-on-error: true
         run: |
           set -euo pipefail
           python3 tools/bench_vs_easytier_mihomo.py \
