@@ -70,43 +70,50 @@ def _sample_bench_doc(
 
 def _build_17gate_fixture(base_15: dict) -> dict:
     cfg = copy.deepcopy(base_15)
-    cfg["gates"].extend(
-        [
-            {
-                "id": "server_2core_scaling_ratio",
-                "pillar": "server",
-                "requirement": "R411",
-                "tier": "required",
-                "description": "2 核转发吞吐相对单核吞吐的线性扩展倍率",
-                "mode": "ratio",
-                "op": ">=",
-                "threshold": 1.75,
-                "unit": "x",
-                "min_env": "host",
-                "allowed_envs": ["host", "real-vps", "baremetal"],
-            },
-            {
-                "id": "server_2core_gbps",
-                "pillar": "server",
-                "requirement": "R412",
-                "tier": "required",
-                "description": "2-vCPU VPS 服务端加密 UDP/L3 转发吞吐",
-                "mode": "absolute",
-                "op": ">=",
-                "threshold": 2.5,
-                "unit": "Gbps",
-                "min_env": "real-vps",
-                "allowed_envs": ["real-vps", "baremetal"],
-            },
-        ]
-    )
+    existing_ids = {g["id"] for g in cfg["gates"]}
+    for gate in (
+        {
+            "id": "server_2core_scaling_ratio",
+            "pillar": "server",
+            "requirement": "R411",
+            "tier": "required",
+            "description": "2 核转发吞吐相对单核吞吐的线性扩展倍率",
+            "mode": "ratio",
+            "op": ">=",
+            "threshold": 1.75,
+            "unit": "x",
+            "min_env": "host",
+            "allowed_envs": ["host", "real-vps", "baremetal"],
+        },
+        {
+            "id": "server_2core_gbps",
+            "pillar": "server",
+            "requirement": "R412",
+            "tier": "required",
+            "description": "2-vCPU VPS 服务端加密 UDP/L3 转发吞吐",
+            "mode": "absolute",
+            "op": ">=",
+            "threshold": 2.5,
+            "unit": "Gbps",
+            "min_env": "real-vps",
+            "allowed_envs": ["real-vps", "baremetal"],
+        },
+    ):
+        if gate["id"] not in existing_ids:
+            cfg["gates"].append(gate)
     return cfg
 
 
 class BenchServer2CoreVpsTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.gates_15 = gate_eval.load_gates(bench.DEFAULT_GATES)
-        self.gates_17 = _build_17gate_fixture(self.gates_15)
+        loaded = gate_eval.load_gates(bench.DEFAULT_GATES)
+        self.gates_15 = copy.deepcopy(loaded)
+        self.gates_15["gates"] = [
+            g
+            for g in self.gates_15["gates"]
+            if g["id"] not in {"server_2core_scaling_ratio", "server_2core_gbps"}
+        ]
+        self.gates_17 = _build_17gate_fixture(loaded)
         self.probe = {"os": "Linux", "cpu_cores": 4, "mem_total_mib": 1945.0}
 
     def test_dual_schema_15gate_compatibility(self) -> None:
