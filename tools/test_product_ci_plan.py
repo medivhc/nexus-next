@@ -19,6 +19,46 @@ class ProductPlanTests(unittest.TestCase):
             run, cases = selection([path], "pull_request")
             self.assertTrue(run)
             self.assertIn("workspace_download", cases)
+    def test_registered_https_exact_selection(self):
+        case = "workspace_registered_https"
+        for path in (
+            "tools/product_registered_android.sh",
+            "tools/check_android_registered_product_receipt.py",
+            "tools/test_check_android_registered_product_receipt.py",
+            "tools/android_registered_source_e2e.py",
+            "tools/android_confirmation_scope_fixture.py",
+            "tools/prepare_android_registered_fixture.py",
+            "tools/android-registered-probe/RegisteredWorkspaceProbe.java",
+            "tools/test_android_registered_source_e2e.py",
+            "tools/test_prepare_android_registered_fixture.py",
+            "tools/build-android.sh",
+            "android/src/link/bewith/nexus/RegisteredWorkspaceDispatch.java",
+            "android/src/link/bewith/nexus/WorkspaceNetworkScope.java",
+            "android/src/link/bewith/nexus/WorkspaceDownloadJob.java",
+            "android/res/xml/network_security_config.xml",
+            "android/AndroidManifest.xml",
+            "crates/nexus-cli/src/source_authority.rs",
+        ):
+            with self.subTest(path=path):
+                run, cases = selection([path], "pull_request")
+                self.assertTrue(run)
+                self.assertIn(case, cases)
+        self.assertNotIn(case, selection(["web/share.mjs"], "pull_request")[1])
+
+    def test_registered_https_gate_requires_its_exact_result(self):
+        case = "workspace_registered_https"
+        good = [[c, 0] for c in (*ALWAYS_CASES, case)]
+        needs = {"plan": {"result": "success", "outputs": {"run": "true",
+                 "cases": json.dumps([case])}},
+                 "netns": {"result": "success"}, "desktop": {"result": "success"},
+                 "aosp": {"result": "success", "outputs": {"executed": json.dumps(good)}}}
+        self.assertEqual(gate(needs, "pull_request"), [])
+        for bad in (good[:-1], good + [[case, 0]],
+                    good[:-1] + [[case, 1]], good[:-1] + [[case, False]],
+                    good[:-1] + [["workspace_download", 0]]):
+            needs["aosp"]["outputs"]["executed"] = json.dumps(bad)
+            self.assertTrue(gate(needs, "pull_request"), bad)
+
     def test_shared_core_impact_conservatively_selects_all(self):
         self.assertEqual(selection(["crates/nexus-runtime/src/lib.rs"], "pull_request"), (True, list(ALL_CASES)))
 

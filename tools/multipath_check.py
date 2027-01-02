@@ -25,6 +25,7 @@ laptop 和 home 的常驻程序各在一个网络命名空间里，中间有两�
 """
 # covers: R56, R57, R58, R59, R60, R61, R85, R86
 import argparse
+from collections import deque
 import json
 import os
 import shutil
@@ -346,20 +347,67 @@ def missing_requirements():
 class Ticker:
     """收集一个持续输出的命令每行到达的时间。"""
 
-    def __init__(self, proc, marker=None):
+    def __init__(self, proc, marker=None, diagnostic=False):
         self.proc = proc
         self.arrivals = []
         self.marker = marker
+        self.diagnostic = diagnostic
+        self.samples = deque(maxlen=4096) if diagnostic else None
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
         for line in self.proc.stdout:
             if self.marker is None or line.startswith(self.marker):
-                self.arrivals.append(time.monotonic())
+                # Keep the acceptance timestamp at the same observation point.
+                arrived = time.monotonic()
+                self.arrivals.append(arrived)
+                if self.diagnostic and self.marker is not None:
+                    # The sender already emits GNU date +%s%N. Record only its
+                    # numeric timestamp, never the rest of a terminal line.
+                    wall_ns = time.time_ns()
+                    value = line[len(self.marker):].strip()
+                    source_ns = int(value) if len(value) == 19 and value.isascii() and value.isdecimal() else None
+                    self.samples.append((arrived, wall_ns, source_ns, len(self.arrivals)))
 
     def gaps(self, since, until):
         ts = [since] + [t for t in self.arrivals if since < t <= until] + [until]
         return sorted(b - a for a, b in zip(ts, ts[1:]))
+
+    def gap_diagnostic(self, since, until, elapsed_apply, elapsed_remove, gate_gaps):
+        """Explain observed gaps, not the cause. Does not change the gate."""
+        arrivals = [t for t in self.arrivals if since < t <= until]
+        # Join by arrival index, not source timestamp: the sample append may
+        # lag the acceptance append, and either clock may have equal values.
+        first = next((i for i, t in enumerate(self.arrivals, 1) if t > since), 1)
+        indexed = {idx: (wall, source) for t, wall, source, idx in list(self.samples or ())
+                   if since < t <= until}
+        edges = [(since, None), *zip(arrivals, range(first, first + len(arrivals))), (until, None)]
+        detailed = []
+        for (a, ai), (b, bi) in zip(edges, edges[1:]):
+            row = {"start_offset_ms": round((a - since) * 1000, 3),
+                   "arrival_gap_ms": round((b - a) * 1000, 3),
+                   "kind": ("empty_window" if ai is None and bi is None else
+                            "window_start" if ai is None else "window_end" if bi is None else "interior")}
+            if ai in indexed and bi in indexed:
+                aw, asrc = indexed[ai]
+                bw, bsrc = indexed[bi]
+                if asrc is not None and bsrc is not None:
+                    row["sender_gap_ms"] = round((bsrc - asrc) / 1e6, 3)
+                    row["receiver_wall_gap_ms"] = round((bw - aw) / 1e6, 3)
+                    row["wall_minus_monotonic_gap_ms"] = round((bw - aw) / 1e6 - (b - a) * 1000, 3)
+                    row["relative_age_change_ms"] = round(((bw - bsrc) - (aw - asrc)) / 1e6, 3)
+            detailed.append(row)
+        reconstructed = sorted(b - a for (a, _), (b, _) in zip(edges, edges[1:]))
+        comparable = reconstructed == gate_gaps
+        return {"status": ("GATE_SNAPSHOT_CHANGED" if not comparable else
+                           "CAPTURED" if len(indexed) == len(arrivals) else "PARTIAL"),
+                "window_ms": round((until - since) * 1000, 3),
+                "iptables_apply_ms": round(elapsed_apply * 1000, 3),
+                "iptables_remove_ms": round(elapsed_remove * 1000, 3),
+                "arrivals": len(arrivals), "paired_samples": len(indexed),
+                "sample_capacity": 4096,
+                "parsed_source_timestamps": sum(source is not None for _, source in indexed.values()),
+                "largest_gaps": sorted(detailed, key=lambda row: row["arrival_gap_ms"], reverse=True)[:5]}
 
 
 def pct(xs, p):
@@ -380,6 +428,7 @@ def main():
     ap.add_argument("--bulk-ratio", type=float, default=1.7, help="两条链路时批量吞吐至少是只有一条时的几倍（R85）")
     ap.add_argument("--bulk-mb", type=float, default=16, help="批量检查取的文件大小（MB）")
     ap.add_argument("--only", default="failover,redundancy,relay,metered,bulk", help="只做这些检查（逗号分隔）")
+    ap.add_argument("--r58-diagnostic", action="store_true", help="opt-in sender/arrival gap evidence; same R58 gate")
     ap.add_argument("--r57-diagnostic", action="store_true", help="opt-in bounded exec/PTO evidence on failure; enables fixture relay")
     ap.add_argument("--r57-first-cut", choices=["link1", "link2"], help="explicit first cut in diagnostic runs only")
     ap.add_argument("--delay-ms", type=float, default=0, help="两条链路的往返延迟（毫秒，需要 netem；没有时跳过）")
@@ -392,6 +441,8 @@ def main():
     ap.add_argument("--require", action="store_true", help="条件不满足时失败而不是跳过")
     ap.add_argument("--keep", action="store_true", help="保留临时目录（常驻程序的日志在里面）")
     args = ap.parse_args()
+    if args.r58_diagnostic and "redundancy" not in args.only.split(","):
+        ap.error("--r58-diagnostic requires the redundancy phase")
     if args.r57_first_cut and not args.r57_diagnostic:
         ap.error("--r57-first-cut requires --r57-diagnostic")
     if args.r57_diagnostic and args.only != "failover":
@@ -513,7 +564,7 @@ def main():
             term = subprocess.Popen([n.bin, "ssh", "home"], env=n.env("laptop"), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
             n.procs.append(term)
-            term_tick = Ticker(term, MARK)
+            term_tick = Ticker(term, MARK, diagnostic=args.r58_diagnostic)
             term.stdin.write(f"while :; do echo {MARK}$(date +%s%N); sleep 0.02; done\n")
             term.stdin.flush()
             deadline = time.time() + 10
@@ -541,14 +592,24 @@ def main():
             for label, tick in (("终端会话（冗余）", term_tick), ("exec（普通流量，不冗余）", exec_tick)):
                 t0 = time.monotonic()
                 n.lossy(busy, args.loss, True)
+                diagnostic = args.r58_diagnostic and tick is term_tick
+                applied = time.monotonic() if diagnostic else None
                 time.sleep(6)
+                removing = time.monotonic() if diagnostic else None
                 n.lossy(busy, args.loss, False)
-                g = tick.gaps(t0, time.monotonic())
+                ended = time.monotonic()
+                g = tick.gaps(t0, ended)
                 p99, mx = pct(g, 0.99), g[-1]
                 print(f"  {busy} 随机丢 {args.loss:.0%}：{label} 输出间隔 p99 {p99 * 1000:.0f} 毫秒、最长 {mx * 1000:.0f} 毫秒")
                 red["term" if tick is term_tick else "exec"] = {"p99_gap_ms": round(p99 * 1000, 1), "max_gap_ms": round(mx * 1000, 1)}
                 if tick is term_tick and mx > args.max_gap:
                     failures.append(f"一条链路丢包时终端输出最长间隔 {mx:.3f} 秒，上限 {args.max_gap:g} 秒")
+                if diagnostic:
+                    # No extra path query or logging inside the measured window.
+                    red["diagnostic"] = tick.gap_diagnostic(t0, ended, applied - t0, ended - removing, g)
+                    red["diagnostic"]["lossy_link"] = busy
+                    red["diagnostic"]["pre_window_direct_links"] = links
+                    print("R58_GAP_DIAGNOSTIC " + json.dumps(red["diagnostic"], sort_keys=True))
                 time.sleep(1)
             result["redundancy"] = red
 

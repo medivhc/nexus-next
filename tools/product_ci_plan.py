@@ -57,6 +57,7 @@ CASE_PATTERNS = {
     "share_link": r"tools/android_share_link_e2e\.py|android/src/link/bewith/nexus/GuestShare(Activity|Link)\.java|web/(share\.mjs|app\.js|sw\.js)",
     "app_routing": r"tools/android_app_routing_e2e\.py|android/src/link/bewith/nexus/(AppRouting|MainActivity)\.java|android/AndroidManifest\.xml",
     "workspace_download": r"tools/android_workspace_download_e2e\.py|android/src/link/bewith/nexus/(WorkspaceDownloadActivity|WorkspaceDownloadJob|NexusCore)\.java|crates/nexus-cli/src/(drive_delivery|source_authority)\.rs|crates/nexus-android/src/lib\.rs",
+    "workspace_registered_https": r"tools/(android_registered_source_e2e\.py|android_confirmation_scope_fixture\.py|prepare_android_registered_fixture\.py|test_android_registered_source_e2e\.py|test_prepare_android_registered_fixture\.py|product_registered_android\.sh|check_android_registered_product_receipt\.py|test_check_android_registered_product_receipt\.py|build-android\.sh|android-registered-probe/RegisteredWorkspaceProbe\.java|android_workspace_download_e2e\.py)|android/src/link/bewith/nexus/(RegisteredWorkspace[^/]*|WorkspaceNetworkScope|WorkspaceDownload[^/]*|NexusCore|NexusVpnService)\.java|android/(AndroidManifest\.xml|res/xml/network_security_config\.xml)|crates/nexus-cli/src/(drive_delivery|source_authority)\.rs|crates/nexus-android/src/registered_source\.rs",
 }
 ALL_CASES = tuple(CASE_PATTERNS)
 ALWAYS_CASES = ("profiles", "profile_enrollment", "network")

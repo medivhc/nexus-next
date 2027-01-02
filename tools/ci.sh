@@ -190,7 +190,7 @@ step "编译测试用中继"           cargo build --locked --quiet -p nexus-fab
 if [ "$CI_GROUP" = "l3-infra" ]; then
   test -x target/debug/examples/local_relay || { echo "Required relay helper missing" >&2; exit 1; }
 fi
-step "L3 多路径"               $SUDO python3 tools/multipath_check.py "${REQUIRE_ARGS[@]}"
+step "L3 多路径"               $SUDO python3 tools/multipath_check.py --r58-diagnostic "${REQUIRE_ARGS[@]}"
 # Exercise the Python primitive and actual private Rust HTTP collector under
 # the same isolated two-veth topology; build the test binary without sudo.
 if [ "$(uname -s)" = Linux ] && { [ "$(id -u)" = 0 ] || [ -n "$SUDO" ]; } \
@@ -205,5 +205,5 @@ else
   echo "跳过 HTTP 显式网卡绑定实验：需要 Linux root/CAP_NET_ADMIN（未验证）"
 fi
 # 有延迟的链路（需要 netem，GitHub 的 runner 上有；没有时跳过）。
-step "L3 多路径（延迟）"       $SUDO python3 tools/multipath_check.py --delay-ms 20 --only failover,redundancy,relay,bulk "${REQUIRE_ARGS[@]}"
+step "L3 多路径（延迟）"       $SUDO python3 tools/multipath_check.py --delay-ms 20 --only failover,redundancy,relay,bulk --r58-diagnostic "${REQUIRE_ARGS[@]}"
 echo "全部通过"
