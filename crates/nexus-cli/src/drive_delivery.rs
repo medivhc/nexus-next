@@ -143,6 +143,28 @@ pub(super) struct Report {
     transferred: Vec<String>,
     reused: Vec<String>,
     transferred_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_egress_receipts: Option<Vec<BoundReceipt>>,
+}
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize)]
+struct BoundReceipt {
+    path: String,
+    route_id: String,
+    interface: String,
+    local: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
+    verified_bytes: u64,
+    elapsed_ms: u64,
+}
+#[cfg(target_os = "linux")]
+struct VerifiedFile {
+    bytes: Vec<u8>,
+    receipt: Option<BoundReceipt>,
+}
+#[cfg(target_os = "linux")]
+impl VerifiedFile {
+    fn plain(bytes: Vec<u8>) -> Self { Self { bytes, receipt: None } }
 }
 
 #[cfg(target_os = "linux")]
@@ -412,7 +434,7 @@ async fn http(locator: &str, size: u64, progress: Option<&tokio::sync::watch::Se
 }
 
 // Keep request construction, TLS name and body handling identical. The
-// injectable connector is private; no user-facing path policy exists yet.
+// injectable connector is private; owner policy is validated before it is used.
 #[cfg(target_os = "linux")]
 async fn http_with_connector<F, Fut>(
     locator: &str, size: u64, progress: Option<&tokio::sync::watch::Sender<usize>>, connect: F,
@@ -470,10 +492,10 @@ fn can_race(race: bool, size: u64, first: &Source, second: &Source) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-async fn race_two(
-    first: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
-    second: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
-) -> Result<Vec<u8>, (AttemptFailure, AttemptFailure)> {
+async fn race_two<T>(
+    first: impl std::future::Future<Output = Result<T, AttemptFailure>>,
+    second: impl std::future::Future<Output = Result<T, AttemptFailure>>,
+) -> Result<T, (AttemptFailure, AttemptFailure)> {
     tokio::pin!(first, second);
     tokio::select! {
         a = &mut first => match a {
@@ -488,12 +510,12 @@ async fn race_two(
 }
 
 #[cfg(target_os = "linux")]
-async fn hedge_two(
-    first: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
-    second: impl std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+async fn hedge_two<T>(
+    first: impl std::future::Future<Output = Result<T, AttemptFailure>>,
+    second: impl std::future::Future<Output = Result<T, AttemptFailure>>,
     mut progress: tokio::sync::watch::Receiver<usize>,
     idle: Duration,
-) -> Result<Vec<u8>, (AttemptFailure, AttemptFailure)> {
+) -> Result<T, (AttemptFailure, AttemptFailure)> {
     tokio::pin!(first, second);
     let timer = tokio::time::sleep(idle);
     tokio::pin!(timer);
@@ -518,8 +540,179 @@ async fn hedge_two(
     race_two(first, second).await
 }
 
-// Test-only numeric endpoint and trusted interface allowlist. No public
-// setting, DNS resolution, fallback or global transport changes.
+// Staged Linux egress primitives. Only the owner entry or private fixture can construct the policy; source manifests are NOT grants.
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundPolicySpec {
+    version: u8,
+    workspace: String,
+    snapshot: String,
+    routes: Vec<BoundRouteSpec>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundRouteSpec {
+    id: String,
+    file: String,
+    content: String,
+    url: String,
+    interface: String,
+    endpoint: std::net::SocketAddr,
+}
+
+#[cfg(target_os = "linux")]
+struct BoundPolicy {
+    routes: Vec<BoundRouteSpec>,
+}
+
+#[cfg(target_os = "linux")]
+fn bound_interface_name(iface: &str) -> bool {
+    !iface.is_empty() && iface.len() < libc::IFNAMSIZ &&
+        iface.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[cfg(target_os = "linux")]
+fn bound_peer_allowed(endpoint: std::net::SocketAddr) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+    if endpoint.port() == 0 {
+        return false;
+    }
+    if let SocketAddr::V6(addr) = endpoint {
+        if addr.scope_id() != 0 || addr.flowinfo() != 0 {
+            return false;
+        }
+    }
+    match endpoint.ip() {
+        IpAddr::V4(ip) => {
+            let first = ip.octets()[0];
+            first != 0 && first < 224 && !ip.is_loopback() && !ip.is_link_local()
+        }
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() &&
+            !ip.is_multicast() && !ip.is_unicast_link_local() &&
+            ip.to_ipv4().is_none(),
+    }
+}
+
+// No DNS, credentials, redirects, signed URLs or alternate ports. A private
+// LAN endpoint can be explicitly approved, but loopback/link-local and
+// special peers cannot be used by the bound policy.
+#[cfg(target_os = "linux")]
+fn bound_url_matches(locator: &str, endpoint: std::net::SocketAddr) -> bool {
+    use std::net::IpAddr;
+    if locator.len() > 2048 || locator.contains('@') || locator.contains('\\') ||
+        locator.contains(char::is_control) || !bound_peer_allowed(endpoint) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(locator) else { return false; };
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+        _ => return false,
+    };
+    matches!(url.scheme(), "http" | "https") &&
+        url.username().is_empty() && url.password().is_none() &&
+        url.query().is_none() && url.fragment().is_none() &&
+        url.as_str() == locator && ip == endpoint.ip() &&
+        url.port_or_known_default() == Some(endpoint.port())
+}
+
+#[cfg(target_os = "linux")]
+impl BoundPolicy {
+    // Caller must already have obtained the explicit owner grant. This
+    // validates app-local bytes against a frozen *eligible* directory plan,
+    // after content filtering and verified local reuse. It grants nothing
+    // by itself and does not perform network or filesystem operations.
+    fn parse_for_plan(raw: &[u8], workspace: &str, at: &str, files: &[FilePlan])
+        -> Result<Self, &'static str>
+    {
+        const DENIED: &str = "bound egress policy rejected";
+        if raw.len() > 64 * 1024 { return Err(DENIED); }
+        let spec: BoundPolicySpec = serde_json::from_slice(raw).map_err(|_| DENIED)?;
+        let commit: Hash = at.parse().map_err(|_| DENIED)?;
+        let base: DrivePath = workspace.parse().map_err(|_| DENIED)?;
+        if spec.version != 1 || spec.workspace != workspace || base.to_string() != workspace ||
+            spec.snapshot != at || commit.to_string() != at || spec.routes.len() > 256 {
+            return Err(DENIED);
+        }
+        let mut expected = BTreeSet::new();
+        for file in files {
+            if !file.sources.iter().any(|source| source.kind == SourceKind::Http) {
+                return Err(DENIED);
+            }
+            for source in &file.sources {
+                if source.kind == SourceKind::Http {
+                    if source.content != file.content || !expected.insert(
+                        (file.path.clone(), source.locator.clone(), source.content)) {
+                        return Err(DENIED);
+                    }
+                    if expected.len() > 256 { return Err(DENIED); }
+                }
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for route in &spec.routes {
+            let content: Hash = route.content.parse().map_err(|_| DENIED)?;
+            if route.id.is_empty() || route.id.len() > 64 ||
+                !route.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
+                !ids.insert(route.id.as_str()) || route.file.len() > 1024 ||
+                route.file.split('/').any(|part| !valid_part(part)) ||
+                !bound_interface_name(&route.interface) || !bound_url_matches(&route.url, route.endpoint) ||
+                content.to_string() != route.content ||
+                !expected.remove(&(route.file.clone(), route.url.clone(), content)) {
+                return Err(DENIED);
+            }
+        }
+        if !expected.is_empty() { return Err(DENIED); }
+        Ok(Self { routes: spec.routes })
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BoundObservation {
+    interface: String,
+    local: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
+}
+
+// Shared connector core for the owner path and the existing namespace
+// fixture. The caller provides an exact approved route; no ambient DNS,
+// route modifications, arbitrary fallback, or independent egress claim.
+#[cfg(target_os = "linux")]
+async fn bound_http_connect(
+    host: String, port: u16, iface: &str, endpoint: std::net::SocketAddr,
+) -> Result<(tokio::net::TcpStream, BoundObservation), String> {
+    if host.parse::<std::net::IpAddr>().ok() != Some(endpoint.ip()) ||
+        port != endpoint.port() || !bound_peer_allowed(endpoint) {
+        return Err("bound endpoint rejected".into());
+    }
+    if !bound_interface_name(iface) {
+        return Err("invalid bound interface name".into());
+    }
+    let sock = if endpoint.is_ipv4() { tokio::net::TcpSocket::new_v4() }
+               else { tokio::net::TcpSocket::new_v6() }.map_err(|e| e.to_string())?;
+    // Read back the actual kernel binding before connect, then independently
+    // record the connected socket addresses. This is not wire-path telemetry.
+    sock.bind_device(Some(iface.as_bytes())).map_err(|e| format!("bind failed: {e}"))?;
+    let actual = sock.device().map_err(|e| format!("bind readback failed: {e}"))?;
+    if actual.as_deref() != Some(iface.as_bytes()) {
+        return Err("bound interface readback differs".into());
+    }
+    let interface = String::from_utf8(actual.ok_or("missing bound interface")?)
+        .map_err(|_| "invalid bound interface readback")?;
+    let stream = sock.connect(endpoint).await.map_err(|e| e.to_string())?;
+    let local = stream.local_addr().map_err(|e| e.to_string())?;
+    let peer = stream.peer_addr().map_err(|e| e.to_string())?;
+    if peer != endpoint || local.port() == 0 {
+        return Err("bound socket address readback differs".into());
+    }
+    Ok((stream, BoundObservation { interface, local, peer }))
+}
+
+// Test-owned allowlist wrapper retains the previous fixture timeout and
+// deny behavior. Production source selection is intentionally unchanged.
 #[cfg(all(test, target_os = "linux"))]
 async fn bound_http_test_connect(
     host: String, port: u16, iface: &str, endpoint: std::net::SocketAddr,
@@ -529,69 +722,168 @@ async fn bound_http_test_connect(
         host.parse::<std::net::IpAddr>().ok() != Some(endpoint.ip()) || port != endpoint.port() {
         return Err("test path not allowed".into());
     }
-    if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
-        return Err("invalid test interface name".into());
+    let (stream, observed) = tokio::time::timeout(Duration::from_secs(4),
+        bound_http_connect(host, port, iface, endpoint)).await
+        .map_err(|e| e.to_string())??;
+    // Use the observation in every existing real namespace fixture.
+    if observed.interface != iface || observed.peer != endpoint || observed.local.port() == 0 {
+        return Err("bound observation differs".into());
     }
-    let sock = if endpoint.is_ipv4() { tokio::net::TcpSocket::new_v4() }
-               else { tokio::net::TcpSocket::new_v6() }.map_err(|e| e.to_string())?;
-    // Tokio's safe SO_BINDTODEVICE interface preserves forbid(unsafe_code)
-    // and permits reading back the kernel's actual binding before connect.
-    sock.bind_device(Some(iface.as_bytes())).map_err(|e| format!("bind failed: {e}"))?;
-    let actual = sock.device().map_err(|e| format!("bind readback failed: {e}"))?;
-    if actual.as_deref() != Some(iface.as_bytes()) {
-        return Err("test interface bind readback differs".into());
-    }
-    tokio::time::timeout(Duration::from_secs(4), sock.connect(endpoint)).await
-        .map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+    Ok(stream)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn bound_policy_is_exact_and_does_not_expand_eligible_sources() {
+    let wanted = identity(b"expected");
+    let pin = Hash::of(b"commit").to_string();
+    let a = "http://192.0.2.2:18881/content";
+    let b = "http://198.51.100.2:18881/content";
+    let files = vec![
+        FilePlan { path: "a".into(), content: wanted,
+            sources: vec![Source { kind: SourceKind::Http, locator: a.into(), content: wanted }] },
+        FilePlan { path: "nested/b".into(), content: wanted,
+            sources: vec![Source { kind: SourceKind::Http, locator: b.into(), content: wanted },
+                Source { kind: SourceKind::Workspace, locator: "work:/nested/b".into(), content: wanted }] },
+    ];
+    let spec = serde_json::json!({"version":1,"workspace":"work:/","snapshot":pin,
+        "routes":[
+            {"id":"lan-a","file":"a","content":wanted.to_string(),
+             "url":a,"interface":"nx-a","endpoint":"192.0.2.2:18881"},
+            {"id":"lan-b","file":"nested/b","content":wanted.to_string(),
+             "url":b,"interface":"nx-b","endpoint":"198.51.100.2:18881"}
+        ]});
+    let parse = |v: &serde_json::Value| BoundPolicy::parse_for_plan(
+        &serde_json::to_vec(v).unwrap(), "work:/", &pin, &files);
+    let policy = parse(&spec).ok().unwrap();
+    assert_eq!(policy.routes.len(), 2);
+    assert_eq!(policy.routes[1].interface, "nx-b");
+    assert_eq!(policy.routes[0].endpoint, "192.0.2.2:18881".parse::<std::net::SocketAddr>().unwrap());
+    for (field, value) in [
+        ("id", serde_json::json!("lan-b")),
+        ("file", serde_json::json!("../a")),
+        ("content", serde_json::json!(Hash::of(b"wrong").to_string())),
+        ("url", serde_json::json!("http://192.0.2.2:18881/content?token=x")),
+        ("url", serde_json::json!("http://user@192.0.2.2:18881/content")),
+        ("url", serde_json::json!("http://example.com:18881/content")),
+        ("url", serde_json::json!("http://192.0.2.2:18881/content#fragment")),
+        ("interface", serde_json::json!("nx/a")),
+        ("interface", serde_json::json!("0123456789012345")),
+        ("endpoint", serde_json::json!("192.0.2.2:18882")),
+        ("endpoint", serde_json::json!("198.51.100.2:18881")),
+        ("unexpected", serde_json::json!(true)),
+    ] {
+        let mut denied = spec.clone();
+        denied["routes"][0][field] = value;
+        assert!(parse(&denied).is_err(), "{field}");
+    }
+    for (field, value) in [
+        ("version", serde_json::json!(2)),
+        ("workspace", serde_json::json!("other:/")),
+        ("snapshot", serde_json::json!(Hash::of(b"other").to_string())),
+    ] {
+        let mut denied = spec.clone();
+        denied[field] = value;
+        assert!(parse(&denied).is_err(), "{field}");
+    }
+    let mut missing = spec.clone();
+    missing["routes"].as_array_mut().unwrap().pop();
+    assert!(parse(&missing).is_err());
+    let mut duplicate = spec.clone();
+    duplicate["routes"].as_array_mut().unwrap().push(spec["routes"][0].clone());
+    assert!(parse(&duplicate).is_err());
+    assert!(BoundPolicy::parse_for_plan(&vec![b' '; 65537], "work:/", &pin, &files).is_err());
+    for endpoint in ["127.0.0.1:80", "169.254.169.254:80", "0.0.0.0:80",
+        "224.0.0.1:80", "255.255.255.255:80", "[::]:80", "[::1]:80",
+        "[fe80::1]:80", "[ff02::1]:80", "[::ffff:192.0.2.2]:80", "192.0.2.2:0"] {
+        assert!(!bound_peer_allowed(endpoint.parse().unwrap()), "{endpoint}");
+    }
+    assert!(bound_url_matches("https://192.0.2.2/content", "192.0.2.2:443".parse().unwrap()));
+    assert!(bound_url_matches("http://[2001:db8::2]:18881/content", "[2001:db8::2]:18881".parse().unwrap()));
+}
 
 #[cfg(target_os = "linux")]
-enum DeliveryHttp {
-    Default,
-    // The policy is test-owned, never constructed from a source manifest.
+#[derive(Clone, Copy)]
+enum BoundAuthority<'a> {
+    Owner(&'a crate::source_authority::PinnedSourceAuthority),
     #[cfg(test)]
-    Bound(Vec<(&'static str, std::net::SocketAddr)>),
+    Fixture,
 }
 
 #[cfg(target_os = "linux")]
-impl DeliveryHttp {
-    async fn get(&self, source: &Source, file: &File,
-                 progress: Option<&tokio::sync::watch::Sender<usize>>) -> Result<Vec<u8>, AttemptFailure> {
+enum DeliveryHttp<'a> {
+    Default,
+    BoundPolicyBytes(Vec<u8>, BoundAuthority<'a>),
+    BoundPolicy(BoundPolicy, BoundAuthority<'a>),
+}
+
+#[cfg(target_os = "linux")]
+impl DeliveryHttp<'_> {
+    fn strict(&self) -> bool { !matches!(self, Self::Default) }
+
+    async fn owner_current(&self) -> Result<(), AttemptFailure> {
         match self {
-            Self::Default => http(&source.locator, file.size, progress).await.map_err(|_| AttemptFailure::Transport),
-            #[cfg(test)]
-            Self::Bound(allowed) => {
-                let url = url::Url::parse(&source.locator).map_err(|_| AttemptFailure::Rejected)?;
-                let ip = url.host_str().ok_or(AttemptFailure::Rejected)?.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>().map_err(|_| AttemptFailure::Rejected)?;
-                let port = url.port_or_known_default().ok_or(AttemptFailure::Rejected)?;
-                let endpoint = std::net::SocketAddr::new(ip, port);
-                let &(iface, _) = allowed.iter().find(|(_, addr)| *addr == endpoint).ok_or(AttemptFailure::Rejected)?;
-                http_with_connector(&source.locator, file.size, progress, |host, port|
-                    bound_http_test_connect(host, port, iface, endpoint, allowed)).await.map_err(|_| AttemptFailure::Transport)
+            Self::BoundPolicyBytes(_, BoundAuthority::Owner(ctx)) |
+            Self::BoundPolicy(_, BoundAuthority::Owner(ctx)) => {
+                ctx.owner_current().await.map_err(|_| AttemptFailure::Rejected)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn get(&self, _path: &str, source: &Source, file: &File,
+                 progress: Option<&tokio::sync::watch::Sender<usize>>) -> Result<VerifiedFile, AttemptFailure> {
+        match self {
+            Self::Default => http(&source.locator, file.size, progress).await.map(VerifiedFile::plain).map_err(|_| AttemptFailure::Transport),
+            Self::BoundPolicyBytes(_, _) => Err(AttemptFailure::Rejected),
+            Self::BoundPolicy(policy, _) => {
+                self.owner_current().await?;
+                let route = policy.routes.iter().find(|route| route.file == _path &&
+                    route.url == source.locator && route.content == file.content.to_string())
+                    .ok_or(AttemptFailure::Rejected)?;
+                let started = std::time::Instant::now();
+                let mut observed = None;
+                let slot = &mut observed;
+                let bytes = http_with_connector(&source.locator, file.size, progress, |host, port| async move {
+                    let (stream, observation) = bound_http_connect(host, port, &route.interface, route.endpoint).await?;
+                    *slot = Some(observation);
+                    Ok(stream)
+                }).await.map_err(|_| AttemptFailure::Transport)?;
+                let observed = observed.ok_or(AttemptFailure::Rejected)?;
+                Ok(VerifiedFile { bytes, receipt: Some(BoundReceipt {
+                    path: _path.to_owned(), route_id: route.id.clone(),
+                    interface: observed.interface, local: observed.local, peer: observed.peer,
+                    verified_bytes: file.size,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }) })
             }
         }
     }
 }
 #[cfg(target_os = "linux")]
 async fn attempt_source<C: Ctl>(
-    ctl: &C, file: &File, source: &Source,
-    progress: Option<&tokio::sync::watch::Sender<usize>>, http_mode: &DeliveryHttp,
-) -> Result<Vec<u8>, AttemptFailure> {
+    ctl: &C, path: &str, file: &File, source: &Source,
+    progress: Option<&tokio::sync::watch::Sender<usize>>, http_mode: &DeliveryHttp<'_>,
+) -> Result<VerifiedFile, AttemptFailure> {
     let attempt = async {
         match source.kind {
-            SourceKind::Http => http_mode.get(source, file, progress).await,
+            SourceKind::Http => http_mode.get(path, source, file, progress).await,
             SourceKind::Workspace => {
-                // Test mode must not mask a failed bound HTTP path by falling
+                // Strict mode must not mask a failed bound HTTP path by falling
                 // back to local CAS or an unbound network.
-                #[cfg(test)]
-                if matches!(http_mode, DeliveryHttp::Bound(_)) { return Err(AttemptFailure::Rejected); }
-                workspace(ctl, &source.locator, file.size).await
+                if http_mode.strict() {
+                    return Err(AttemptFailure::Rejected);
+                }
+                workspace(ctl, &source.locator, file.size).await.map(VerifiedFile::plain)
             }
         }
     };
-    checked_attempt(file, source_deadline(file.size), attempt).await
+    match tokio::time::timeout(source_deadline(file.size), attempt).await {
+        Err(_) => Err(AttemptFailure::Timeout),
+        Ok(Err(failure)) => Err(failure),
+        Ok(Ok(result)) if matches(&result.bytes, file) => Ok(result),
+        Ok(Ok(_)) => Err(AttemptFailure::Integrity),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -665,20 +957,20 @@ impl ParallelLimits {
 // No detached scheduler tasks: all first-source HTTP attempts in the bounded
 // batch are awaited, even on a failed attempt, before any serial fallback.
 #[cfg(target_os = "linux")]
-async fn drain_first_attempts<'a, F, Fut>(files: &'a [FilePlan], fetch: F)
-    -> Vec<Result<Vec<u8>, AttemptFailure>>
+async fn drain_first_attempts<'a, F, Fut, T>(files: &'a [FilePlan], fetch: F)
+    -> Vec<Result<T, AttemptFailure>>
 where
     F: FnMut(&'a FilePlan) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, AttemptFailure>>,
+    Fut: std::future::Future<Output = Result<T, AttemptFailure>>,
 {
     futures_util::future::join_all(files.iter().map(fetch)).await
 }
 
 #[cfg(target_os = "linux")]
 async fn fetch_file<C: Ctl>(
-    ctl: &C, file_plan: &FilePlan, file: &File, race: bool, http_mode: &DeliveryHttp,
+    ctl: &C, file_plan: &FilePlan, file: &File, race: bool, http_mode: &DeliveryHttp<'_>,
     start: usize, mut failures: Vec<String>,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<VerifiedFile, Failure> {
     let sources = if race { unique_sources(file_plan.sources.clone()) } else { file_plan.sources.clone() };
     let mut index = start;
     while let Some(source) = sources.get(index) {
@@ -687,8 +979,8 @@ async fn fetch_file<C: Ctl>(
         if let Some(second) = sources.get(index + 1).filter(|s| can_race(race, file.size, source, s)) {
             let (progress_tx, progress_rx) = tokio::sync::watch::channel(0);
             match hedge_two(
-                attempt_source(ctl, file, source, Some(&progress_tx), http_mode),
-                attempt_source(ctl, file, second, None, http_mode),
+                attempt_source(ctl, &file_plan.path, file, source, Some(&progress_tx), http_mode),
+                attempt_source(ctl, &file_plan.path, file, second, None, http_mode),
                 progress_rx, HTTP_HEDGE_IDLE,
             ).await {
                 Ok(bytes) => return Ok(bytes),
@@ -699,7 +991,7 @@ async fn fetch_file<C: Ctl>(
             }
             index += 2;
         } else {
-            match attempt_source(ctl, file, source, None, http_mode).await {
+            match attempt_source(ctl, &file_plan.path, file, source, None, http_mode).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(failure) => failures.push(source_failure(index, source, failure)),
             }
@@ -733,9 +1025,22 @@ pub(super) async fn deliver_configured<C: Ctl>(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn deliver_bound_owner(
+    authority: (&crate::source_authority::PinnedSourceAuthority, Vec<u8>),
+    path: &str, dest: &Path, at: &str, from: Option<&str>, sources: &Path,
+    options: (bool, u8, Option<u16>),
+) -> Result<Report, Failure> {
+    let (ctx, raw) = authority;
+    let (race, jobs, budget) = options;
+    let limits = ParallelLimits::configured(jobs, budget, race)?;
+    let mode = DeliveryHttp::BoundPolicyBytes(raw, BoundAuthority::Owner(ctx));
+    deliver_impl(ctx.control(), path, dest, at, from, Some(sources), (race, &mode, limits)).await
+}
+
+#[cfg(target_os = "linux")]
 async fn deliver_with_http<C: Ctl>(
     ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
-    mode: (bool, &DeliveryHttp),
+    mode: (bool, &DeliveryHttp<'_>),
 ) -> Result<Report, Failure> {
     deliver_impl(ctl, path, dest, at, from, sources, (mode.0, mode.1, ParallelLimits::serial())).await
 }
@@ -743,7 +1048,7 @@ async fn deliver_with_http<C: Ctl>(
 #[cfg(target_os = "linux")]
 async fn deliver_impl<C: Ctl>(
     ctl: &C, path: &str, dest: &Path, at: &str, from: Option<&str>, sources: Option<&Path>,
-    mode: (bool, &DeliveryHttp, ParallelLimits),
+    mode: (bool, &DeliveryHttp<'_>, ParallelLimits),
 ) -> Result<Report, Failure> {
     let (race, http_mode, limits) = mode;
     let base: DrivePath = path.parse().map_err(invalid)?;
@@ -804,6 +1109,15 @@ async fn deliver_impl<C: Ctl>(
     }
     let plan = plan_directory(desired.files.iter().map(|(p, f)| (p.clone(), f.content)), &present_for_plan, source_map);
     limits.check_plan(&plan.files, &desired)?;
+    let validated_mode = match http_mode {
+        DeliveryHttp::BoundPolicyBytes(raw, authority) => Some(DeliveryHttp::BoundPolicy(
+            BoundPolicy::parse_for_plan(raw, path, at, &plan.files).map_err(invalid)?, *authority)),
+        DeliveryHttp::BoundPolicy(_, _) => return Err(invalid("bound egress policy must be validated for this plan")),
+        _ => None,
+    };
+    let http_mode = validated_mode.as_ref().unwrap_or(http_mode);
+    http_mode.owner_current().await.map_err(|_| invalid("bound egress owner not current"))?;
+    let mut receipts: Option<Vec<BoundReceipt>> = if http_mode.strict() { Some(Vec::new()) } else { None };
     let parent = dest.parent().expect("目标有上级目录");
     let stage = tempfile::Builder::new().prefix(".nexus-deliver-").tempdir_in(parent).map_err(local)?;
     let target = stage.path().join("tree");
@@ -827,6 +1141,15 @@ async fn deliver_impl<C: Ctl>(
         // Apply the desired executable bit, not the donor's mode.
         write_file(rel, &bytes)?;
     }
+    let mut install_verified = |rel: &str, result: VerifiedFile| -> Result<(), Failure> {
+        write_file(rel, &result.bytes)?;
+        match (receipts.as_mut(), result.receipt) {
+            (Some(items), Some(receipt)) => items.push(receipt),
+            (None, None) => (),
+            _ => return Err(invalid("bound egress receipt missing or unexpected")),
+        }
+        Ok(())
+    };
     let mut cursor = 0;
     while cursor < plan.files.len() {
         let count = limits.batch_len(&plan.files[cursor..], &desired);
@@ -835,36 +1158,40 @@ async fn deliver_impl<C: Ctl>(
             // fallback. No unresolved CAS work is deliberately overlapped.
             let p = &plan.files[cursor];
             let bytes = fetch_file(ctl, p, &desired.files[&p.path], race, http_mode, 0, Vec::new()).await?;
-            write_file(&p.path, &bytes)?;
+            install_verified(&p.path, bytes)?;
             cursor += 1;
             continue;
         }
         let batch = &plan.files[cursor..cursor + count];
         let results = drain_first_attempts(batch, |p| {
-            attempt_source(ctl, &desired.files[&p.path], &p.sources[0], None, http_mode)
+            attempt_source(ctl, &p.path, &desired.files[&p.path], &p.sources[0], None, http_mode)
         }).await;
         let mut fallback = Vec::new();
         // Drop *all* successful response bodies before a serial fallback may
         // allocate its own body (including a Workspace Cat prefetch).
         for (p, result) in batch.iter().zip(results) {
             match result {
-                Ok(bytes) => write_file(&p.path, &bytes)?,
+                Ok(bytes) => install_verified(&p.path, bytes)?,
                 Err(failure) => fallback.push((p, failure)),
             }
         }
         for (p, failure) in fallback {
             let bytes = fetch_file(ctl, p, &desired.files[&p.path], false, http_mode, 1,
                 vec![source_failure(0, &p.sources[0], failure)]).await?;
-            write_file(&p.path, &bytes)?;
+            install_verified(&p.path, bytes)?;
         }
         cursor += count;
     }
+    if let Some(items) = receipts.as_mut() { items.sort_by(|a, b| a.path.cmp(&b.path)); }
     // Original deterministic plan order, never the order of HTTP completion.
     let transferred: Vec<_> = plan.files.iter().map(|p| p.path.clone()).collect();
     let transferred_bytes = plan.files.iter().try_fold(0u64, |total, p| {
         total.checked_add(desired.files[&p.path].size).ok_or_else(|| invalid("交付字节计数溢出"))
     })?;
 
+    // Recheck the enrolled local node after all body verification and before publication.
+    // This one-shot grant is not a continuous owner-revocation monitor.
+    http_mode.owner_current().await.map_err(|_| invalid("bound egress owner not current"))?;
     // The destination and its parent are dedicated to this command; do not run concurrent writers.
     // Revalidate after all downloads and atomically install the complete tree.
     if original != dir_identity(&dest)? {
@@ -876,7 +1203,7 @@ async fn deliver_impl<C: Ctl>(
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     let flags = if original.is_some() { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
     renameat_with(CWD, &target, CWD, &dest, flags).map_err(|e| local(e.into()))?;
-    Ok(Report { snapshot: at.to_owned(), transferred, reused: plan.already_present, transferred_bytes })
+    Ok(Report { snapshot: at.to_owned(), transferred, reused: plan.already_present, transferred_bytes, bound_egress_receipts: receipts })
 }
 
 // The caller controls this app-private storage root. Reject symlinks and
@@ -1509,7 +1836,17 @@ mod tests {
             {"kind":"http", "locator":format!("http://{}/content", b.1), "content":content}
         ]});
         fs::write(&sources, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let policy = DeliveryHttp::Bound(if mode == "deny" { vec![] } else { vec![a,b] });
+        let routes = if mode == "deny" { vec![] } else {
+            vec![
+                serde_json::json!({"id":"a","file":"change","content":content,
+                    "url":format!("http://{}/{route}", a.1),"interface":a.0,"endpoint":a.1}),
+                serde_json::json!({"id":"b","file":"change","content":content,
+                    "url":format!("http://{}/content", b.1),"interface":b.0,"endpoint":b.1})
+            ]
+        };
+        let policy = DeliveryHttp::BoundPolicyBytes(serde_json::to_vec(&serde_json::json!({
+            "version":1,"workspace":"bound-dir:/","snapshot":pin2,"routes":routes
+        })).unwrap(), BoundAuthority::Fixture);
         let start = std::time::Instant::now();
         let result = deliver_with_http(&ctl, "bound-dir:/", &dest, &pin2, Some(&pin1), Some(&sources),
             (!matches!(mode.as_str(), "serial" | "shared_serial" | "shared_healthy_serial"), &policy)).await;
@@ -1523,6 +1860,18 @@ mod tests {
             assert_eq!(report.transferred, ["change"]);
             assert_eq!(report.reused, ["nested/keep"]);
             assert_eq!(report.transferred_bytes, expected.len() as u64);
+            let receipts = report.bound_egress_receipts.as_ref().unwrap();
+            assert_eq!(receipts.len(), 1);
+            let receipt = &receipts[0];
+            assert_eq!(receipt.path, "change");
+            assert_eq!(receipt.verified_bytes, expected.len() as u64);
+            let winner = if receipt.route_id == "a" { a } else {
+                assert_eq!(receipt.route_id, "b");
+                b
+            };
+            assert_eq!(receipt.interface, winner.0);
+            assert_eq!(receipt.peer, winner.1);
+            assert_ne!(receipt.local.port(), 0);
             assert_eq!(fs::read(dest.join("change")).unwrap(), expected);
         }
         assert_eq!(fs::read(dest.join("nested/keep")).unwrap(), b"keep");
@@ -1623,7 +1972,7 @@ mod tests {
         let fast = async { rx.await.unwrap(); Ok(expected.to_vec()) };
         assert_eq!(race_two(slow, fast).await.unwrap(), expected.to_vec());
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(race_two(async { Err(AttemptFailure::Transport) }, async { Err(AttemptFailure::Integrity) }).await,
+        assert_eq!(race_two::<Vec<u8>>(async { Err(AttemptFailure::Transport) }, async { Err(AttemptFailure::Integrity) }).await,
             Err((AttemptFailure::Transport, AttemptFailure::Integrity)));
     }
 
@@ -1682,7 +2031,7 @@ mod tests {
     async fn first_failure_does_not_wait_for_hedge_timer() {
         let (_tx, rx) = tokio::sync::watch::channel(0);
         let before = tokio::time::Instant::now();
-        let result = hedge_two(
+        let result = hedge_two::<Vec<u8>>(
             async { Err(AttemptFailure::Integrity) },
             async { Err(AttemptFailure::Transport) },
             rx, Duration::from_secs(3),

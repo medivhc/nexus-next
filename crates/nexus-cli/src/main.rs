@@ -426,6 +426,10 @@ fn main() {
                 nexus_cli::source_authority::run_owner(&data_dir, cmd, agent.is_some(), &mut Terminal).await
             }
             #[cfg(target_os = "linux")]
+            Cmd::Drive { cmd: cmd @ nexus_cli::drive::DriveCmd::DeliverBound { .. } } => {
+                nexus_cli::drive::run_bound_owner(&data_dir, cmd, agent.is_some(), &mut Terminal).await
+            }
+            #[cfg(target_os = "linux")]
             Cmd::Drive { cmd: nexus_cli::drive::DriveCmd::Mount { path, dir, record } } => {
                 mount::run(path, dir, record.as_deref(), &data_dir, UnixCtl::new(&data_dir, agent.clone()).with_reason(cli.reason.clone()), &mut Terminal).await
             }

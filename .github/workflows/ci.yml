@@ -92,6 +92,7 @@ jobs:
           bash -n tools/ci_compile_evidence.sh
           python3 -B tools/test_ci_cargo_evidence.py
           python3 -m unittest discover -s tools -p 'test_ci_cargo_unit_timings.py' -q
+          python3 -m unittest discover -s tools -p 'test_r58_gap_diagnostic.py' -q
           python3 -B tools/test_ci_compile_evidence.py
           python3 -B tools/test_ci_metadata_correlation.py
           python3 -m unittest discover -s tools -p 'test_budget_check.py' -q
