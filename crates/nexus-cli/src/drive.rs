@@ -150,6 +150,32 @@ pub enum DriveCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 本机所有者显式批准固定来源和网卡的单次目录交付（Linux）
+    #[cfg(target_os = "linux")]
+    DeliverBound {
+        path: String,
+        dest: std::path::PathBuf,
+        #[arg(long)]
+        at: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        sources: std::path::PathBuf,
+        /// 从本机私有 profile 中读取 bound-egress-<policy>.json
+        #[arg(long)]
+        policy: String,
+        /// 必须显式批准；不能由来源清单或 Agent 授权代替
+        #[arg(long)]
+        approve_bound_egress: bool,
+        #[arg(long)]
+        race: bool,
+        #[arg(long, default_value_t = 1)]
+        jobs: u8,
+        #[arg(long)]
+        parallel_body_budget_mib: Option<u16>,
+        #[arg(long)]
+        json: bool,
+    },
     /// 把工作区（或其中一个目录）挂到一个空目录上（Linux）；在前台运行，fusermount -u 或 Ctrl-C 卸载
     ///
     /// 挂载里的写入只落本机，用 nexus drive commit 提交。
@@ -370,10 +396,43 @@ async fn put<C: Ctl, R: AsyncRead + Unpin>(ctl: &C, path: &str, exec: bool, mut 
     }
 }
 
+/// Local binary-only bound delivery entry; generic dispatch always denies it.
+#[cfg(target_os = "linux")]
+pub async fn run_bound_owner(profile: &Path, cmd: &DriveCmd, as_agent: bool, sink: &mut impl Sink) -> i32 {
+    let DriveCmd::DeliverBound { path, dest, at, from, sources, policy, approve_bound_egress,
+        race, jobs, parallel_body_budget_mib, json } = cmd else {
+        return fail(sink, crate::EXIT_DENIED, "denied", "绑定交付必须走本机所有者入口");
+    };
+    if as_agent || !*approve_bound_egress {
+        return fail(sink, crate::EXIT_DENIED, "denied", "绑定交付需要本机所有者明确批准");
+    }
+    let (ctx, raw) = match crate::source_authority::PinnedSourceAuthority::open_bound_egress(profile, policy).await {
+        Ok(result) => result,
+        Err(_) => return fail(sink, crate::EXIT_DENIED, "denied", "本机绑定交付授权未确认"),
+    };
+    match delivery::deliver_bound_owner((&ctx, raw), path, dest, at, from.as_deref(), sources,
+        (*race, *jobs, *parallel_body_budget_mib)).await {
+        Ok(report) => {
+            let text = if *json {
+                let mut value = serde_json::to_value(&report).expect("交付报告可序列化");
+                value["schema"] = json!(JSON_SCHEMA);
+                doc(value)
+            } else {
+                report.summary()
+            };
+            sink.out(text.as_bytes());
+            0
+        }
+        Err(f) => f.report(sink),
+    }
+}
+
 pub(crate) async fn run<C: Ctl, R: AsyncRead + Unpin, K: Sink>(cmd: &DriveCmd, ctl: &C, stdin: &mut R, sink: &mut K) -> i32 {
     let (result, json) = match cmd {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         DriveCmd::Source { .. } => return fail(sink, crate::EXIT_DENIED, "denied", "来源授权必须走本机所有者入口"),
+        #[cfg(target_os = "linux")]
+        DriveCmd::DeliverBound { .. } => return fail(sink, crate::EXIT_DENIED, "denied", "绑定交付必须走本机所有者入口"),
         DriveCmd::Cat { path, at, offset, length } => return cat(ctl, path, at.clone(), *offset, *length, sink).await,
         #[cfg(target_os = "linux")]
         DriveCmd::Deliver { path, dest, at, from, sources, race, jobs, parallel_body_budget_mib, json } => {
@@ -1052,6 +1111,32 @@ mod import_tests {
     impl Ctl for NoCtl {
         async fn open(&self, _: CtlRequest) -> std::io::Result<crate::CtlClient> {
             panic!("dry-run must not contact daemon");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bound_delivery_cannot_use_generic_ctl_or_agent_entry() {
+        for approve in [false, true] {
+            let cmd = crate::Cmd::Drive { cmd: DriveCmd::DeliverBound {
+                path: "work:/".into(), dest: "/unused".into(), at: "00".repeat(32),
+                from: None, sources: "/unused-sources.json".into(), policy: "unused".into(),
+                approve_bound_egress: approve, race: false, jobs: 1,
+                parallel_body_budget_mib: None, json: true,
+            }};
+            let mut sink = crate::Captured::default();
+            assert_eq!(crate::run_client(&cmd, &NoCtl, &mut tokio::io::empty(), &mut sink).await,
+                crate::EXIT_DENIED);
+            assert!(sink.stdout.is_empty());
+            let crate::Cmd::Drive { cmd } = &cmd else { unreachable!() };
+            let mut sink = crate::Captured::default();
+            assert_eq!(run_bound_owner(Path::new("/unused-profile"), cmd, true, &mut sink).await,
+                crate::EXIT_DENIED);
+            if !approve {
+                let mut sink = crate::Captured::default();
+                assert_eq!(run_bound_owner(Path::new("/unused-profile"), cmd, false, &mut sink).await,
+                    crate::EXIT_DENIED);
+            }
         }
     }
 

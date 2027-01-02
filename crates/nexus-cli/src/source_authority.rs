@@ -290,6 +290,16 @@ impl PinnedSourceAuthority {
 
     pub fn control(&self) -> &UnixCtl { &self.ctl }
 
+    /// Open a one-shot egress grant only by identifier in the pinned owner profile.
+    /// This is local owner trust, not an authorization granted by a source manifest.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_bound_egress(profile: &Path, id: &str) -> io::Result<(Self, Vec<u8>)> {
+        let profile = trusted_profile(profile)?;
+        let bytes = read_bound_egress_policy(&profile, id)?;
+        let ctx = Self::open(profile).await?;
+        Ok((ctx, bytes))
+    }
+
     /// Resolve the explicitly selected ID/revision against live pinned Workspace
     /// metadata before any external network operation. Registration URL and
     /// certificate identity come exclusively from the trusted local registry.
@@ -332,6 +342,35 @@ impl PinnedSourceAuthority {
         if enrolled_owner(&self.ctl).await? != self.owner { return Err(denied()); }
         Ok(())
     }
+}
+
+// No arbitrary path or inherited environment lookup. Inspect an O_PATH,
+// no-follow descriptor before opening any body; never open a FIFO/device.
+#[cfg(target_os = "linux")]
+fn read_bound_egress_policy(profile: &fs::File, id: &str) -> io::Result<Vec<u8>> {
+    const CAP: u64 = 64 * 1024;
+    if !valid_id(id) { return Err(denied()); }
+    let name = format!("bound-egress-{id}.json");
+    let pinned = fs::File::from(at::openat(profile, name.as_str(),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+    let allowed = |meta: &fs::Metadata| meta.is_file() &&
+        meta.uid() == rustix::process::geteuid().as_raw() &&
+        meta.permissions().mode() & 0o7777 == 0o600 && meta.nlink() == 1 && meta.len() <= CAP;
+    let meta = pinned.metadata()?;
+    if !allowed(&meta) { return Err(denied()); }
+    // The kernel procfd points to this exact inspected inode, not the name
+    // in the profile; it cannot be substituted by a directory entry rename.
+    let fd_path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    let file = fs::File::from(at::open(fd_path.as_str(),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?);
+    let opened = file.metadata()?;
+    if !allowed(&opened) || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err(denied());
+    }
+    let mut bytes = Vec::new();
+    file.take(CAP + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CAP { return Err(denied()); }
+    Ok(bytes)
 }
 
 async fn enrolled_owner(ctl: &UnixCtl) -> io::Result<NodeId> {
@@ -415,6 +454,38 @@ pub async fn run_owner_pinned(pinned: fs::File, cmd: &SourceCmd, sink: &mut impl
         }
         Err(_) => fail(sink, EXIT_INVALID_INPUT, "source_authority_rejected", "来源授权未确认；检查本机身份、固定提交、来源或版本"),
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn bound_egress_policy_reader_rejects_non_owner_shape() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+    let pinned = trusted_profile(&profile).unwrap();
+    let file = profile.join("bound-egress-good.json");
+    fs::write(&file, b"{}").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read_bound_egress_policy(&pinned, "good").unwrap(), b"{}");
+    assert!(read_bound_egress_policy(&pinned, "../good").is_err());
+    assert!(read_bound_egress_policy(&pinned, "missing").is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read_bound_egress_policy(&pinned, "good").is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let alias = profile.join("bound-egress-alias.json");
+    symlink(&file, &alias).unwrap();
+    assert!(read_bound_egress_policy(&pinned, "alias").is_err());
+    let link = profile.join("bound-egress-link.json");
+    fs::hard_link(&file, &link).unwrap();
+    assert!(read_bound_egress_policy(&pinned, "link").is_err());
+    assert!(read_bound_egress_policy(&pinned, "good").is_err());
+    fs::remove_file(link).unwrap();
+    fs::write(&file, vec![0; 64 * 1024 + 1]).unwrap();
+    assert!(read_bound_egress_policy(&pinned, "good").is_err());
+    fs::create_dir(profile.join("bound-egress-dir.json")).unwrap();
+    assert!(read_bound_egress_policy(&pinned, "dir").is_err());
 }
 
 #[cfg(test)]
