@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from android_proxy_e2e import Emulator
+from android_proxy_e2e import Emulator, flow_list_scroll_direction
 
 
 def tree(page="连接", klass="android.widget.ScrollView", body=""):
@@ -43,6 +43,14 @@ class Clock:
 
     def sleep(self, seconds):
         self.value += seconds
+
+
+class FlowListGeometryTests(unittest.TestCase):
+    def test_captured_aosp_clipped_list_returns_toward_top(self):
+        # Exact geometry in product-v1-aosp artifact 18461633592.
+        self.assertEqual(flow_list_scroll_direction((0, 159, 320, 506), (29, 159, 291, 218)), "up")
+        self.assertEqual(flow_list_scroll_direction((0, 159, 320, 506), (29, 465, 291, 506)), "down")
+        self.assertEqual(flow_list_scroll_direction((0, 159, 320, 506), None), "down")
 
 
 class NavigationTests(unittest.TestCase):

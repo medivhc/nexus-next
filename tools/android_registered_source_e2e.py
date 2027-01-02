@@ -22,6 +22,26 @@ JOBS = ("registered-good", "registered-leaf", "registered-corrupt", "registered-
 PAYLOAD = bytes((i * 31 + 7) & 255 for i in range(32768))
 UI_PAYLOAD = bytes((i * 13 + 11) & 255 for i in range(32768))
 
+
+def scroll_confirmation(device, tree):
+    """Scroll only inside the actual native confirmation ScrollView."""
+    if tree is None or not any(n.get("text") == "确认下载" for n in tree.iter("node")):
+        return False
+    for n in tree.iter("node"):
+        if n.get("class") != "android.widget.ScrollView" or n.get("scrollable") != "true":
+            continue
+        b = re.findall(r"-?\d+", n.get("bounds", ""))
+        if len(b) != 4:
+            continue
+        x1, y1, x2, y2 = map(int, b)
+        if min(x1, y1) < 0 or x2 - x1 < 40 or y2 - y1 < 80:
+            continue
+        height = y2 - y1
+        device.shell("input", "swipe", (x1 + x2) // 2, y2 - height // 5,
+                     (x1 + x2) // 2, y1 + height // 5, 350)
+        return True
+    return False
+
 def report(path, rows, status, facts=None):
     doc = {"diagnostic_only": True, "status": status, "jobs": rows, "facts": facts or {}}
     target = path.with_suffix(".tmp")
@@ -114,8 +134,12 @@ def registered_ui_download(device, path, pin, relay, args, facts):
     def no_request_or_transfer():
         assert device.shell("sh", "-c", "test ! -e " + shlex.quote(record) + " && printf OK") == "OK"
         assert "TLS_ATTEMPT_" not in args.fixture_log.read_text()
+    facts["ui_failure_step"] = "initial-form"
     no_request_or_transfer()
-    device.shell("input", "swipe", 360, 300, 360, 2600, 400)
+    size = re.findall(r"(\d+)x(\d+)", device.shell("wm", "size", check=False))
+    if size:
+        width, height = map(int, size[-1])
+        device.shell("input", "swipe", width // 2, height // 5, width // 2, height * 4 // 5, 400)
     for field, value in (("workspace_download_path", path), ("workspace_download_commit", pin),
                          ("workspace_download_source_id", "fixture-ui")):
         fill(device, field, value)
@@ -130,7 +154,7 @@ def registered_ui_download(device, path, pin, relay, args, facts):
             radios = [n for n in nodes if n.get("content-desc", "").startswith("workspace_registered_path_")]
             positive = [n for n in nodes if n.get("text") == "确认下载"]
             if not radios:
-                device.shell("input", "swipe", 360, 2200, 360, 900, 350)
+                scroll_confirmation(device, tree)
                 return False
             if not positive:
                 return False
@@ -138,30 +162,42 @@ def registered_ui_download(device, path, pin, relay, args, facts):
             assert all(n.get("enabled") == "false" for n in positive)
             return True
         wait_for("no default network and confirm disabled", inspect, timeout=60)
+    facts["ui_failure_step"] = "initial-confirmation"
     open_confirmation()
+    facts["ui_failure_step"] = "first-dismiss"
     device.wait_tap("dismiss without consent", lambda x: x == "取消")
     wait_for("registered page after dismiss", lambda: field_text(device, "workspace_download_source_id") == "fixture-ui", timeout=30)
     no_request_or_transfer()
     facts["ui_dismiss_no_dispatch"] = "PASS"
+    facts["ui_failure_step"] = "reopen-confirmation"
     open_confirmation()
     def choose_wifi():
         tree = device.ui()
         if tree is None:
             return False
-        for n in tree.iter("node"):
-            value = n.get("text", "")
-            desc = n.get("content-desc", "")
-            if desc.startswith("workspace_registered_path_") and "Wi-Fi" in value and "（非计费）" in value and "蜂窝" not in value:
-                return device.tap(tree, lambda item: item == desc)
+        options = [n for n in tree.iter("node")
+                   if n.get("content-desc", "").startswith("workspace_registered_path_")]
+        matching = [n for n in options if "Wi-Fi" in n.get("text", "")
+                    and "（非计费）" in n.get("text", "") and "蜂窝" not in n.get("text", "")]
+        facts["ui_wifi_options"] = {"all": min(len(options), 64), "nonmetered": min(len(matching), 64)}
+        for n in matching:
+            desc = n.get("content-desc")
+            if device.tap(tree, lambda item: item == desc):
+                return True
+        scroll_confirmation(device, tree)
         return False
+    facts["ui_failure_step"] = "choose-wifi"
     wait_for("choose explicit nonmetered Wi-Fi", choose_wifi, timeout=45)
+    facts["ui_failure_step"] = "confirm-wifi"
     # The independent host TCP listener checks the persisted request at accept,
     # before wrapping the socket in TLS. The marker is removed before old cases.
     marker = args.fixture_log.parent / "ui-before-tls"
     marker.write_text(pin + "\n")
     try:
         device.wait_tap("confirm chosen Wi-Fi", lambda x: x == "确认下载")
+        facts["ui_failure_step"] = "ui-terminal"
         wait_for("actual UI terminal success", lambda: field_text(device, "workspace_download_state") == "下载完成", timeout=100)
+        facts["ui_failure_step"] = "ui-receipt"
         job = field_text(device, "workspace_download_job")
         assert re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", job)
         text = device.shell("cat", record)
@@ -188,6 +224,7 @@ def registered_ui_download(device, path, pin, relay, args, facts):
                 if line.startswith("TLS_") or line.startswith("UI_")]
     def durable_fields():
         return sorted(line for line in device.shell("cat", record).splitlines() if not line.startswith("#"))
+    facts["ui_failure_step"] = "restart-recovery"
     original_fields = durable_fields()
     original_downloads = device.shell("ls", "-A", f"{DATA}/downloads")
     original_transport = transport_markers()
@@ -208,6 +245,7 @@ def registered_ui_download(device, path, pin, relay, args, facts):
     facts["ui_recovery_no_auto_dispatch"] = "PASS"
     # Edited on-screen fields cannot retarget recovery. The displayed durable
     # identity and all result/disk checks still refer to the original job.
+    facts["ui_failure_step"] = "recovery-dismiss"
     fill(device, "workspace_download_source_id", "fixture-revoked")
     open_confirmation(recovery=True)
     device.wait_tap("dismiss restored confirmation without consent", lambda x: x == "取消")
@@ -216,8 +254,11 @@ def registered_ui_download(device, path, pin, relay, args, facts):
     assert durable_fields() == original_fields and transport_markers() == original_transport
     assert device.shell("ls", "-A", f"{DATA}/downloads") == original_downloads
     open_confirmation(recovery=True)
+    facts["ui_failure_step"] = "recovery-choose-wifi"
     wait_for("fresh Wi-Fi grant for exact registered recovery", choose_wifi, timeout=45)
+    facts["ui_failure_step"] = "recovery-confirm"
     device.wait_tap("confirm fresh network for recovered job", lambda x: x == "确认下载")
+    facts["ui_failure_step"] = "recovery-terminal"
     wait_for("actual UI same-job recovery success", lambda: field_text(device, "workspace_download_job") == job
              and field_text(device, "workspace_download_state") == "下载完成", timeout=100)
     wait_for("actual recovery reuses complete verified payload",
@@ -230,6 +271,8 @@ def registered_ui_download(device, path, pin, relay, args, facts):
     facts["ui_recovery_exact_job"] = "PASS"
     facts["ui_recovery_fresh_grant_no_tls"] = "PASS"
     facts["ui_recovery_reused_bytes"] = len(UI_PAYLOAD)
+    facts.pop("ui_failure_step", None)
+    facts.pop("ui_wifi_options", None)
 
 def run(args, directory, rows, facts):
     proof = "nexus-registered-fixture-" + secrets.token_hex(8)
@@ -322,6 +365,12 @@ def main():
     except Exception:
         # Preserve only allowlisted inventory. Raw fixture errors may contain identity,
         # control socket paths or admission details; never upload them.
+        if "ui_failure_step" in facts:
+            # Fixed marker counts only, never upload raw tracebacks/log text.
+            try:
+                facts["fixture_counts"] = observed_counts(args.fixture_log.read_text())
+            except (OSError, UnicodeError):
+                pass
         report(args.report, rows, "FAIL", facts)
         return 1
     return 0

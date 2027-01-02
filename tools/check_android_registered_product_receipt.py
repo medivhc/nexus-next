@@ -20,6 +20,10 @@ COUNTS = {
     "TLS_HANDSHAKE_GOOD": 4, "TLS_NO_APP_BYTES_ALTERNATE_LEAF": 1,
     "UI_PERSISTED_BEFORE_TLS": 1,
 }
+UI_FAILURE_STEPS = ("initial-form", "initial-confirmation", "first-dismiss", "reopen-confirmation",
+                    "choose-wifi", "confirm-wifi", "ui-terminal", "ui-receipt",
+                    "restart-recovery", "recovery-dismiss", "recovery-choose-wifi",
+                    "recovery-confirm", "recovery-terminal")
 STATUSES = ("PASS", "FAIL", "NOT_RUN")
 MAX_RECEIPT_BYTES = 16384
 
@@ -49,7 +53,7 @@ def validate(raw, expect_success):
             raise ValueError("wrong inventory")
         if "bytes" in row and (type(row["bytes"]) is not int or row["bytes"] != (32768 if job == JOBS[0] else 0)):
             raise ValueError("invalid row size")
-    if not set(facts) <= set(MARKERS) | set(BYTES) | {"fixture_counts", "failure_step"}:
+    if not set(facts) <= set(MARKERS) | set(BYTES) | {"fixture_counts", "failure_step", "ui_failure_step", "ui_wifi_options"}:
         raise ValueError("unknown fact")
     for k in MARKERS:
         if k in facts and facts[k] not in STATUSES:
@@ -60,6 +64,14 @@ def validate(raw, expect_success):
     if "failure_step" in facts and facts["failure_step"] not in (
         "setup", "live-owner", "wifi-admission", "source-confirmation", "network-confirmation", *JOBS):
         raise ValueError("unknown failure step")
+    if "ui_failure_step" in facts and facts["ui_failure_step"] not in UI_FAILURE_STEPS:
+        raise ValueError("unknown UI failure step")
+    if "ui_wifi_options" in facts:
+        counts = facts["ui_wifi_options"]
+        if (not isinstance(counts, dict) or set(counts) != {"all", "nonmetered"}
+                or any(type(v) is not int or not 0 <= v <= 64 for v in counts.values())
+                or counts["nonmetered"] > counts["all"]):
+            raise ValueError("invalid UI options count")
     if "fixture_counts" in facts:
         counts = facts["fixture_counts"]
         if not isinstance(counts, dict) or set(counts) != set(COUNTS):

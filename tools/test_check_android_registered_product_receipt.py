@@ -11,6 +11,23 @@ class ProductReceiptTests(unittest.TestCase):
                          "bytes":32768 if j == JOBS[0] else 0} for j in JOBS],
                 "facts":{**dict.fromkeys(MARKERS,"PASS"),**dict.fromkeys(BYTES,32768),
                          "fixture_counts":dict(COUNTS)}}
+    def test_failure_ui_markers_are_bounded_and_not_a_success(self):
+        doc = self.good()
+        doc["status"] = "FAIL"
+        doc["facts"].update(ui_failure_step="choose-wifi", ui_wifi_options={"all": 3, "nonmetered": 1})
+        self.assertEqual(validate(json.dumps(doc), False), doc)
+        with self.assertRaises(ValueError): validate(json.dumps(doc), True)
+        for key, value in (("ui_failure_step", "raw private error"),
+                           ("ui_wifi_options", {"all": 0, "nonmetered": 1}),
+                           ("ui_wifi_options", {"all": 65, "nonmetered": 1}),
+                           ("ui_wifi_options", {"all": 1, "nonmetered": True}),
+                           ("ui_wifi_options", {"all": 1, "nonmetered": 1, "ssid": "private"})):
+            bad = copy.deepcopy(doc)
+            bad["facts"][key] = value
+            with self.assertRaises(ValueError): validate(json.dumps(bad), False)
+        doc["status"] = "PASS"
+        with self.assertRaises(ValueError): validate(json.dumps(doc), False)
+
     def test_exact_success(self):
         doc=self.good()
         self.assertEqual(validate(json.dumps(doc),True),doc)

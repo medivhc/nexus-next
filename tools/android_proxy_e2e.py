@@ -53,6 +53,15 @@ def nexus_activity_component(top):
 
 
 
+def flow_list_scroll_direction(view, box):
+    """Move the outer page toward a partially clipped connection list."""
+    # UIAutomator reports clipped list bounds. If the list starts at the top
+    # edge, scrolling down hides it further; return toward the previous rows.
+    if view and box and box[3] > box[1] and box[1] <= view[1] + 1:
+        return "up"
+    return "down"
+
+
 def command(*args, timeout=60, check=True):
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if check and result.returncode:
@@ -690,13 +699,14 @@ class Emulator:
             # First expose the list on the page, then scroll only inside its
             # actual visible intersection; never tap a row beneath that card.
             for _ in range(20):
-                box = list_box(ui())
+                nodes = ui()
+                box = list_box(nodes)
                 if box and box[3] - box[1] >= 80 and box[2] - box[0] >= 20:
                     break
-                swipe("down")
+                swipe(flow_list_scroll_direction(viewport(nodes), box))
             else:
                 raise RuntimeError("实际连接列表可见区域不足")
-            chosen = seek(set(expected), ["down"] * 20, clickable=True, in_list=True)
+            chosen = seek(set(expected), ["up"] * 20 + ["down"] * 20, clickable=True, in_list=True)
             if not chosen:
                 raise RuntimeError("未找到经 CLI 核对的准确连接 ID、目标、协议及结果")
             label, (x, y) = chosen

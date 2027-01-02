@@ -1,7 +1,22 @@
 import unittest
-from android_registered_source_e2e import parse_receipt, fixture_counts, JOBS
+import xml.etree.ElementTree as ET
+from unittest.mock import Mock
+from android_registered_source_e2e import parse_receipt, fixture_counts, JOBS, scroll_confirmation
 
 class RegisteredFixtureEvidenceTests(unittest.TestCase):
+    def test_confirmation_scroll_uses_actual_native_bounds(self):
+        device = Mock()
+        tree = ET.fromstring('<hierarchy><node text="确认下载"/><node class="android.widget.ScrollView" scrollable="true" bounds="[10,100][310,400]"/></hierarchy>')
+        self.assertTrue(scroll_confirmation(device, tree))
+        device.shell.assert_called_once_with("input", "swipe", 160, 340, 160, 160, 350)
+        for attrs in ('scrollable="false" bounds="[10,100][310,400]"',
+                      'scrollable="true" bounds="[10,400][310,100]"',
+                      'scrollable="true" bounds="[-10,100][310,400]"'):
+            device.reset_mock()
+            tree = ET.fromstring(f'<hierarchy><node text="确认下载"/><node class="android.widget.ScrollView" {attrs}/></hierarchy>')
+            self.assertFalse(scroll_confirmation(device, tree))
+            device.shell.assert_not_called()
+
     def test_receipt_only_exact_allowlisted_markers(self):
         text="\n".join(f"INSTRUMENTATION_RESULT: {job}=PASS" for job in JOBS)
         text += "\nINSTRUMENTATION_RESULT: registered_probe=PASS\nINSTRUMENTATION_RESULT: verified_bytes=32768\nINSTRUMENTATION_RESULT: secret=private"
