@@ -1026,10 +1026,11 @@ pub(super) async fn deliver_configured<C: Ctl>(
 
 #[cfg(target_os = "linux")]
 pub(super) async fn deliver_bound_owner(
-    ctx: &crate::source_authority::PinnedSourceAuthority, raw: Vec<u8>,
+    authority: (&crate::source_authority::PinnedSourceAuthority, Vec<u8>),
     path: &str, dest: &Path, at: &str, from: Option<&str>, sources: &Path,
     options: (bool, u8, Option<u16>),
 ) -> Result<Report, Failure> {
+    let (ctx, raw) = authority;
     let (race, jobs, budget) = options;
     let limits = ParallelLimits::configured(jobs, budget, race)?;
     let mode = DeliveryHttp::BoundPolicyBytes(raw, BoundAuthority::Owner(ctx));

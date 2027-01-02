@@ -410,7 +410,7 @@ pub async fn run_bound_owner(profile: &Path, cmd: &DriveCmd, as_agent: bool, sin
         Ok(result) => result,
         Err(_) => return fail(sink, crate::EXIT_DENIED, "denied", "本机绑定交付授权未确认"),
     };
-    match delivery::deliver_bound_owner(&ctx, raw, path, dest, at, from.as_deref(), sources,
+    match delivery::deliver_bound_owner((&ctx, raw), path, dest, at, from.as_deref(), sources,
         (*race, *jobs, *parallel_body_budget_mib)).await {
         Ok(report) => {
             let text = if *json {
