@@ -1,0 +1,325 @@
+name: Protected standalone CLI artifact shadow
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: protected-main-standalone-cli-artifact-shadow
+  cancel-in-progress: false
+env:
+  PILOT_ENABLED: ${{ vars.NEXUS_CI_ARTIFACT_SHADOW_ENABLED }}
+  PILOT_TIMINGS_DISABLED: ${{ vars.NEXUS_CI_UNIT_TIMINGS_ENABLED == 'false' && 'true' || 'false' }}
+  PILOT_RUST_VERSION: 1.101.0
+  PYTHONDONTWRITEBYTECODE: "1"
+jobs:
+  traditional:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.NEXUS_CI_ARTIFACT_SHADOW_ENABLED == 'true' && vars.NEXUS_CI_UNIT_TIMINGS_ENABLED == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      receipt_artifact_id: ${{ steps.upload_receipt.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare isolated pinned toolchain
+        run: |
+          set -euo pipefail
+          # Only ephemeral protected GitHub runner directories are affected.
+          test -d "$GITHUB_WORKSPACE" && test ! -L "$GITHUB_WORKSPACE"
+          test -d "$RUNNER_TEMP" && test ! -L "$RUNNER_TEMP"
+          chmod 700 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          PILOT_HOME="$RUNNER_TEMP/standalone-cli-home"
+          PILOT_CARGO_HOME="$RUNNER_TEMP/standalone-cli-cargo"
+          PILOT_RUSTUP_HOME="$RUNNER_TEMP/standalone-cli-rustup"
+          mkdir -m 700 "$PILOT_HOME" "$PILOT_CARGO_HOME" "$PILOT_RUSTUP_HOME"
+          printf '%s\n' "PILOT_HOME=$PILOT_HOME" "PILOT_CARGO_HOME=$PILOT_CARGO_HOME" "PILOT_RUSTUP_HOME=$PILOT_RUSTUP_HOME" >> "$GITHUB_ENV"
+          RUSTUP_HOME="$PILOT_RUSTUP_HOME" rustup toolchain install "$PILOT_RUST_VERSION" --profile minimal
+      - name: Build and run traditional standalone CLI
+        run: python3 -B tools/ci_cli_release_pilot.py traditional
+      - name: Bind exact traditional receipt digest
+        id: receipt
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])/"standalone-cli-traditional.json"
+          data=p.read_bytes()
+          r=json.loads(data)
+          assert r["kind"] == "traditional" and r["status"] == "PASS"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              print("receipt_sha256="+hashlib.sha256(data).hexdigest(),file=f)
+          PY
+      - name: Upload standalone CLI traditional receipt
+        id: upload_receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-cli-traditional-receipt
+          path: ${{ runner.temp }}/standalone-cli-traditional.json
+          retention-days: 7
+          if-no-files-found: error
+  producer:
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.NEXUS_CI_ARTIFACT_SHADOW_ENABLED == 'true' && vars.NEXUS_CI_UNIT_TIMINGS_ENABLED == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      receipt_artifact_id: ${{ steps.upload_receipt.outputs.artifact-id }}
+      bundle_sha: ${{ steps.receipt.outputs.bundle_sha }}
+      artifact_id: ${{ steps.upload_bundle.outputs.artifact-id }}
+      runtime_json: ${{ steps.receipt.outputs.runtime_json }}
+      runtime_sha: ${{ steps.receipt.outputs.runtime_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare isolated pinned toolchain
+        run: |
+          set -euo pipefail
+          # Only ephemeral protected GitHub runner directories are affected.
+          test -d "$GITHUB_WORKSPACE" && test ! -L "$GITHUB_WORKSPACE"
+          test -d "$RUNNER_TEMP" && test ! -L "$RUNNER_TEMP"
+          chmod 700 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          PILOT_HOME="$RUNNER_TEMP/standalone-cli-home"
+          PILOT_CARGO_HOME="$RUNNER_TEMP/standalone-cli-cargo"
+          PILOT_RUSTUP_HOME="$RUNNER_TEMP/standalone-cli-rustup"
+          mkdir -m 700 "$PILOT_HOME" "$PILOT_CARGO_HOME" "$PILOT_RUSTUP_HOME"
+          printf '%s\n' "PILOT_HOME=$PILOT_HOME" "PILOT_CARGO_HOME=$PILOT_CARGO_HOME" "PILOT_RUSTUP_HOME=$PILOT_RUSTUP_HOME" >> "$GITHUB_ENV"
+          RUSTUP_HOME="$PILOT_RUSTUP_HOME" rustup toolchain install "$PILOT_RUST_VERSION" --profile minimal
+      - name: Build and package standalone CLI
+        run: python3 -B tools/ci_cli_release_pilot.py producer
+      - name: Bind exact producer receipt digest
+        id: receipt
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])/"standalone-cli-producer.json"
+          data=p.read_bytes()
+          r=json.loads(data)
+          assert r["kind"] == "producer" and r["status"] == "PASS"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              print("receipt_sha256="+hashlib.sha256(data).hexdigest(),file=f)
+              print("bundle_sha="+r["bundle_sha256"],file=f)
+              print("runtime_sha="+r["runtime_sha256"],file=f)
+              print("runtime_json="+json.dumps(r["runtime"],separators=(",",":"),ensure_ascii=True),file=f)
+          PY
+      - name: Upload standalone CLI bundle
+        id: upload_bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-cli-bundle
+          path: ${{ runner.temp }}/standalone-cli-bundle.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload standalone CLI producer receipt
+        id: upload_receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-cli-producer-receipt
+          path: ${{ runner.temp }}/standalone-cli-producer.json
+          retention-days: 7
+          if-no-files-found: error
+  consumer:
+    needs: producer
+    if: github.repository == 'medivhc/nexus-next' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.NEXUS_CI_ARTIFACT_SHADOW_ENABLED == 'true' && vars.NEXUS_CI_UNIT_TIMINGS_ENABLED == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      receipt_artifact_id: ${{ steps.upload_receipt.outputs.artifact-id }}
+    env:
+      PILOT_ARTIFACT_ID: ${{ needs.producer.outputs.artifact_id }}
+      PILOT_BUNDLE_SHA: ${{ needs.producer.outputs.bundle_sha }}
+      PILOT_PRODUCER_RESULT: ${{ needs.producer.result }}
+      PILOT_RUNTIME_JSON: ${{ needs.producer.outputs.runtime_json }}
+      PILOT_RUNTIME_SHA: ${{ needs.producer.outputs.runtime_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare isolated pinned toolchain
+        run: |
+          set -euo pipefail
+          # Only ephemeral protected GitHub runner directories are affected.
+          test -d "$GITHUB_WORKSPACE" && test ! -L "$GITHUB_WORKSPACE"
+          test -d "$RUNNER_TEMP" && test ! -L "$RUNNER_TEMP"
+          chmod 700 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          PILOT_HOME="$RUNNER_TEMP/standalone-cli-home"
+          PILOT_CARGO_HOME="$RUNNER_TEMP/standalone-cli-cargo"
+          PILOT_RUSTUP_HOME="$RUNNER_TEMP/standalone-cli-rustup"
+          mkdir -m 700 "$PILOT_HOME" "$PILOT_CARGO_HOME" "$PILOT_RUSTUP_HOME"
+          printf '%s\n' "PILOT_HOME=$PILOT_HOME" "PILOT_CARGO_HOME=$PILOT_CARGO_HOME" "PILOT_RUSTUP_HOME=$PILOT_RUSTUP_HOME" >> "$GITHUB_ENV"
+          RUSTUP_HOME="$PILOT_RUSTUP_HOME" rustup toolchain install "$PILOT_RUST_VERSION" --profile minimal
+      - name: Authenticate actual producer before download
+        env:
+          PILOT_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B - <<'PY'
+          import os, sys
+          sys.path.insert(0, "tools")
+          from ci_cli_release_pilot import authenticate_producer
+          e = dict(os.environ)
+          authenticate_producer(e, {"result": e["PILOT_PRODUCER_RESULT"], "artifact_id": int(e["PILOT_ARTIFACT_ID"]), "bundle_sha": e["PILOT_BUNDLE_SHA"]})
+          PY
+      - name: Download standalone CLI bundle by exact artifact ID
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.producer.outputs.artifact_id }}
+          merge-multiple: false
+          path: ${{ runner.temp }}/pilot-download
+      - name: Restrict exact downloaded directories
+        run: |
+          python3 -B - <<'PY'
+          import os, stat
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])
+          for name in ["pilot-download","pilot-download/standalone-cli-bundle"]:
+              p=root/name
+              s=p.lstat()
+              assert stat.S_ISDIR(s.st_mode) and s.st_uid==os.getuid() and p.resolve(strict=True)==p
+              p.chmod(0o700)
+          PY
+      - name: Run verified standalone CLI layout
+        env:
+          PILOT_TOKEN: ${{ github.token }}
+        run: python3 -B tools/ci_cli_release_pilot.py consumer
+      - name: Bind exact consumer receipt digest
+        id: receipt
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          p=Path(os.environ["RUNNER_TEMP"])/"standalone-cli-consumer.json"
+          data=p.read_bytes()
+          r=json.loads(data)
+          assert r["kind"] == "consumer" and r["status"] == "PASS"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              print("receipt_sha256="+hashlib.sha256(data).hexdigest(),file=f)
+          PY
+      - name: Upload standalone CLI consumer receipt
+        id: upload_receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-cli-consumer-receipt
+          path: ${{ runner.temp }}/standalone-cli-consumer.json
+          retention-days: 7
+          if-no-files-found: error
+  compare:
+    needs: [traditional, producer, consumer]
+    if: ${{ !cancelled() && github.repository == 'medivhc/nexus-next' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.NEXUS_CI_ARTIFACT_SHADOW_ENABLED == 'true' && vars.NEXUS_CI_UNIT_TIMINGS_ENABLED == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EXPECTED_BUNDLE_SHA: ${{ needs.producer.outputs.bundle_sha }}
+      EXPECTED_BUNDLE_ARTIFACT: ${{ needs.producer.outputs.artifact_id }}
+      TRADITIONAL_RESULT: ${{ needs.traditional.result }}
+      TRADITIONAL_RECEIPT_SHA: ${{ needs.traditional.outputs.receipt_sha256 }}
+      TRADITIONAL_RECEIPT_ID: ${{ needs.traditional.outputs.receipt_artifact_id }}
+      PRODUCER_RESULT: ${{ needs.producer.result }}
+      PRODUCER_RECEIPT_SHA: ${{ needs.producer.outputs.receipt_sha256 }}
+      PRODUCER_RECEIPT_ID: ${{ needs.producer.outputs.receipt_artifact_id }}
+      CONSUMER_RESULT: ${{ needs.consumer.result }}
+      CONSUMER_RECEIPT_SHA: ${{ needs.consumer.outputs.receipt_sha256 }}
+      CONSUMER_RECEIPT_ID: ${{ needs.consumer.outputs.receipt_artifact_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Authenticate exact receipt references
+        env:
+          PILOT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os,sys
+          sys.path.insert(0, "tools")
+          from ci_cli_release_pilot import authenticate_report_refs, ROLES
+          e=dict(os.environ)
+          refs={r:{"result":e[r.upper()+"_RESULT"],"receipt_sha256":e[r.upper()+"_RECEIPT_SHA"],"artifact_id":int(e[r.upper()+"_RECEIPT_ID"])} for r in ROLES}
+          authenticate_report_refs(e, refs, int(e["EXPECTED_BUNDLE_ARTIFACT"]))
+          PY
+      - name: Download exact three receipt artifacts
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.producer.outputs.receipt_artifact_id }},${{ needs.traditional.outputs.receipt_artifact_id }},${{ needs.consumer.outputs.receipt_artifact_id }}
+          merge-multiple: false
+          path: ${{ runner.temp }}/standalone-receipts
+      - name: Restrict exact downloaded directories
+        run: |
+          python3 -B - <<'PY'
+          import os, stat
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])
+          for name in ["standalone-receipts","standalone-receipts/standalone-cli-producer-receipt","standalone-receipts/standalone-cli-traditional-receipt","standalone-receipts/standalone-cli-consumer-receipt"]:
+              p=root/name
+              s=p.lstat()
+              assert stat.S_ISDIR(s.st_mode) and s.st_uid==os.getuid() and p.resolve(strict=True)==p
+              p.chmod(0o700)
+          PY
+      - name: Verify authenticated same-run fresh layout comparison
+        env:
+          PILOT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os,sys,json,stat
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          from ci_cli_release_pilot import compare, ROLES, MAX_CAPTURE
+          from ci_cli_artifact import secure_parent
+          e=dict(os.environ)
+          refs={r:{"result":e[r.upper()+"_RESULT"],"receipt_sha256":e[r.upper()+"_RECEIPT_SHA"],"artifact_id":int(e[r.upper()+"_RECEIPT_ID"])} for r in ROLES}
+          root=Path(e["RUNNER_TEMP"])/"standalone-receipts"
+          root_fd=secure_parent(root)
+          try:
+              assert set(os.listdir(root_fd))=={"standalone-cli-"+r+"-receipt" for r in ROLES}
+          finally:
+              os.close(root_fd)
+          rows=[]
+          for r in ROLES:
+              dirname=root/("standalone-cli-"+r+"-receipt")
+              name="standalone-cli-"+r+".json"
+              d=secure_parent(dirname)
+              try:
+                  assert os.listdir(d)==[name]
+                  fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=d)
+              finally:
+                  os.close(d)
+              with os.fdopen(fd,"rb") as f:
+                  s=os.fstat(f.fileno())
+                  assert stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and s.st_nlink==1 and 0<s.st_size<=MAX_CAPTURE
+                  raw=f.read(MAX_CAPTURE+1)
+                  assert len(raw)==s.st_size
+                  rows.append(raw)
+          summary=compare(rows,e["EXPECTED_BUNDLE_SHA"],int(e["EXPECTED_BUNDLE_ARTIFACT"]),int(e["GITHUB_RUN_ID"]),context=e,report_outputs=refs)
+          by={x["kind"]:x for x in map(json.loads,rows)}
+          summary["measured_script_seconds"]={r:by[r]["wall_seconds"] for r in ROLES}
+          summary["prefetch_seconds"]={r:by[r]["prefetch"]["seconds"] for r in ("producer","traditional")}
+          summary["cargo_seconds"]={r:by[r]["cargo"][0]["seconds"] for r in ("producer","traditional")}
+          summary["layout_seconds"]={r:by[r]["receipt"]["seconds"] for r in ("traditional","consumer")}
+          print(json.dumps(summary,sort_keys=True))
+          with (Path(e["RUNNER_TEMP"])/"standalone-cli-comparison.json").open("x") as f:
+              f.write(json.dumps(summary,sort_keys=True)+"\n")
+          PY
+      - name: Upload standalone CLI comparison
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-cli-comparison
+          path: ${{ runner.temp }}/standalone-cli-comparison.json
+          retention-days: 7
+          if-no-files-found: error
