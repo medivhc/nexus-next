@@ -38,6 +38,17 @@ jobs:
           PILOT_RUSTUP_HOME="$RUNNER_TEMP/standalone-cli-rustup"
           mkdir -m 700 "$PILOT_HOME" "$PILOT_CARGO_HOME" "$PILOT_RUSTUP_HOME"
           printf '%s\n' "PILOT_HOME=$PILOT_HOME" "PILOT_CARGO_HOME=$PILOT_CARGO_HOME" "PILOT_RUSTUP_HOME=$PILOT_RUSTUP_HOME" >> "$GITHUB_ENV"
+          # The hosted image may put CMake only in /usr/local/bin or /opt.
+          # Keep the hermetic /usr/bin:/bin path; provision the distro tool
+          # in the trusted system directory on these ephemeral runners.
+          if [[ ! -x /usr/bin/cmake ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+          for tool in cc c++ ar ld pkg-config cmake git python3; do
+            test -x "/usr/bin/$tool" || { echo "Missing required native tool: /usr/bin/$tool" >&2; exit 1; }
+          done
+          /usr/bin/cmake --version
           RUSTUP_HOME="$PILOT_RUSTUP_HOME" rustup toolchain install "$PILOT_RUST_VERSION" --profile minimal
       - name: Build and run traditional standalone CLI
         run: python3 -B tools/ci_cli_release_pilot.py traditional
@@ -92,6 +103,17 @@ jobs:
           PILOT_RUSTUP_HOME="$RUNNER_TEMP/standalone-cli-rustup"
           mkdir -m 700 "$PILOT_HOME" "$PILOT_CARGO_HOME" "$PILOT_RUSTUP_HOME"
           printf '%s\n' "PILOT_HOME=$PILOT_HOME" "PILOT_CARGO_HOME=$PILOT_CARGO_HOME" "PILOT_RUSTUP_HOME=$PILOT_RUSTUP_HOME" >> "$GITHUB_ENV"
+          # The hosted image may put CMake only in /usr/local/bin or /opt.
+          # Keep the hermetic /usr/bin:/bin path; provision the distro tool
+          # in the trusted system directory on these ephemeral runners.
+          if [[ ! -x /usr/bin/cmake ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+          for tool in cc c++ ar ld pkg-config cmake git python3; do
+            test -x "/usr/bin/$tool" || { echo "Missing required native tool: /usr/bin/$tool" >&2; exit 1; }
+          done
+          /usr/bin/cmake --version
           RUSTUP_HOME="$PILOT_RUSTUP_HOME" rustup toolchain install "$PILOT_RUST_VERSION" --profile minimal
       - name: Build and package standalone CLI
         run: python3 -B tools/ci_cli_release_pilot.py producer
@@ -161,6 +183,17 @@ jobs:
           PILOT_RUSTUP_HOME="$RUNNER_TEMP/standalone-cli-rustup"
           mkdir -m 700 "$PILOT_HOME" "$PILOT_CARGO_HOME" "$PILOT_RUSTUP_HOME"
           printf '%s\n' "PILOT_HOME=$PILOT_HOME" "PILOT_CARGO_HOME=$PILOT_CARGO_HOME" "PILOT_RUSTUP_HOME=$PILOT_RUSTUP_HOME" >> "$GITHUB_ENV"
+          # The hosted image may put CMake only in /usr/local/bin or /opt.
+          # Keep the hermetic /usr/bin:/bin path; provision the distro tool
+          # in the trusted system directory on these ephemeral runners.
+          if [[ ! -x /usr/bin/cmake ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+          for tool in cc c++ ar ld pkg-config cmake git python3; do
+            test -x "/usr/bin/$tool" || { echo "Missing required native tool: /usr/bin/$tool" >&2; exit 1; }
+          done
+          /usr/bin/cmake --version
           RUSTUP_HOME="$PILOT_RUSTUP_HOME" rustup toolchain install "$PILOT_RUST_VERSION" --profile minimal
       - name: Authenticate actual producer before download
         env:
@@ -250,6 +283,9 @@ jobs:
           sys.path.insert(0, "tools")
           from ci_cli_release_pilot import authenticate_report_refs, ROLES
           e=dict(os.environ)
+          failed=[r+"="+e[r.upper()+"_RESULT"] for r in ROLES if e[r.upper()+"_RESULT"]!="success"]
+          if failed:
+              raise SystemExit("Standalone CLI comparison blocked: "+", ".join(failed))
           refs={r:{"result":e[r.upper()+"_RESULT"],"receipt_sha256":e[r.upper()+"_RECEIPT_SHA"],"artifact_id":int(e[r.upper()+"_RECEIPT_ID"])} for r in ROLES}
           authenticate_report_refs(e, refs, int(e["EXPECTED_BUNDLE_ARTIFACT"]))
           PY
