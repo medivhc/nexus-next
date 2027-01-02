@@ -1,4 +1,4 @@
-//! Phase 3 M3.1 服务端数据面行为与安全回归测试（R411 / F411-1, F411-2）。
+//! Phase 3 M3.1 / Track A4 服务端数据面行为与安全回归测试（R411 / F411-1, F411-2）。
 // covers: R411 F411-1, F411-2
 
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nexus_dataplane::fib::{FibSnapshot, FibStore, SessionKeyEntry};
 use nexus_dataplane::slab::{SlabPool, DEFAULT_SLOT_BYTES};
-use nexus_dataplane::worker::{DataPlaneWorker, DropReason, ForwardResult};
+use nexus_dataplane::worker::{DataPlaneWorker, DropReason, ForwardResult, ShardedReplayState};
 use nexus_mesh_core::frame::{FrameType, HopHeader, HEADER_LEN};
 use nexus_mesh_core::types::{CipherSuite, NodeShortId, SessionId};
 
@@ -59,12 +59,12 @@ fn f411_1_fib_hot_reload_multihop_forward_and_security_drops() {
             )
             .unwrap(),
         );
-        DataPlaneWorker::new(
-            NodeShortId([0xaa, 0x00, 0x01]),
-            Arc::new(FibStore::new(FibSnapshot::new(sessions, HashMap::new()))),
-        )
+        let fib = Arc::new(FibStore::new(FibSnapshot::new(sessions, HashMap::new())));
+        let replay = ShardedReplayState::for_store(&fib);
+        DataPlaneWorker::new(NodeShortId([0xaa, 0x00, 0x01]), fib, replay)
     };
-    let mut worker_b = DataPlaneWorker::new(short_b, Arc::clone(&store));
+    let replay_b = ShardedReplayState::for_store(&store);
+    let mut worker_b = DataPlaneWorker::new(short_b, Arc::clone(&store), replay_b);
     let mut pool = SlabPool::new(8, DEFAULT_SLOT_BYTES);
     let slot = pool.acquire().unwrap();
     assert_eq!(pool.available(), 7);
@@ -156,12 +156,12 @@ fn f411_2_slab_pool_reuse_and_ttl_expiry() {
             )
             .unwrap(),
         );
-        DataPlaneWorker::new(
-            NodeShortId([0xaa, 0x00, 0x01]),
-            Arc::new(FibStore::new(FibSnapshot::new(sessions, HashMap::new()))),
-        )
+        let fib = Arc::new(FibStore::new(FibSnapshot::new(sessions, HashMap::new())));
+        let replay = ShardedReplayState::for_store(&fib);
+        DataPlaneWorker::new(NodeShortId([0xaa, 0x00, 0x01]), fib, replay)
     };
-    let mut worker_b = DataPlaneWorker::new(short_b, store);
+    let replay_b = ShardedReplayState::for_store(&store);
+    let mut worker_b = DataPlaneWorker::new(short_b, store, replay_b);
     let mut pool = SlabPool::new(2, DEFAULT_SLOT_BYTES);
     let slot = pool.acquire().unwrap();
     let buf = pool.slot_mut(slot);
